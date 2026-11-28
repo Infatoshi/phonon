@@ -15,7 +15,7 @@ use eframe::egui;
 
 use crate::history::{self, Entry};
 use crate::settings::{self, ClipboardAfterPaste, Settings};
-use crate::{autostart, dictionary, manifest, paths, single};
+use crate::{autostart, dictionary, manifest, paths, shortcut, single};
 
 pub const TITLE: &str = "Phonon settings";
 
@@ -655,6 +655,15 @@ struct App {
     /// The window has been checked against the screen's height (Linux).
     #[cfg(not(windows))]
     fitted: bool,
+    /// "Record key..." is waiting for the user's key.
+    recording_shortcut: bool,
+    recorder: shortcut::Recorder,
+    /// Windows: the virtual keys down at the last frame, while recording.
+    #[cfg(windows)]
+    keys_down: Option<Box<[bool; 256]>>,
+    /// Linux: the keyboards read directly while recording, when the udev rule allows it.
+    #[cfg(not(windows))]
+    key_capture: Option<crate::lx::hook::KeyCapture>,
 }
 
 /// What the Dictionary page's input line asks for: a word to spell as written,
@@ -705,6 +714,179 @@ impl App {
             new_entry: String::new(),
             #[cfg(not(windows))]
             fitted: false,
+            recording_shortcut: false,
+            recorder: shortcut::Recorder::default(),
+            #[cfg(windows)]
+            keys_down: None,
+            #[cfg(not(windows))]
+            key_capture: None,
+        }
+    }
+
+    /// "Record key...": listen for the next key or chord.
+    fn start_recording(&mut self) {
+        self.recording_shortcut = true;
+        self.recorder = shortcut::Recorder::default();
+        self.message = Some((
+            "Press the key or chord to dictate with. Esc cancels.".into(),
+            false,
+        ));
+        #[cfg(windows)]
+        {
+            // what is down now (the mouse button that clicked here is never counted) stays out
+            let mut down = Box::new([false; 256]);
+            crate::win::hook::capture_key_state(&mut down);
+            self.keys_down = Some(down);
+        }
+        #[cfg(not(windows))]
+        {
+            self.key_capture = crate::lx::hook::capture_keys();
+        }
+    }
+
+    fn stop_recording(&mut self) {
+        self.recording_shortcut = false;
+        #[cfg(windows)]
+        {
+            self.keys_down = None;
+        }
+        #[cfg(not(windows))]
+        {
+            self.key_capture = None;
+        }
+    }
+
+    /// The key events since the last frame, from the system where it can say (left and right
+    /// modifiers, F13 to F24, keys egui does not name), else from egui.
+    fn recorded_events(&mut self, ctx: &egui::Context) -> Vec<(shortcut::Key, bool)> {
+        #[cfg(windows)]
+        if let Some(before) = self.keys_down.as_mut() {
+            let mut now = Box::new([false; 256]);
+            crate::win::hook::capture_key_state(&mut now);
+            let mut events = Vec::new();
+            for vk in 0..256 {
+                if now[vk] != before[vk] {
+                    events.push((shortcut::Key::from_win_vk(vk as u32), now[vk]));
+                }
+            }
+            *before = now;
+            return events;
+        }
+        #[cfg(not(windows))]
+        if let Some(capture) = &self.key_capture {
+            return capture.events();
+        }
+        // egui: a plain key comes with the modifiers egui saw held, which some desktops report
+        // without the modifier keys' own events, so they are replayed in front of it
+        ctx.input(|input| {
+            let mut events = Vec::new();
+            for event in &input.events {
+                let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                // the key's place on the keyboard, as the hooks watch it, not what the layout types
+                let key = &physical_key.unwrap_or(*key);
+                let Some(found) = shortcut::Key::from_egui(*key) else {
+                    continue;
+                };
+                if found.is_modifier() || !*pressed {
+                    events.push((found, *pressed));
+                    continue;
+                }
+                let mut mods = shortcut::Modifiers::NONE;
+                for (held, bit) in [
+                    (modifiers.ctrl, shortcut::Modifiers::CTRL),
+                    (modifiers.alt, shortcut::Modifiers::ALT),
+                    (modifiers.shift, shortcut::Modifiers::SHIFT),
+                ] {
+                    if held {
+                        mods = mods | bit;
+                    }
+                }
+                let Some(chord) = shortcut::Shortcut::from_egui_key(*key, mods) else {
+                    continue;
+                };
+                for (bit, side) in [
+                    (shortcut::Modifiers::CTRL, shortcut::Key::LeftCtrl),
+                    (shortcut::Modifiers::ALT, shortcut::Key::LeftAlt),
+                    (shortcut::Modifiers::SHIFT, shortcut::Key::LeftShift),
+                ] {
+                    if chord.mods.contains(bit) {
+                        events.push((side, true));
+                    }
+                }
+                events.push((chord.key, true));
+            }
+            events
+        })
+    }
+
+    /// While recording: feed this frame's keys to the recorder, and save what it made of them.
+    fn poll_recording(&mut self, ctx: &egui::Context) {
+        if !self.recording_shortcut {
+            return;
+        }
+        // keys arrive between frames, with no mouse movement to wake the window
+        ctx.request_repaint();
+        let events = self.recorded_events(ctx);
+        // the recorded key is not also typed: Space or Enter would press the focused button
+        // ("Record key..." again), Tab would move the focus
+        ctx.input_mut(|input| {
+            input
+                .events
+                .retain(|event| !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_)))
+        });
+        for (key, down) in events {
+            match self.recorder.key(key, down) {
+                None => {}
+                Some(shortcut::Recorded::Cancel) => {
+                    self.stop_recording();
+                    self.message = Some(("Kept the dictation key.".into(), false));
+                    return;
+                }
+                Some(shortcut::Recorded::Done(found)) => {
+                    self.stop_recording();
+                    self.pick_shortcut(found);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Save a recorded shortcut, if this platform's reader can watch it.
+    fn pick_shortcut(&mut self, found: shortcut::Shortcut) {
+        #[cfg(windows)]
+        let watchable = found.to_win_spec().is_some();
+        #[cfg(not(windows))]
+        let watchable = found.to_lx_spec().is_some();
+        if !watchable {
+            self.message = Some((
+                format!("{} cannot be the dictation key here.", found.label()),
+                true,
+            ));
+            return;
+        }
+        let name = found.canonical();
+        self.shortcut = name.clone();
+        match settings::set_in(&self.root, settings::SHORTCUT_MODE, name.into()) {
+            Ok(()) => {
+                self.message = Some((
+                    format!(
+                        "Dictation key: {}. Applies from the next dictation.",
+                        found.label()
+                    ),
+                    false,
+                ))
+            }
+            Err(error) => self.message = Some((format!("Could not save: {error:#}"), true)),
         }
     }
 
@@ -868,9 +1050,12 @@ impl App {
 
     fn reload_settings(&mut self) {
         let s = Settings::load_in(&self.root);
+        // any key or chord the hook accepts, by its canonical name; a typo reads as the default,
+        // which is what the hook falls back to
         self.shortcut = s
             .shortcut()
-            .filter(|name| settings::SHORTCUTS.iter().any(|(n, _)| n == name))
+            .and_then(|name| shortcut::Shortcut::parse(&name).ok())
+            .map(|found| found.canonical())
             .unwrap_or_else(|| settings::DEFAULT_SHORTCUT.into());
         self.clipboard = s.clipboard_after_paste();
         self.history_on = s.local_history();
@@ -914,23 +1099,47 @@ impl App {
 
     fn general(&mut self, ui: &mut egui::Ui) {
         heading(ui, "Dictation");
-        row(
+        row_sized(
             ui,
             "Shortcut",
             "Hold it to dictate, or tap it to start and tap again to stop.",
+            290.0,
             |ui, app: &mut Self| {
-                let current = settings::SHORTCUTS
+                // right to left: the button first, then the list beside it
+                if app.recording_shortcut {
+                    if ui.button("Cancel").clicked() {
+                        app.stop_recording();
+                        app.message = Some(("Kept the dictation key.".into(), false));
+                    }
+                    let ember = theme::of(ui.visuals().dark_mode).ember;
+                    ui.label(
+                        egui::RichText::new("Press any key\u{2026}")
+                            .strong()
+                            .color(ember),
+                    );
+                    return;
+                }
+                if ui
+                    .button("Record key\u{2026}")
+                    .on_hover_text("Press any key, or a chord such as Ctrl+Shift+D")
+                    .clicked()
+                {
+                    app.start_recording();
+                }
+                let current = settings::shortcut_label(&app.shortcut);
+                let custom = !settings::SHORTCUTS
                     .iter()
-                    .find(|(name, _)| *name == app.shortcut)
-                    .map(|(_, label)| *label)
-                    .unwrap_or("Right Ctrl");
+                    .any(|(name, _)| *name == app.shortcut);
                 let mut picked = app.shortcut.clone();
                 egui::ComboBox::from_id_salt("shortcut")
-                    .selected_text(current)
-                    .width(200.0)
+                    .selected_text(current.clone())
+                    .width(120.0)
                     .show_ui(ui, |ui| {
                         for (name, label) in settings::SHORTCUTS {
                             ui.selectable_value(&mut picked, name.to_string(), *label);
+                        }
+                        if custom {
+                            ui.selectable_value(&mut picked, app.shortcut.clone(), current);
                         }
                     });
                 if picked != app.shortcut {
@@ -1203,9 +1412,21 @@ fn row(
     control: impl FnOnce(&mut egui::Ui, &mut App),
     app: &mut App,
 ) {
+    row_sized(ui, title, help, 230.0, control, app)
+}
+
+/// `row` with `width` points kept for the control (the Shortcut row's list and button).
+fn row_sized(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: &str,
+    width: f32,
+    control: impl FnOnce(&mut egui::Ui, &mut App),
+    app: &mut App,
+) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_width((ui.available_width() - 230.0).max(200.0));
+            ui.set_width((ui.available_width() - width).max(200.0));
             ui.label(title);
             ui.label(egui::RichText::new(help).weak().small());
         });
@@ -1219,6 +1440,7 @@ fn row(
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_recording(ui.ctx());
         #[cfg(not(windows))]
         self.fit_screen(ui.ctx());
         // poll for outside changes even when the mouse is still

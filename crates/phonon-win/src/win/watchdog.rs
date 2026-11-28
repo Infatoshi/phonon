@@ -60,13 +60,21 @@ pub fn is_altgr_synthetic_lctrl(vk_code: u32, scan_code: u32, flags: u32) -> boo
         && (scan_code == 0x21D || (scan_code == 0x1D && flags & LLKHF_EXTENDED != 0))
 }
 
+/// The Alt and Win bits of a chord's modifiers (`shortcut::Modifiers`), at bit 16 of the
+/// hook's packed spec.
+const CHORD_ALT_OR_WIN: u32 = (2 | 8) << 16;
+
 /// Whether swallowing this key's release needs the menu-bar mask: a lone Alt
 /// release activates the focused window's menu bar, a lone Win release opens Start.
-pub fn needs_menu_bar_mask(watched_vk: u32) -> bool {
-    matches!(
-        watched_vk,
-        VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
-    )
+/// `watched_spec` is the hook's packed spec, so a chord held with Alt or Win
+/// (Alt+Space, Win+F8) needs it too: the modifier's own release follows a key the
+/// focused window never saw.
+pub fn needs_menu_bar_mask(watched_spec: u32) -> bool {
+    watched_spec & CHORD_ALT_OR_WIN != 0
+        || matches!(
+            watched_spec,
+            VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN
+        )
 }
 
 /// When to re-install a hook that has gone quiet while the user is typing.
@@ -265,6 +273,11 @@ mod tests {
         for vk in [0xA3, 0xA1, 0x14, 0x7C, 0x1_0020] {
             assert!(!needs_menu_bar_mask(vk), "{vk:#x}");
         }
+        // Alt+Space, Win+Space, Ctrl+Alt+D; not Ctrl+Shift+D
+        for spec in [0x2_0020, 0x8_0020, 0x3_0044] {
+            assert!(needs_menu_bar_mask(spec), "{spec:#x}");
+        }
+        assert!(!needs_menu_bar_mask(0x5_0044));
     }
 
     #[test]

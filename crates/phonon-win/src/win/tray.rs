@@ -59,6 +59,10 @@ const ID_SETTINGS: usize = 6;
 const ID_UPDATE: usize = 7;
 /// "Copy last dictation": the last dictation's text, held in memory only.
 const ID_COPY_LAST: usize = 8;
+/// "Dictation key" submenu: the checked custom key (a key the menu does not list).
+const ID_KEY_CUSTOM: usize = 9;
+/// "Dictation key" submenu: "Set custom key (Settings)...", the settings window's recorder.
+const ID_KEY_RECORD: usize = 10;
 /// "Recent dictations" submenu items: ID_RECENT + index into the recent list.
 const ID_RECENT: usize = 300;
 /// "Dictation key" submenu items: ID_KEY + index into `hook::CHOICES`.
@@ -618,18 +622,29 @@ fn show_menu(hwnd: HWND) {
     let quit = wide("Quit Phonon");
     let update = crate::update::available()
         .map(|found| wide(&format!("Download Phonon {}\u{2026}", found.title)));
-    let keys_title = wide(&format!("Dictation key: {}", super::hook::current_key().0));
+    let (current_label, current) = super::hook::current_key();
+    let keys_title = wide(&menu_text(&format!("Dictation key: {current_label}")));
     let keys: HMENU = unsafe { CreatePopupMenu() };
-    let (_, current) = super::hook::current_key();
     let labels: Vec<Vec<u16>> = super::hook::CHOICES
         .iter()
-        .map(|(_, code)| wide(super::hook::key_label(*code)))
+        .map(|(_, code)| wide(&menu_text(&super::hook::key_label(*code))))
         .collect();
+    // a key recorded in the settings window, or written by hand, is listed checked below the menu's
+    let custom = (!super::hook::CHOICES
+        .iter()
+        .any(|(_, code)| *code == current))
+    .then(|| wide(&menu_text(&current_label)));
+    let record = wide("Set custom key (Settings)\u{2026}");
     unsafe {
         for (index, ((_, code), label)) in super::hook::CHOICES.iter().zip(&labels).enumerate() {
             let checked = if *code == current { MF_CHECKED } else { 0 };
             AppendMenuW(keys, MF_STRING | checked, ID_KEY + index, label.as_ptr());
         }
+        if let Some(custom) = &custom {
+            AppendMenuW(keys, MF_STRING | MF_CHECKED, ID_KEY_CUSTOM, custom.as_ptr());
+        }
+        AppendMenuW(keys, MF_SEPARATOR, 0, std::ptr::null());
+        AppendMenuW(keys, MF_STRING, ID_KEY_RECORD, record.as_ptr());
         AppendMenuW(
             menu,
             MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -699,7 +714,8 @@ unsafe extern "system" fn window_proc(
                     }
                 }
                 // A separate process, started off this thread (it runs the keyboard hook).
-                ID_SETTINGS => {
+                // The custom key's own item has nothing else to do: it is already the key.
+                ID_SETTINGS | ID_KEY_RECORD | ID_KEY_CUSTOM => {
                     std::thread::spawn(crate::window::open);
                 }
                 ID_COPY_LAST => {

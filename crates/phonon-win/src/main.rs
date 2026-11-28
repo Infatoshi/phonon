@@ -27,6 +27,7 @@ mod paths;
 mod pipeline;
 mod polish;
 mod settings;
+mod shortcut;
 mod single;
 mod smoke;
 mod update;

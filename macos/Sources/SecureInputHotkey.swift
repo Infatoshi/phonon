@@ -26,18 +26,34 @@ struct SecureInputState: Equatable {
         ShortcutPolicy.sources(for: mode).contains("control-space")
     }
 
+    /// As `usesKeyChord(mode:)`, counting a custom modifier+key chord too.
+    static func usesKeyChord(mode: String, customShortcut: CustomShortcut?) -> Bool {
+        if mode == ShortcutPolicy.customMode, let customShortcut {
+            return customShortcut.carbonKeyAndModifiers != nil
+        }
+        return ShortcutPolicy.sources(for: mode, customShortcut: customShortcut)
+            .contains("control-space")
+    }
+
     static func needsFallback(secureInput: Bool, mode: String) -> Bool {
         secureInput && usesKeyChord(mode: mode)
     }
 
+    static func needsFallback(
+        secureInput: Bool, mode: String, customShortcut: CustomShortcut?
+    ) -> Bool {
+        secureInput && usesKeyChord(mode: mode, customShortcut: customShortcut)
+    }
+
     /// One observation. `secureInputChanged` is true only on an enable or disable edge, so
     /// the caller logs each transition once.
-    mutating func update(secureInput: Bool, mode: String)
-        -> (transition: SecureInputTransition, secureInputChanged: Bool)
-    {
+    mutating func update(
+        secureInput: Bool, mode: String, customShortcut: CustomShortcut? = nil
+    ) -> (transition: SecureInputTransition, secureInputChanged: Bool) {
         let changed = secureInput != isSecureInputEnabled
         isSecureInputEnabled = secureInput
-        let needed = Self.needsFallback(secureInput: secureInput, mode: mode)
+        let needed = Self.needsFallback(
+            secureInput: secureInput, mode: mode, customShortcut: customShortcut)
         switch (needed, fallbackRegistered) {
         case (true, false):
             fallbackRegistered = true
@@ -69,6 +85,8 @@ final class SecureInputMonitor {
     private let isEnabled: () -> Bool
     /// The current shortcut mode (`NativeSettings.shortcutMode`).
     var shortcutMode: () -> String = { "" }
+    /// The key bound in Settings (`NativeSettings.customShortcut`), for mode "custom".
+    var customShortcut: () -> CustomShortcut? = { nil }
     /// Register or release the fallback hotkey.
     var onTransition: (SecureInputTransition) -> Void = { _ in }
     /// Every poll while the fallback is registered: re-verify the hotkey is still armed.
@@ -104,11 +122,12 @@ final class SecureInputMonitor {
 
     func poll() {
         let secure = isEnabled()
-        let (transition, changed) = state.update(secureInput: secure, mode: shortcutMode())
+        let (transition, changed) = state.update(
+            secureInput: secure, mode: shortcutMode(), customShortcut: customShortcut())
         if changed {
             NSLog(
                 "phonon: secure event input \(secure ? "enabled by another app" : "released")"
-                    + (state.fallbackRegistered ? "; Ctrl+Space Carbon hotkey armed" : ""))
+                    + (state.fallbackRegistered ? "; shortcut Carbon hotkey armed" : ""))
         }
         if transition != .none { onTransition(transition) }
         if state.fallbackRegistered { onVerify() }

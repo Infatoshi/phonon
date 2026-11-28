@@ -400,6 +400,101 @@ struct PillButtonStyle: ButtonStyle {
     }
 }
 
+/// "Set any key…" next to the Shortcut picker: waits for the next key or chord (or a lone
+/// modifier pressed and let go) and binds it as the dictation shortcut. While it waits,
+/// `isRecordingShortcut` keeps the current shortcut from starting a dictation.
+struct ShortcutRecordButton: View {
+    @ObservedObject var store: NativeAppStore
+    let onSettingsChanged: () -> Void
+    @State private var session = ShortcutRecordingSession()
+
+    var body: some View {
+        Group {
+            if store.isRecordingShortcut {
+                HStack(spacing: 8) {
+                    Text("Press any key…")
+                        .font(.system(size: 15))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(EmberTheme.selectedInk)
+                        .background(
+                            EmberTheme.selected,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(EmberTheme.ember, lineWidth: 1)
+                        )
+                    Button("Cancel") { finish(.cancel) }
+                        .buttonStyle(PillButtonStyle())
+                    Text("Esc to cancel")
+                        .font(.system(size: 12))
+                        .foregroundStyle(EmberTheme.dim)
+                }
+            } else {
+                Button(store.settings.customShortcut == nil ? "Set any key…" : "Change…") {
+                    start()
+                }
+                .buttonStyle(PillButtonStyle())
+                .help("Bind any key, modifier or chord to dictation")
+            }
+        }
+        .onDisappear {
+            session.stop()
+            if store.isRecordingShortcut { store.isRecordingShortcut = false }
+        }
+    }
+
+    private func start() {
+        store.isRecordingShortcut = true
+        session.start { outcome in finish(outcome) }
+    }
+
+    private func finish(_ outcome: ShortcutRecorder.Outcome) {
+        session.stop()
+        store.isRecordingShortcut = false
+        guard case .capture(let shortcut) = outcome else { return }
+        store.updateSettings {
+            $0.customShortcut = shortcut
+            $0.shortcutMode = ShortcutPolicy.customMode
+        }
+        onSettingsChanged()
+    }
+}
+
+/// The local key monitor behind `ShortcutRecordButton`; one per button.
+@MainActor
+final class ShortcutRecordingSession {
+    private var monitor: Any?
+    private var recorder = ShortcutRecorder()
+
+    func start(onOutcome: @escaping @MainActor (ShortcutRecorder.Outcome) -> Void) {
+        stop()
+        recorder = ShortcutRecorder()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) {
+            [weak self] event in
+            let keyCode = Int(event.keyCode)
+            let flags = UInt64(event.modifierFlags.rawValue)
+            let isKeyDown = event.type == .keyDown
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let outcome =
+                    isKeyDown
+                    ? self.recorder.keyDown(keyCode: keyCode, flags: flags)
+                    : self.recorder.flagsChanged(keyCode: keyCode, flags: flags)
+                if outcome != .pending { onOutcome(outcome) }
+            }
+            // A key being bound must not type, beep or fire a menu item.
+            return isKeyDown ? nil : event
+        }
+    }
+
+    func stop() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+}
+
 /// Copy: the icon morphs into a check with a ring pulse, then back.
 struct CopyIconButton: View {
     let text: String
@@ -1026,22 +1121,32 @@ struct SettingsView: View {
 
                 SettingsGroup("Dictation") {
                     SettingRow("Shortcut", help: shortcutHelp) {
-                        Picker("Shortcut", selection: Binding(
-                            get: { store.settings.shortcutMode },
-                            set: { value in
-                                store.updateSettings { $0.shortcutMode = value }
-                                onSettingsChanged()
+                        HStack(spacing: 8) {
+                            if !store.isRecordingShortcut {
+                                Picker("Shortcut", selection: Binding(
+                                    get: { store.settings.shortcutMode },
+                                    set: { value in
+                                        store.updateSettings { $0.shortcutMode = value }
+                                        onSettingsChanged()
+                                    }
+                                )) {
+                                    Text("Globe (fn) hold").tag("fn")
+                                    Text("Globe (fn) hold + Control Space")
+                                        .tag("fn_and_control_space")
+                                    Text("Right Option hold").tag("right_option")
+                                    Text("Right Option hold + Control Space").tag("both")
+                                    Text("Control Space toggle").tag("control_space")
+                                    if let custom = store.settings.customShortcut {
+                                        Text("Custom (\(custom.label))")
+                                            .tag(ShortcutPolicy.customMode)
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .fixedSize()
                             }
-                        )) {
-                            Text("Globe (fn) hold").tag("fn")
-                            Text("Globe (fn) hold + Control Space").tag("fn_and_control_space")
-                            Text("Right Option hold").tag("right_option")
-                            Text("Right Option hold + Control Space").tag("both")
-                            Text("Control Space toggle").tag("control_space")
+                            ShortcutRecordButton(store: store, onSettingsChanged: onSettingsChanged)
                         }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .fixedSize()
                     }
                     SettingRow(
                         "Show the bar between dictations",
@@ -1338,6 +1443,32 @@ struct SettingsView: View {
     private var shortcutHelp: String {
         var lines: [String] = []
         let latch = "Or tap it once to keep recording, then tap again to stop."
+        if store.isRecordingShortcut {
+            return "Press the key or chord to use, such as F13, Right Command or ⌃⌥Space. "
+                + "Press a modifier on its own and let go to use just that key. Esc cancels."
+        }
+        if store.settings.shortcutMode == ShortcutPolicy.customMode,
+            let custom = store.settings.customShortcut
+        {
+            if custom.isModifier && custom.keyCode == CustomShortcut.capsLockKeyCode {
+                lines.append("Press Caps Lock to start dictating; press it again to insert.")
+            } else {
+                lines.append("Hold \(custom.label) to talk; release to insert. " + latch)
+            }
+            if !custom.isModifier {
+                lines.append(
+                    store.accessibilityPermission
+                        ? "Phonon keeps \(custom.label) from also reaching other apps."
+                        : "With Accessibility off, \(custom.label) also reaches the app you "
+                            + "are in.")
+            }
+            if custom.isModifier && CustomShortcut.isGlobeKeyCode(custom.keyCode) {
+                lines.append(
+                    "macOS also acts on the Globe key. Set System Settings › Keyboard › "
+                        + "\"Press 🌐 key to\" to \"Do Nothing\" so it only records.")
+            }
+            return lines.joined(separator: "\n")
+        }
         if ShortcutPolicy.allows(mode: store.settings.shortcutMode, source: "right-option") {
             lines.append("Hold Right Option to talk; release to insert. " + latch)
         }
@@ -1823,15 +1954,18 @@ enum PermissionAttention: Equatable {
 
     static func items(
         inputMonitoring: Bool, microphone: Bool, accessibility: Bool, shortcutMode: String,
-        globeUsageType: Int?
+        globeUsageType: Int?, customShortcut: CustomShortcut? = nil
     ) -> [PermissionAttention] {
         var items: [PermissionAttention] = []
-        if !inputMonitoring && ShortcutPolicy.usesHoldKey(mode: shortcutMode) {
-            items.append(.inputMonitoring(key: ShortcutPolicy.holdKeyName(mode: shortcutMode)))
+        if !inputMonitoring
+            && ShortcutPolicy.usesHoldKey(mode: shortcutMode, customShortcut: customShortcut)
+        {
+            items.append(.inputMonitoring(key: ShortcutPolicy.holdKeyName(
+                mode: shortcutMode, customShortcut: customShortcut)))
         }
         if !microphone { items.append(.microphone) }
         if !accessibility { items.append(.accessibility) }
-        if ShortcutPolicy.allows(mode: shortcutMode, source: "fn"),
+        if ShortcutPolicy.usesGlobe(mode: shortcutMode, customShortcut: customShortcut),
             GlobeKeySetting.conflicts(usageType: globeUsageType)
         {
             items.append(.globeKey(action: GlobeKeySetting.action(usageType: globeUsageType)))

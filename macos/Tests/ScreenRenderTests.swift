@@ -327,6 +327,29 @@ final class ScreenRenderTests: XCTestCase {
         try snapshot(view, size: CGSize(width: 790, height: 2200), name: "settings_full")
     }
 
+    /// The Shortcut row with a bound custom key, and while it waits for one.
+    func testSettingsCustomShortcutRender() throws {
+        let store = store()
+        store.updateSettings {
+            $0.customShortcut = CustomShortcut(keyCode: 105, modifiers: 0, isModifier: false)
+            $0.shortcutMode = "custom"
+        }
+        func framed(_ store: NativeAppStore) -> some View {
+            SettingsView(store: store, onSettingsChanged: {}, onShowModelStatus: {})
+                .frame(width: 790)
+                .background(EmberTheme.background)
+                .foregroundStyle(EmberTheme.text)
+                .tint(EmberTheme.accent)
+        }
+        try snapshot(
+            framed(store), size: CGSize(width: 790, height: 700), name: "settings_custom_shortcut")
+        store.isRecordingShortcut = true
+        try snapshot(
+            framed(store), size: CGSize(width: 790, height: 700),
+            name: "settings_recording_shortcut")
+        store.isRecordingShortcut = false
+    }
+
     /// Settings with two apps pinned to a writing mode.
     func testSettingsWithPerAppModesRender() throws {
         let store = store()

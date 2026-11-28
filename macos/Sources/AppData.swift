@@ -88,6 +88,9 @@ struct NativeSettings: Codable, Equatable {
     var byokEnabled: Bool
     var byokBaseURL: String
     var byokModel: String
+    /// The key bound with "Set any key…" (`shortcut_mode` "custom"). Kept when a preset
+    /// is picked, so the picker can switch back to it.
+    var customShortcut: CustomShortcut?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -124,6 +127,7 @@ struct NativeSettings: Codable, Equatable {
         case byokEnabled = "byok_enabled"
         case byokBaseURL = "byok_base_url"
         case byokModel = "byok_model"
+        case customShortcut = "custom_shortcut"
     }
 
     init(
@@ -160,7 +164,8 @@ struct NativeSettings: Codable, Equatable {
         writingModesByApp: [String: String] = [:],
         byokEnabled: Bool = false,
         byokBaseURL: String = "",
-        byokModel: String = ""
+        byokModel: String = "",
+        customShortcut: CustomShortcut? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.streaming = streaming
@@ -196,6 +201,7 @@ struct NativeSettings: Codable, Equatable {
         self.byokEnabled = byokEnabled
         self.byokBaseURL = byokBaseURL
         self.byokModel = byokModel
+        self.customShortcut = customShortcut
     }
 
     init(from decoder: Decoder) throws {
@@ -295,6 +301,9 @@ struct NativeSettings: Codable, Equatable {
         byokEnabled = (try? values.decodeIfPresent(Bool.self, forKey: .byokEnabled)) ?? false
         byokBaseURL = ((try? values.decodeIfPresent(String.self, forKey: .byokBaseURL)) ?? nil) ?? ""
         byokModel = ((try? values.decodeIfPresent(String.self, forKey: .byokModel)) ?? nil) ?? ""
+        // A malformed entry reads as none; the mode then falls back to the default key.
+        customShortcut =
+            (try? values.decodeIfPresent(CustomShortcut.self, forKey: .customShortcut)) ?? nil
     }
 
     /// The two booleans `meeting_mode` replaced: read to migrate, and written alongside it
@@ -777,6 +786,9 @@ final class NativeAppStore: ObservableObject {
     @Published var selectedMicrophone = "Resolving…"
     @Published var availableMicrophones: [String] = []
     @Published var inputMonitoringAvailable = false
+    /// Settings is waiting for "Press any key…": the dictation shortcut must not fire
+    /// while the user presses the key being bound. Not persisted.
+    @Published var isRecordingShortcut = false
     @Published var permissionGuide: PermissionGuide?
     @Published var lastError: String?
     /// A page the main window should switch to, set by the app menu's
@@ -1459,7 +1471,7 @@ final class NativeAppStore: ObservableObject {
         PermissionAttention.items(
             inputMonitoring: inputMonitoringAvailable, microphone: microphonePermission,
             accessibility: accessibilityPermission, shortcutMode: settings.shortcutMode,
-            globeUsageType: globeUsageType)
+            globeUsageType: globeUsageType, customShortcut: settings.customShortcut)
     }
 
     func performAttentionAction(_ item: PermissionAttention) {

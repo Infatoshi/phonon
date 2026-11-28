@@ -338,23 +338,59 @@ enum ShortcutPolicy {
         case "fn": return ["fn"]
         case "control_space": return ["control-space"]
         case "fn_and_control_space": return ["fn", "control-space"]
+        case customMode: return ["custom"]
         default: return ["right-option", "control-space"]
         }
+    }
+
+    /// The mode Settings writes for a key bound with "Set any key…".
+    static let customMode = "custom"
+    /// What a fresh install uses; "custom" with no bound key falls back to it.
+    static let defaultMode = "fn"
+
+    /// As `sources(for:)`, with "custom" resolved: no bound key means the default mode.
+    static func sources(for mode: String, customShortcut: CustomShortcut?) -> Set<String> {
+        if mode == customMode && customShortcut == nil { return sources(for: defaultMode) }
+        return sources(for: mode)
     }
 
     static func allows(mode: String, source: String) -> Bool {
         sources(for: mode).contains(source)
     }
 
-    /// The mode has a hold key (fn or Right Option), which needs Input Monitoring.
+    static func allows(mode: String, source: String, customShortcut: CustomShortcut?) -> Bool {
+        sources(for: mode, customShortcut: customShortcut).contains(source)
+    }
+
+    /// The mode has a hold key (fn, Right Option, or a custom key), which needs Input
+    /// Monitoring.
     static func usesHoldKey(mode: String) -> Bool {
         let sources = sources(for: mode)
         return sources.contains("fn") || sources.contains("right-option")
+            || sources.contains("custom")
+    }
+
+    static func usesHoldKey(mode: String, customShortcut: CustomShortcut?) -> Bool {
+        if mode == customMode && customShortcut == nil { return usesHoldKey(mode: defaultMode) }
+        return usesHoldKey(mode: mode)
     }
 
     /// What the hold key is called in the UI.
     static func holdKeyName(mode: String) -> String {
         sources(for: mode).contains("fn") ? "Globe (fn)" : "Right Option"
+    }
+
+    static func holdKeyName(mode: String, customShortcut: CustomShortcut?) -> String {
+        if mode == customMode, let customShortcut { return customShortcut.label }
+        return holdKeyName(mode: mode == customMode ? defaultMode : mode)
+    }
+
+    /// The Globe key is what starts dictation, as a preset or bound on its own.
+    static func usesGlobe(mode: String, customShortcut: CustomShortcut?) -> Bool {
+        if mode == customMode, let customShortcut {
+            return customShortcut.isModifier && CustomShortcut.isGlobeKeyCode(customShortcut.keyCode)
+        }
+        return allows(mode: mode, source: "fn", customShortcut: customShortcut)
     }
 }
 
@@ -2516,6 +2552,21 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var fnEdges = HoldKeyEdges()
     private var fnTapLatch = HoldKeyTapLatch()
     private var optionTapLatch = HoldKeyTapLatch()
+    private var customTapLatch = HoldKeyTapLatch()
+    /// The key bound in Settings ("custom" mode), matched on the tap thread: whether a
+    /// key event is swallowed has to be decided inside the tap callback.
+    nonisolated private let customMatcher =
+        OSAllocatedUnfairLock<CustomShortcutMatcher?>(uncheckedState: nil)
+    /// `NativeAppStore.isRecordingShortcut`, readable from the tap thread.
+    nonisolated private let recordingShortcut = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private var recordingShortcutWatch: AnyCancellable?
+    /// The tap is an active `.defaultTap` (a bound non-modifier key is kept from other
+    /// apps), not `.listenOnly`.
+    private var customTapActiveMode = false
+    /// Phonon's own posted events (the paste keystroke) are never a shortcut press.
+    nonisolated static let ownPID = Int64(ProcessInfo.processInfo.processIdentifier)
+    /// What the Carbon toggle hotkey is registered as, so a change re-registers it.
+    private var toggleHotKeyChord: (keyCode: UInt32, modifiers: UInt32, id: UInt32)?
     /// Hears speech from the start of every dictation; acted on only once a tap latched it.
     private var latchAutoStop = LatchAutoStop(startedAt: 0)
     private var latchAutoStopTimer: Timer?
@@ -2660,6 +2711,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         showMainWindow()
         startEngine()
         installToggleHandler()
+        watchShortcutRecording()
         syncToggleHotKey()
         startSecureInputMonitor()
         installHotkey()
@@ -3011,7 +3063,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             microphone: appStore.microphonePermission,
             accessibility: appStore.accessibilityPermission,
             shortcutMode: appStore.settings.shortcutMode,
-            globeUsageType: GlobeKeySetting.currentUsageType())
+            globeUsageType: GlobeKeySetting.currentUsageType(),
+            customShortcut: appStore.settings.customShortcut)
         guard now != lastPermissionState else { return }
         appStore.refreshPermissions()  // calls refreshPermissionDependentServices
         refreshStatusTitle()
@@ -3062,6 +3115,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         refreshStatusTitle()
         if enginesReady { sendOwnEndpoint() }
         syncToggleHotKey()
+        syncHotkeyTap()
         competitors.settingsChanged()
         meetings.settingsChanged()
     }
@@ -3608,12 +3662,13 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func toggleRecordFromKeyboard(source: String, eventNs: UInt64, callbackNs: UInt64) {
-        guard shortcutAllows(source: source) else { return }
+        guard shortcutAllows(source: source), !appStore.isRecordingShortcut else { return }
         if isRecording {
             stopDictation(source: source, eventNs: eventNs, callbackNs: callbackNs)
         } else {
             startDictation(source: source, eventNs: eventNs, callbackNs: callbackNs)
-            if isRecording, LatchAutoStop.watchesToggle(source: source) {
+            // The custom chord's Carbon fallback (Secure Input) is a press-only toggle too.
+            if isRecording, LatchAutoStop.watchesToggle(source: source) || source == "custom" {
                 toggleLatched = true
                 armLatchAutoStop()
             }
@@ -3879,7 +3934,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func checkLatchAutoStop() {
-        guard isRecording, fnTapLatch.latched || optionTapLatch.latched || toggleLatched else {
+        guard isRecording,
+            fnTapLatch.latched || optionTapLatch.latched || customTapLatch.latched
+                || toggleLatched
+        else {
             stopLatchAutoStop()
             return
         }
@@ -3888,6 +3946,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         // The key is up (it latched), so the next press must start, not stop.
         fnTapLatch.reset()
         optionTapLatch.reset()
+        customTapLatch.reset()
         toggleLatched = false
         switch decision {
         case .commit:
@@ -4057,7 +4116,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func shortcutAllows(source: String) -> Bool {
-        ShortcutPolicy.allows(mode: appStore.settings.shortcutMode, source: source)
+        ShortcutPolicy.allows(
+            mode: appStore.settings.shortcutMode, source: source,
+            customShortcut: appStore.settings.customShortcut)
     }
 
     /// Read the browser tab (or Electron page) URL off the main thread. A
@@ -4178,6 +4239,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func startSecureInputMonitor() {
         guard SecureInputMonitor.runsNormally else { return }
         secureInput.shortcutMode = { [weak self] in self?.appStore.settings.shortcutMode ?? "" }
+        secureInput.customShortcut = { [weak self] in self?.appStore.settings.customShortcut }
         secureInput.onTransition = { [weak self] transition in
             guard let self else { return }
             switch transition {
@@ -4198,7 +4260,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         secureInput.onVerify = { [weak self] in
             guard let self, self.toggleHotKey == nil else { return }
-            NSLog("phonon: Ctrl+Space hotkey missing under secure input; registering again")
+            NSLog("phonon: shortcut hotkey missing under secure input; registering again")
             self.syncToggleHotKey()
         }
         secureInput.start()
@@ -4432,13 +4494,21 @@ final class AppController: NSObject, NSApplicationDelegate {
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-        let callback: EventHandlerUPP = { _, _, refcon in
+        let callback: EventHandlerUPP = { _, event, refcon in
             guard let refcon else { return OSStatus(eventNotHandledErr) }
             let app = Unmanaged<AppController>.fromOpaque(refcon).takeUnretainedValue()
             let callbackNs = DispatchTime.now().uptimeNanoseconds
+            var hotKeyID = EventHotKeyID()
+            let status = GetEventParameter(
+                event, EventParamName(kEventParamDirectObject),
+                EventParamType(typeEventHotKeyID), nil,
+                MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
+            let source =
+                status == noErr && hotKeyID.id == AppController.customHotKeyID
+                ? "custom" : "control-space"
             Task { @MainActor in
                 app.toggleRecordFromKeyboard(
-                    source: "control-space", eventNs: callbackNs, callbackNs: callbackNs)
+                    source: source, eventNs: callbackNs, callbackNs: callbackNs)
             }
             return noErr
         }
@@ -4458,26 +4528,52 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// Registers the toggle hotkey only while the shortcut mode uses it. Carbon
     /// hotkeys work without Input Monitoring, unlike the hold keys, but a
     /// registered one never reaches other apps.
+    ///
+    /// A custom modifier+key chord is registered the same way, but only while Secure Event
+    /// Input hides its key-downs from the event tap (the tap handles it otherwise, and both
+    /// at once would toggle twice). Nothing is registered while Settings records a key.
     private func syncToggleHotKey() {
-        let wanted = shortcutAllows(source: "control-space")
-        if !wanted, let toggleHotKey {
+        let wanted = wantedToggleChord()
+        let current = toggleHotKey == nil ? nil : toggleHotKeyChord
+        if let current, let wanted, current == wanted { return }
+        if current == nil && wanted == nil { return }
+        if let toggleHotKey {
             UnregisterEventHotKey(toggleHotKey)
             self.toggleHotKey = nil
-        } else if wanted, toggleHotKey == nil {
-            let hotKeyId = EventHotKeyID(signature: 0x50484F4E, id: 1)  // PHON
-            let status = RegisterEventHotKey(
-                UInt32(kVK_Space),
-                UInt32(controlKey),
-                hotKeyId,
-                GetApplicationEventTarget(),
-                0,
-                &toggleHotKey
-            )
-            if status != noErr {
-                toggleHotKey = nil
-                NSLog("phonon: Ctrl+Space registration failed (\(status))")
-            }
         }
+        toggleHotKeyChord = nil
+        guard let wanted else { return }
+        let hotKeyId = EventHotKeyID(signature: 0x50484F4E, id: wanted.id)  // PHON
+        let status = RegisterEventHotKey(
+            wanted.keyCode,
+            wanted.modifiers,
+            hotKeyId,
+            GetApplicationEventTarget(),
+            0,
+            &toggleHotKey
+        )
+        if status != noErr {
+            toggleHotKey = nil
+            NSLog("phonon: shortcut hotkey registration failed (\(status), id \(wanted.id))")
+        } else {
+            toggleHotKeyChord = wanted
+        }
+    }
+
+    nonisolated static let controlSpaceHotKeyID: UInt32 = 1
+    nonisolated static let customHotKeyID: UInt32 = 2
+
+    private func wantedToggleChord() -> (keyCode: UInt32, modifiers: UInt32, id: UInt32)? {
+        guard !appStore.isRecordingShortcut else { return nil }
+        if shortcutAllows(source: "control-space") {
+            return (UInt32(kVK_Space), UInt32(controlKey), Self.controlSpaceHotKeyID)
+        }
+        if shortcutAllows(source: "custom"), secureInput.state.isSecureInputEnabled,
+            let chord = appStore.settings.customShortcut?.carbonKeyAndModifiers
+        {
+            return (chord.keyCode, chord.modifiers, Self.customHotKeyID)
+        }
+        return nil
     }
 
     private func installHotkey() {
@@ -4486,10 +4582,12 @@ final class AppController: NSObject, NSApplicationDelegate {
             appStore.inputMonitoringAvailable = CGEvent.tapIsEnabled(tap: eventTap)
             return
         }
-        // Key-downs are listened to only so edit learning can tell a sent
-        // message from a cleared field; they are ignored unless a field is
-        // being watched, and only their category is kept.
+        syncCustomMatcher()
+        // Key-downs are listened to so edit learning can tell a sent message from a
+        // cleared field (ignored unless a field is being watched, and only their
+        // category is kept), and with key-ups for a custom key bound in Settings.
         let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             guard let refcon else { return Unmanaged.passUnretained(event) }
             let app = Unmanaged<AppController>.fromOpaque(refcon).takeUnretainedValue()
@@ -4504,25 +4602,36 @@ final class AppController: NSObject, NSApplicationDelegate {
                 AppController.onMain { app.resyncHoldKeys(held: held, reason: reason) }
                 return Unmanaged.passUnretained(event)
             }
-            app.handleCGEvent(type: type, event: event)
+            // A matched custom key is kept from other apps (only an active tap can).
+            if app.handleCGEvent(type: type, event: event) { return nil }
             return Unmanaged.passUnretained(event)
         }
-        guard
-            let tap = CGEvent.tapCreate(
+        let makeTap = { (options: CGEventTapOptions) in
+            CGEvent.tapCreate(
                 tap: .cgSessionEventTap,
                 place: .headInsertEventTap,
-                options: .listenOnly,
+                options: options,
                 eventsOfInterest: CGEventMask(mask),
                 callback: callback,
                 userInfo: Unmanaged.passUnretained(self).toOpaque()
             )
-        else {
+        }
+        var active = wantsActiveTap()
+        var created = active ? makeTap(.defaultTap) : nil
+        if active && created == nil {
+            NSLog("phonon: active event tap unavailable; custom key will also reach other apps")
+            active = false
+        }
+        if created == nil { created = makeTap(.listenOnly) }
+        guard let tap = created else {
             appStore.inputMonitoringAvailable = false
-            NSLog("phonon: Globe/Right-Option unavailable (Input Monitoring not granted)")
+            NSLog("phonon: hold key unavailable (Input Monitoring not granted)")
             // Once per launch: macOS shows its own prompt the first time and adds
             // Phonon to the Input Monitoring list, so only the switch is left.
             if !requestedInputMonitoring
-                && ShortcutPolicy.usesHoldKey(mode: appStore.settings.shortcutMode)
+                && ShortcutPolicy.usesHoldKey(
+                    mode: appStore.settings.shortcutMode,
+                    customShortcut: appStore.settings.customShortcut)
             {
                 requestedInputMonitoring = true
                 _ = CGRequestListenEventAccess()
@@ -4531,6 +4640,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
         eventTap = tap
+        customTapActiveMode = active
         eventTapPort.withLockUnchecked { $0 = tap }
         appStore.inputMonitoringAvailable = true
         let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
@@ -4554,13 +4664,56 @@ final class AppController: NSObject, NSApplicationDelegate {
             appStore.inputMonitoringAvailable = false
             return
         }
-        if let eventTap, CFMachPortIsValid(eventTap) {
+        if let eventTap, CFMachPortIsValid(eventTap), customTapActiveMode == wantsActiveTap() {
             CGEvent.tapEnable(tap: eventTap, enable: true)
             appStore.inputMonitoringAvailable = CGEvent.tapIsEnabled(tap: eventTap)
             return
         }
         removeEventTap()
         installHotkey()
+    }
+
+    /// A bound non-modifier key (F13, ⌃Space) must not also type into the focused app,
+    /// which takes an active tap, and that takes Accessibility. A modifier never needs it.
+    private func wantsActiveTap() -> Bool {
+        guard shortcutAllows(source: "custom"),
+            let custom = appStore.settings.customShortcut, !custom.isModifier
+        else { return false }
+        return AXIsProcessTrusted()
+    }
+
+    /// After a settings change: the matcher follows the bound key, and the tap is
+    /// re-created when it has to switch between listening and swallowing.
+    private func syncHotkeyTap() {
+        syncCustomMatcher()
+        guard let eventTap, CFMachPortIsValid(eventTap) else { return }
+        guard customTapActiveMode != wantsActiveTap() else { return }
+        removeEventTap()
+        installHotkey()
+    }
+
+    /// The tap thread's matcher for the bound key: kept (with its held state) while the key
+    /// is unchanged, replaced when it changes, and cleared outside custom mode.
+    private func syncCustomMatcher() {
+        let wanted = shortcutAllows(source: "custom") ? appStore.settings.customShortcut : nil
+        let changed = customMatcher.withLockUnchecked { matcher -> Bool in
+            guard matcher?.shortcut != wanted else { return false }
+            matcher = wanted.map { CustomShortcutMatcher(shortcut: $0) }
+            return true
+        }
+        if changed { customTapLatch.reset() }
+    }
+
+    /// Settings started or stopped waiting for a key to bind.
+    private func watchShortcutRecording() {
+        recordingShortcutWatch = appStore.$isRecordingShortcut
+            .removeDuplicates()
+            .sink { [weak self] recording in
+                guard let self else { return }
+                self.recordingShortcut.withLock { $0 = recording }
+                // Let ⌃Space reach the recorder; the Carbon hotkey would take it first.
+                DispatchQueue.main.async { self.syncToggleHotKey() }
+            }
     }
 
     private func removeEventTap() {
@@ -4573,18 +4726,22 @@ final class AppController: NSObject, NSApplicationDelegate {
         eventTap = nil
     }
 
-    nonisolated private func handleCGEvent(type: CGEventType, event: CGEvent) {
+    /// One tap event. Returns true when it is the bound custom key, to be kept from other
+    /// apps (meaningful only on an active tap).
+    nonisolated private func handleCGEvent(type: CGEventType, event: CGEvent) -> Bool {
+        let swallow = handleCustomShortcut(type: type, event: event)
+        if swallow { return true }
         if type == .keyDown {
-            guard editKeyWatch.withLock({ $0 }) else { return }
+            guard editKeyWatch.withLock({ $0 }) else { return false }
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
-            guard Self.isChordKeyDown(keyCode: keyCode) else { return }
+            guard Self.isChordKeyDown(keyCode: keyCode) else { return false }
             let flags = event.flags
             Self.onMain {
                 self.editLearning.noteKey(
                     keyCode: keyCode, command: flags.contains(.maskCommand),
                     option: flags.contains(.maskAlternate), shift: flags.contains(.maskShift))
             }
-            return
+            return false
         }
         if type == .flagsChanged {
             let flags = event.flags
@@ -4623,6 +4780,48 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        return false
+    }
+
+    /// The key bound in Settings: edges go to the main thread in order, like the other
+    /// hold keys; the return value says whether the event is kept from other apps.
+    nonisolated private func handleCustomShortcut(type: CGEventType, event: CGEvent) -> Bool {
+        guard type == .flagsChanged || type == .keyDown || type == .keyUp else { return false }
+        // Phonon's own paste keystroke is never a press; Settings recording sees every key.
+        guard event.getIntegerValueField(.eventSourceUnixProcessID) != Self.ownPID,
+            !recordingShortcut.withLock({ $0 })
+        else { return false }
+        let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        let flags = event.flags.rawValue
+        guard
+            let result = customMatcher.withLockUnchecked({ matcher -> CustomShortcutMatcher.Result? in
+                guard matcher != nil else { return nil }
+                switch type {
+                case .flagsChanged:
+                    return matcher?.flagsChanged(
+                        keyCode: keyCode, flags: flags,
+                        sessionFlags: { CGEventSource.flagsState(.combinedSessionState).rawValue })
+                case .keyDown:
+                    return matcher?.keyDown(
+                        keyCode: keyCode, flags: flags,
+                        isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+                default:
+                    return matcher?.keyUp(keyCode: keyCode, flags: flags)
+                }
+            })
+        else { return false }
+        if result.edge != .none {
+            let eventNs = event.timestamp
+            let callbackNs = DispatchTime.now().uptimeNanoseconds
+            Self.onMain {
+                guard self.shortcutAllows(source: "custom") else {
+                    self.customTapLatch.reset()
+                    return
+                }
+                self.holdKey(result.edge, source: "custom", eventNs: eventNs, callbackNs: callbackNs)
+            }
+        }
+        return result.swallow
     }
 
     /// kVK_Function: the flags-changed event of the Globe/fn key itself.
@@ -4665,17 +4864,28 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func tapLatch(for source: String) -> HoldKeyTapLatch {
-        source == "fn" ? fnTapLatch : optionTapLatch
+        switch source {
+        case "fn": return fnTapLatch
+        case "custom": return customTapLatch
+        default: return optionTapLatch
+        }
     }
 
     private func setTapLatch(_ latch: HoldKeyTapLatch, for source: String) {
-        if source == "fn" { fnTapLatch = latch } else { optionTapLatch = latch }
+        switch source {
+        case "fn": fnTapLatch = latch
+        case "custom": customTapLatch = latch
+        default: optionTapLatch = latch
+        }
     }
 
     /// One edge of a hold key through its tap latch.
     private func holdKey(
         _ edge: HoldKeyEdges.Edge, source: String, eventNs: UInt64, callbackNs: UInt64
     ) {
+        // Settings is recording a key to bind: a press must not start a dictation (a
+        // release still ends one, so nothing is left recording).
+        if appStore.isRecordingShortcut && (edge == .down || edge == .repress) { return }
         var latch = tapLatch(for: source)
         // Something else (Ctrl+Space, the menu) may have ended a latched
         // recording; the next press must start, not stop.
@@ -4726,6 +4936,16 @@ final class AppController: NSObject, NSApplicationDelegate {
         if optionEdges.isDown && !held.contains(.maskAlternate) {
             holdKey(optionEdges.update(pressed: false, ownKey: false), source: "right-option",
                 eventNs: nowNs, callbackNs: nowNs)
+        }
+        let edge = customMatcher.withLockUnchecked { matcher -> HoldKeyEdges.Edge in
+            guard let shortcut = matcher?.shortcut else { return .none }
+            let keyIsDown: Bool? = shortcut.isModifier
+                ? nil
+                : CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(shortcut.keyCode))
+            return matcher?.resync(heldFlags: held.rawValue, keyIsDown: keyIsDown).edge ?? .none
+        }
+        if edge != .none, shortcutAllows(source: "custom") {
+            holdKey(edge, source: "custom", eventNs: nowNs, callbackNs: nowNs)
         }
     }
 

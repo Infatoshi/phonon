@@ -51,9 +51,8 @@ pub const LEGACY_HISTORY: &str = "history.txt";
 /// The default dictation key's setting name.
 pub const DEFAULT_SHORTCUT: &str = "rightctrl";
 
-/// The keys the settings window and the tray offer, as (setting name, label).
-/// Linux reads evdev, which has no Ctrl+Space chord.
-#[cfg(windows)]
+/// The keys the settings window and the tray offer, as (setting name, label). Any other key or
+/// chord can be recorded in the settings window or written by hand (`shortcut::Shortcut::parse`).
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("rightctrl", "Right Ctrl"),
     ("rightalt", "Right Alt"),
@@ -62,14 +61,14 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("capslock", "Caps Lock"),
     ("f13", "F13"),
 ];
-#[cfg(not(windows))]
-pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("rightctrl", "Right Ctrl"),
-    ("rightalt", "Right Alt"),
-    ("rightshift", "Right Shift"),
-    ("capslock", "Caps Lock"),
-    ("f13", "F13"),
-];
+
+/// A setting name as the keyboard prints it ("ctrl+shift+d" is "Ctrl+Shift+D"); a name that
+/// does not parse reads as the default key, which is what the hook falls back to.
+pub fn shortcut_label(name: &str) -> String {
+    crate::shortcut::Shortcut::parse(name)
+        .map(|shortcut| shortcut.label())
+        .unwrap_or_else(|_| "Right Ctrl".into())
+}
 
 /// The retention choices the Mac offers (0 keeps history until it is cleared).
 pub const RETENTION_CHOICES: [u32; 4] = [0, 7, 30, 90];
@@ -544,8 +543,14 @@ mod tests {
     #[test]
     fn the_offered_shortcuts_resolve_on_this_platform() {
         assert_eq!(SHORTCUTS[0].0, DEFAULT_SHORTCUT);
-        for (name, _) in SHORTCUTS {
-            assert!(!name.is_empty());
+        for (name, label) in SHORTCUTS {
+            assert_eq!(shortcut_label(name), *label);
+            assert_eq!(
+                crate::shortcut::Shortcut::parse(name).unwrap().canonical(),
+                *name
+            );
         }
+        assert_eq!(shortcut_label("ctrl+shift+d"), "Ctrl+Shift+D");
+        assert_eq!(shortcut_label("rihgtctrl"), "Right Ctrl");
     }
 }

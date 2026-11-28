@@ -37,25 +37,37 @@ use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardLayout, GetLastInputInfo, SendInput, VkKeyScanExW, INPUT,
-    INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, VK_CONTROL,
+    INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer,
     SetWindowsHookExW, SystemParametersInfoW, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, HHOOK,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, SPI_GETKEYBOARDDELAY, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, SPI_GETKEYBOARDDELAY, WH_KEYBOARD_LL,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
+
+use crate::shortcut::{decode_win_spec, Modifiers, Shortcut};
 
 use super::watchdog::{
     is_altgr_synthetic_lctrl, needs_menu_bar_mask, repeat_delay_from_spi, tick_distance_u32,
     HookWatchdog, PHONON_INJECTED_EXTRA_INFO, VK_MENU_MASK,
 };
 
-/// Virtual key codes Phonon can be bound to.
+/// Virtual key codes of the menu's keys, the modifiers and the Copilot key. Any other key is
+/// bound through `shortcut.rs`.
 const VK_RCONTROL: u32 = 0xA3;
 const VK_LCONTROL: u32 = 0xA2;
 const VK_RMENU: u32 = 0xA5;
+const VK_LMENU: u32 = 0xA4;
 const VK_RSHIFT: u32 = 0xA1;
+const VK_LSHIFT: u32 = 0xA0;
+const VK_LWIN: u32 = 0x5B;
+const VK_RWIN: u32 = 0x5C;
+/// Either side's Shift, Ctrl, Alt: what `GetAsyncKeyState` answers for both at once.
+const VK_SHIFT_ANY: u32 = 0x10;
+const VK_CONTROL_ANY: u32 = 0x11;
+const VK_MENU_ANY: u32 = 0x12;
 const VK_CAPITAL: u32 = 0x14;
 const VK_F13: u32 = 0x7C;
 const VK_SPACE: u32 = 0x20;
@@ -74,37 +86,22 @@ pub const CHOICES: [(&str, u32); 6] = [
     ("f13", VK_F13),
 ];
 
-/// Resolve a key name to a code. Unknown names are rejected so a typo in the
-/// setting cannot silently leave the user with no dictation key.
+/// Resolve a key name (any key or chord, `shortcut::Shortcut::parse`) to the hook's packed
+/// spec, `(modifiers << 16) | virtual key`. Unknown names are rejected so a typo in the setting
+/// cannot silently leave the user with no dictation key.
 pub fn key_code(name: &str) -> Result<u32> {
-    let code = match name.trim().to_ascii_lowercase().as_str() {
-        "rightctrl" | "right_ctrl" | "rctrl" => VK_RCONTROL,
-        "leftctrl" | "left_ctrl" | "lctrl" => VK_LCONTROL,
-        "rightalt" | "right_alt" | "ralt" => VK_RMENU,
-        "rightshift" | "right_shift" | "rshift" => VK_RSHIFT,
-        "capslock" | "caps" => VK_CAPITAL,
-        "f13" => VK_F13,
-        "ctrlspace" | "ctrl_space" | "ctrl+space" => KEY_CTRL_SPACE,
-        other => bail!(
-            "unknown hotkey {other:?}; use rightctrl, leftctrl, rightalt, rightshift, capslock, f13, or ctrlspace"
-        ),
-    };
-    Ok(code)
+    let shortcut = Shortcut::parse(name)?;
+    shortcut.to_win_spec().ok_or_else(|| {
+        anyhow::anyhow!("hotkey {name:?} is a Linux key code; Windows needs a key name or vk:0xNN")
+    })
 }
 
 /// The key as the keyboard prints it, for the tooltip, the menu and the balloons.
 /// The setting's spelling ("rightctrl") is not something a user reads.
-pub fn key_label(code: u32) -> &'static str {
-    match code {
-        VK_RCONTROL => "Right Ctrl",
-        VK_LCONTROL => "Left Ctrl",
-        VK_RMENU => "Right Alt",
-        VK_RSHIFT => "Right Shift",
-        VK_CAPITAL => "Caps Lock",
-        VK_F13 => "F13",
-        KEY_CTRL_SPACE => "Ctrl+Space",
-        _ => "the dictation key",
-    }
+pub fn key_label(code: u32) -> String {
+    decode_win_spec(code)
+        .map(|shortcut| shortcut.label())
+        .unwrap_or_else(|| "the dictation key".into())
 }
 
 /// The saved key: `shortcut_mode` in settings.json, or `hotkey.txt` from before it.
@@ -119,7 +116,7 @@ fn user_chose() -> bool {
 }
 
 /// The key Phonon starts with, as its display label and code.
-pub fn configured_key() -> (&'static str, u32) {
+pub fn configured_key() -> (String, u32) {
     let name = std::env::var("PHONON_WIN_HOTKEY")
         .ok()
         .or_else(saved_name)
@@ -135,18 +132,16 @@ pub fn configured_key() -> (&'static str, u32) {
 }
 
 /// The key in use right now (it can change from the tray menu).
-pub fn current_key() -> (&'static str, u32) {
+pub fn current_key() -> (String, u32) {
     let code = WATCHED.load(Ordering::Relaxed);
     (key_label(code), code)
 }
 
-/// Use `code` from now on and remember it across restarts.
+/// Use `code` (any packed spec, a menu key or not) from now on and remember it across restarts.
 pub fn choose(code: u32) -> Result<()> {
-    let name = CHOICES
-        .iter()
-        .find(|(_, c)| *c == code)
-        .map(|(name, _)| *name)
-        .ok_or_else(|| anyhow::anyhow!("not a menu key: {code:#x}"))?;
+    let name = decode_win_spec(code)
+        .ok_or_else(|| anyhow::anyhow!("not a key: {code:#x}"))?
+        .canonical();
     crate::settings::set(crate::settings::SHORTCUT_MODE, name.into())?;
     switch_to(code);
     Ok(())
@@ -154,7 +149,7 @@ pub fn choose(code: u32) -> Result<()> {
 
 /// Called on the worker's tick when settings.json changed: follow a key picked
 /// in the settings window. Returns the new key's label when it moved.
-pub fn follow_settings() -> Option<&'static str> {
+pub fn follow_settings() -> Option<String> {
     let (label, code) = configured_key();
     if code == WATCHED.load(Ordering::Relaxed) {
         return None;
@@ -168,6 +163,7 @@ fn switch_to(code: u32) {
     reset_latch();
     HELD.store(false, Ordering::SeqCst);
     COMBO.store(false, Ordering::SeqCst);
+    SWALLOW_TRIGGER.store(false, Ordering::SeqCst);
     WATCHED.store(code, Ordering::SeqCst);
 }
 
@@ -185,7 +181,7 @@ fn layout_uses_altgr() -> bool {
 
 /// Called on the main thread after the hook saw the Copilot key. Returns the
 /// new key's label when Phonon moved off Right Ctrl, for the balloon.
-pub fn on_copilot_key() -> Option<&'static str> {
+pub fn on_copilot_key() -> Option<String> {
     if user_chose() || RIGHT_CTRL_SEEN.load(Ordering::Relaxed) {
         return None;
     }
@@ -217,8 +213,11 @@ static WATCHED: AtomicU32 = AtomicU32::new(VK_RCONTROL);
 /// A Right Ctrl press was seen, so this keyboard has the default key.
 static RIGHT_CTRL_SEEN: AtomicBool = AtomicBool::new(false);
 static COPILOT_SEEN: AtomicBool = AtomicBool::new(false);
-/// Ctrl+Space: the Space press that started dictation is still down.
+/// A chord (Ctrl+Space, Alt+D): the key press that started dictation is still open.
 static COMBO: AtomicBool = AtomicBool::new(false);
+/// A chord ended on its modifier's release while its key was still down: the key's
+/// repeats and release are swallowed too, as its press was.
+static SWALLOW_TRIGGER: AtomicBool = AtomicBool::new(false);
 /// Whether the dictation key is down right now, so auto-repeat can be dropped.
 static HELD: AtomicBool = AtomicBool::new(false);
 /// `GetTickCount` at the hook's last callback, for the watchdog.
@@ -463,12 +462,8 @@ pub fn watchdog_tick() {
         }
 
         if HELD.load(Ordering::SeqCst) {
-            let watched = WATCHED.load(Ordering::Relaxed);
-            let vk = if watched == KEY_CTRL_SPACE {
-                VK_SPACE
-            } else {
-                watched
-            };
+            // a chord's key, not its modifiers
+            let vk = WATCHED.load(Ordering::Relaxed) & 0xFFFF;
             let async_down = unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
             let maybe_down = async_down || !LAST_EVENT_WATCHED.load(Ordering::Relaxed);
             tick.heal = HookWatchdog::should_heal_stuck_hold(
@@ -514,6 +509,7 @@ fn heal_stuck_hold() -> bool {
         return false;
     }
     COMBO.store(false, Ordering::SeqCst);
+    SWALLOW_TRIGGER.store(false, Ordering::SeqCst);
     LAST_EVENT_WATCHED.store(false, Ordering::Relaxed);
     let now = state.started.elapsed().as_nanos() as u64;
     let action = state.latch.key_up(now);
@@ -527,19 +523,46 @@ fn heal_stuck_hold() -> bool {
 /// release does not open the focused window's menu bar or the Start menu and
 /// take the paste. Never called with the hook state locked.
 fn tap_menu_mask() {
-    let key = |up: bool| {
+    send_mask_then(None);
+}
+
+/// The menu-bar mask, then (with `release`) a modifier's key-up the hook swallowed, re-sent
+/// behind the mask: an Alt or Win that ended a chord still reaches the system as released, so
+/// it is never left stuck down, and its release opens no menu.
+fn send_mask_then(release: Option<&KBDLLHOOKSTRUCT>) {
+    let key = |vk: u16, scan: u16, flags: u32| {
         let mut input: INPUT = unsafe { std::mem::zeroed() };
         input.r#type = INPUT_KEYBOARD;
         input.Anonymous.ki = KEYBDINPUT {
-            wVk: VK_MENU_MASK,
-            wScan: 0,
-            dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+            wVk: vk,
+            wScan: scan,
+            dwFlags: flags,
             time: 0,
             dwExtraInfo: PHONON_INJECTED_EXTRA_INFO,
         };
         input
     };
-    let events = [key(false), key(true)];
+    // no allocation: this runs inside the hook
+    let mut events = [
+        key(VK_MENU_MASK, 0, 0),
+        key(VK_MENU_MASK, 0, KEYEVENTF_KEYUP),
+        key(0, 0, 0),
+    ];
+    let mut count = 2;
+    if let Some(event) = release {
+        let extended = if event.flags & LLKHF_EXTENDED != 0 {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        events[2] = key(
+            event.vkCode as u16,
+            event.scanCode as u16,
+            KEYEVENTF_KEYUP | extended,
+        );
+        count = 3;
+    }
+    let events = &events[..count];
     unsafe {
         SendInput(
             events.len() as u32,
@@ -579,26 +602,88 @@ enum Edge {
     Ignore,
 }
 
-/// Map one hook event to an edge of the watched key. `ctrl_down` is the Control
-/// state at the time of the event; `combo` is whether a Ctrl+Space press is open.
-fn edge(watched: u32, vk: u32, down: bool, ctrl_down: bool, combo: bool) -> Edge {
-    if watched == KEY_CTRL_SPACE {
-        if vk != VK_SPACE {
-            return Edge::Ignore;
-        }
-        return match (down, ctrl_down || combo, combo) {
-            (true, true, _) => Edge::Down,
-            (false, _, true) => Edge::Up,
+/// The modifier a left- or right-hand modifier key is, as the hook reports them.
+fn modifier_of(vk: u32) -> Modifiers {
+    match vk {
+        VK_LCONTROL | VK_RCONTROL | VK_CONTROL_ANY => Modifiers::CTRL,
+        VK_LMENU | VK_RMENU | VK_MENU_ANY => Modifiers::ALT,
+        VK_LSHIFT | VK_RSHIFT | VK_SHIFT_ANY => Modifiers::SHIFT,
+        VK_LWIN | VK_RWIN => Modifiers::WIN,
+        _ => Modifiers::NONE,
+    }
+}
+
+/// Map one hook event to an edge of the watched key (`watched` is a packed spec,
+/// `(modifiers << 16) | vk`). `held_mods` is the modifier state at the time of the
+/// event; `combo` is whether a chord's press is open.
+///
+/// A key alone fires whatever else is held. A chord starts only with exactly its
+/// modifiers held (Ctrl+Space is not Ctrl+Shift+Space) and ends on the release of
+/// its key or of any of its modifiers, whichever comes first.
+fn edge(watched: u32, vk: u32, down: bool, held_mods: Modifiers, combo: bool) -> Edge {
+    let trigger = watched & 0xFFFF;
+    let mods = Modifiers::from_bits((watched >> 16) as u8).unwrap_or(Modifiers::NONE);
+    if mods.is_empty() {
+        return match (vk == trigger, down) {
+            (false, _) => Edge::Ignore,
+            (true, true) => Edge::Down,
+            (true, false) => Edge::Up,
+        };
+    }
+    if vk == trigger {
+        // the trigger's own modifier bit (a chord such as Ctrl+Right Shift) is not a held modifier
+        let held = held_mods.without(modifier_of(trigger));
+        return match (down, combo) {
+            // auto-repeat while held, even after a modifier release the hook never saw
+            (true, true) => Edge::Down,
+            (true, false) if held == mods => Edge::Down,
+            (false, true) => Edge::Up,
             _ => Edge::Ignore,
         };
     }
-    if vk != watched {
-        return Edge::Ignore;
+    // a required modifier let go first ends the chord; the modifier itself is never swallowed
+    if !down && combo && mods.contains(modifier_of(vk)) && !modifier_of(vk).is_empty() {
+        return Edge::Up;
     }
-    if down {
-        Edge::Down
-    } else {
-        Edge::Up
+    Edge::Ignore
+}
+
+/// The modifiers down right now, from the system's own key state.
+fn held_modifiers() -> Modifiers {
+    let down = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+    let mut mods = Modifiers::NONE;
+    if down(VK_CONTROL_ANY) {
+        mods = mods | Modifiers::CTRL;
+    }
+    if down(VK_MENU_ANY) {
+        mods = mods | Modifiers::ALT;
+    }
+    if down(VK_SHIFT_ANY) {
+        mods = mods | Modifiers::SHIFT;
+    }
+    if down(VK_LWIN) || down(VK_RWIN) {
+        mods = mods | Modifiers::WIN;
+    }
+    mods
+}
+
+/// The settings window's key recorder (window.rs): which virtual keys are down now,
+/// indexed by virtual key code, from the system's key state. Left and right modifiers,
+/// Caps Lock, F1 to F24 and the OEM keys all show; the mouse buttons and the side-less
+/// Ctrl, Alt and Shift codes (which mirror the sided ones) are left out. A key pressed and
+/// released since the last call also counts as down, so a quick tap between two frames is
+/// not lost.
+pub fn capture_key_state(down: &mut [bool; 256]) {
+    for (vk, slot) in down.iter_mut().enumerate() {
+        let vk = vk as u32;
+        let skip = matches!(
+            vk,
+            0x00..=0x07 | VK_SHIFT_ANY | VK_CONTROL_ANY | VK_MENU_ANY | 0xE7 | 0xFF
+        ) || vk == u32::from(VK_MENU_MASK);
+        *slot = !skip && {
+            let state = unsafe { GetAsyncKeyState(vk as i32) } as u16;
+            state & 0x8001 != 0
+        };
     }
 }
 
@@ -637,24 +722,40 @@ unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     };
     let watched = WATCHED.load(Ordering::Relaxed);
+    let trigger = watched & 0xFFFF;
+    let chord = watched >> 16 != 0;
     // The system's own key state, not one tracked here: a Control release that
     // happens while an administrator window has focus never reaches this hook,
     // and a stuck "held" would turn every Space into a dictation.
-    let ctrl_down = GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000 != 0;
+    let held_mods = if chord {
+        held_modifiers()
+    } else {
+        Modifiers::NONE
+    };
     let combo = COMBO.load(Ordering::SeqCst);
-    let edge = edge(watched, event.vkCode, down, ctrl_down, combo);
+    let edge = edge(watched, event.vkCode, down, held_mods, combo);
     LAST_EVENT_WATCHED.store(edge == Edge::Down, Ordering::Relaxed);
     if edge == Edge::Ignore {
+        // a chord that ended on its modifier: its key's repeats and release stay swallowed
+        if event.vkCode == trigger && SWALLOW_TRIGGER.load(Ordering::SeqCst) {
+            if up {
+                SWALLOW_TRIGGER.store(false, Ordering::SeqCst);
+            }
+            return 1;
+        }
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
+    // the chord's modifier, not its key, was let go
+    let modifier_release = edge == Edge::Up && event.vkCode != trigger;
     {
         let Ok(mut state) = state.lock() else {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         };
         let now = state.started.elapsed().as_nanos() as u64;
         let action = if edge == Edge::Down {
-            if watched == KEY_CTRL_SPACE {
+            if chord {
                 COMBO.store(true, Ordering::SeqCst);
+                SWALLOW_TRIGGER.store(true, Ordering::SeqCst);
             }
             // Windows repeats key-down while a key is held. Only the first press
             // of a run may reach the state machine.
@@ -666,6 +767,9 @@ unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         } else {
             COMBO.store(false, Ordering::SeqCst);
             HELD.store(false, Ordering::SeqCst);
+            if !modifier_release {
+                SWALLOW_TRIGGER.store(false, Ordering::SeqCst);
+            }
             Some(state.latch.key_up(now))
         };
         if let Some(action) = action {
@@ -673,6 +777,18 @@ unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 let _ = state.sender.send(action);
             }
         }
+    }
+    if modifier_release {
+        // The focused window saw the modifier go down, so it must see it come up, or
+        // Windows would think Ctrl or Alt is still held. An Alt or Win release goes
+        // behind the menu-bar mask (it was "used" with a key), the others straight on.
+        if modifier_of(event.vkCode).contains(Modifiers::ALT)
+            || modifier_of(event.vkCode).contains(Modifiers::WIN)
+        {
+            send_mask_then(Some(event));
+            return 1;
+        }
+        return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
     if edge == Edge::Up && needs_menu_bar_mask(watched) {
         tap_menu_mask();
@@ -728,49 +844,126 @@ mod tests {
         }
     }
 
+    const CTRL: Modifiers = Modifiers::CTRL;
+    const NONE: Modifiers = Modifiers::NONE;
+
     #[test]
     fn single_keys_map_to_edges() {
         assert_eq!(
-            edge(VK_RCONTROL, VK_RCONTROL, true, true, false),
+            edge(VK_RCONTROL, VK_RCONTROL, true, CTRL, false),
             Edge::Down
         );
+        assert_eq!(edge(VK_RCONTROL, VK_RCONTROL, false, NONE, false), Edge::Up);
         assert_eq!(
-            edge(VK_RCONTROL, VK_RCONTROL, false, false, false),
-            Edge::Up
-        );
-        assert_eq!(
-            edge(VK_RCONTROL, VK_LCONTROL, true, true, false),
+            edge(VK_RCONTROL, VK_LCONTROL, true, CTRL, false),
             Edge::Ignore
         );
+        // any key at all, held with anything
+        let pause = key_code("pause").unwrap();
+        assert_eq!(edge(pause, 0x13, true, Modifiers::SHIFT, false), Edge::Down);
+        assert_eq!(edge(pause, 0x13, false, NONE, false), Edge::Up);
+        let left_alt = key_code("leftalt").unwrap();
+        assert_eq!(edge(left_alt, VK_LMENU, true, NONE, false), Edge::Down);
+        assert_eq!(edge(left_alt, VK_RMENU, true, NONE, false), Edge::Ignore);
     }
 
     #[test]
     fn ctrl_space_needs_control_to_start_but_not_to_end() {
         // Space alone types a space.
         assert_eq!(
-            edge(KEY_CTRL_SPACE, VK_SPACE, true, false, false),
+            edge(KEY_CTRL_SPACE, VK_SPACE, true, NONE, false),
             Edge::Ignore
         );
         assert_eq!(
-            edge(KEY_CTRL_SPACE, VK_SPACE, true, true, false),
+            edge(KEY_CTRL_SPACE, VK_SPACE, true, CTRL, false),
             Edge::Down
         );
-        // Auto-repeat while held, even after Control is let go.
-        assert_eq!(
-            edge(KEY_CTRL_SPACE, VK_SPACE, true, false, true),
-            Edge::Down
-        );
-        // Releasing Control first still ends on the Space release.
-        assert_eq!(edge(KEY_CTRL_SPACE, VK_SPACE, false, false, true), Edge::Up);
+        // Auto-repeat while held, even after a Control release the hook never saw.
+        assert_eq!(edge(KEY_CTRL_SPACE, VK_SPACE, true, NONE, true), Edge::Down);
+        // The Space release ends it, Control held or not.
+        assert_eq!(edge(KEY_CTRL_SPACE, VK_SPACE, false, NONE, true), Edge::Up);
         // A Space release that did not start dictation passes through.
         assert_eq!(
-            edge(KEY_CTRL_SPACE, VK_SPACE, false, false, false),
+            edge(KEY_CTRL_SPACE, VK_SPACE, false, NONE, false),
             Edge::Ignore
         );
-        // Control itself is never swallowed.
+        // Control going down is never swallowed.
         assert_eq!(
-            edge(KEY_CTRL_SPACE, VK_LCONTROL, true, true, false),
+            edge(KEY_CTRL_SPACE, VK_LCONTROL, true, CTRL, false),
             Edge::Ignore
         );
+        // Control let go first ends it too (`proc` passes that release on).
+        assert_eq!(
+            edge(KEY_CTRL_SPACE, VK_RCONTROL, false, CTRL, true),
+            Edge::Up
+        );
+        // ... but not when no chord is open
+        assert_eq!(
+            edge(KEY_CTRL_SPACE, VK_LCONTROL, false, CTRL, false),
+            Edge::Ignore
+        );
+        // another modifier's release changes nothing
+        assert_eq!(
+            edge(KEY_CTRL_SPACE, VK_LSHIFT, false, CTRL, true),
+            Edge::Ignore
+        );
+    }
+
+    #[test]
+    fn chords_need_exactly_their_modifiers() {
+        let chord = key_code("ctrl+shift+d").unwrap();
+        assert_eq!(chord, 0x5_0044);
+        let both = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(edge(chord, 0x44, true, both, false), Edge::Down);
+        assert_eq!(edge(chord, 0x44, true, CTRL, false), Edge::Ignore);
+        assert_eq!(
+            edge(chord, 0x44, true, both | Modifiers::ALT, false),
+            Edge::Ignore
+        );
+        assert_eq!(edge(chord, VK_LSHIFT, false, both, true), Edge::Up);
+        assert_eq!(edge(chord, 0x44, false, both, true), Edge::Up);
+        let alt_space = key_code("alt+space").unwrap();
+        assert!(needs_menu_bar_mask(alt_space));
+        assert_eq!(
+            edge(alt_space, VK_SPACE, true, Modifiers::ALT, false),
+            Edge::Down
+        );
+        assert_eq!(
+            edge(alt_space, VK_LMENU, false, Modifiers::ALT, true),
+            Edge::Up
+        );
+        let win_space = key_code("win+space").unwrap();
+        assert_eq!(
+            edge(win_space, VK_SPACE, true, Modifiers::WIN, false),
+            Edge::Down
+        );
+        assert_eq!(
+            edge(win_space, VK_RWIN, false, Modifiers::WIN, true),
+            Edge::Up
+        );
+        // a chord whose key is a modifier: Right Shift's own Shift bit is not "held"
+        let ctrl_rshift = key_code("ctrl+rightshift").unwrap();
+        assert_eq!(
+            edge(ctrl_rshift, VK_RSHIFT, true, CTRL | Modifiers::SHIFT, false),
+            Edge::Down
+        );
+    }
+
+    #[test]
+    fn any_saved_key_is_a_valid_choice() {
+        for name in [
+            "f8",
+            "alt+f8",
+            "ctrl+shift+d",
+            "vk:0xa6",
+            "pause",
+            "ctrlspace",
+        ] {
+            let code = key_code(name).unwrap();
+            let shortcut = decode_win_spec(code).unwrap();
+            assert_eq!(key_code(&shortcut.canonical()).unwrap(), code, "{name}");
+            assert_ne!(key_label(code), "the dictation key");
+        }
+        assert!(key_code("evdev:240").is_err(), "a Linux code on Windows");
     }
 }
