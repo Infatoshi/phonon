@@ -1,0 +1,170 @@
+{
+  "timestamp_utc": "2026-12-01T07:41:24Z",
+  "host": "anvil",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "service": {
+    "unit_path": "/home/infatoshi/.config/systemd/user/phonon-frontier.service",
+    "linger": "yes",
+    "active_state": "active",
+    "sub_state": "running",
+    "unit_file_state": "enabled",
+    "main_pid": 1582784,
+    "exec_start": "/data/phonon/engine_cuda/build_dec/phonon_cuda --model-dir /data/phonon/models/phonon_frontier_v6_e80_q4_g64 --port 8765 --max-ctx 4096 --max-audio-s 300 --chunk-s 45",
+    "log_file": "/data/phonon/engine_cuda/server.log",
+    "vram_gb": 14.68,
+    "cuda_graphs": 20
+  },
+  "backups": {
+    "server_main_cpp": "/data/phonon/engine_cuda/src/server_main.cpp.bak-20261201",
+    "audio_hpp": "/data/phonon/engine_cuda/src/audio.hpp.bak-20261201",
+    "phonon_cuda_bin": "/data/phonon/engine_cuda/build_dec/phonon_cuda.bak-20261201"
+  },
+  "staged_worktree_copies": {
+    "server_main_cpp": "/tmp/server_main_hardened.cpp",
+    "audio_hpp": "/tmp/audio_hardened.hpp"
+  },
+  "sha256": {
+    "server_main_cpp": "aaf5edfcf070170185898b0995ab3d7f4b51cc3ce3309a1fcd997fb5dd7cab4e",
+    "audio_hpp": "393bb2f3fbb7a4ecf1b021c21fb20619ebbd871c915602f1f5e3da87cddcc84d",
+    "phonon_cuda_bin": "d463e3921119dc3c0866a6d57b99e92fb84853cfad79c8a4e68fa2dfb18496ae"
+  },
+  "changes": {
+    "silence_gate": {
+      "location": "App::dictate (CPU, before GPU mutex)",
+      "frame_ms": 20,
+      "dc_removal": true,
+      "median_window_frames": 15,
+      "rule": "(p95 >= 0.0065 && max_med15 >= 0.0065) || (max_med15 >= 0.012 && max_med15 >= p10 * 2.5)",
+      "skip_response": {"text": "", "skipped": "silence"}
+    },
+    "long_dictation": {
+      "max_new_for": "min(avail, min(1280, max(24, int(audio_s * 7.0) + 32)))",
+      "max_ctx_default": 4096,
+      "graph_buckets": [256, 512, 1024, 2048, 4096],
+      "audio_encoder_max_frames": 18000,
+      "max_audio_s_default": 300.0,
+      "chunk_s_default": 45.0,
+      "chunking_rationale": "Inkling-2-Mini has 20/24 local sliding-window layers (window=1024 tokens, 13 audio tok/s). Unchunked 112s (1488 prompt tok) and 153s (2023 prompt tok) prompts pushed early audio outside the 1024 window and collapsed into repetition loops; splitting >45s audio at lowest-energy 100ms dips in [25s, 45s] keeps every chunk well inside the 1024 window and skips silent chunks."
+    }
+  },
+  "verification_local_anvil_8765": {
+    "health": {
+      "status": 200,
+      "wall_ms": 4.98,
+      "ok": true,
+      "version": "frontier-v6-clean",
+      "max_ctx": 4096,
+      "max_audio_s": 300,
+      "chunk_s": 45,
+      "silence_gate": true,
+      "graphs": 20,
+      "vram_gb": 14.67
+    },
+    "prewarm": {
+      "status": 200,
+      "wall_ms": 54.15,
+      "ok": true,
+      "cached": false,
+      "prefix_tokens": 51,
+      "topk": 6,
+      "ms": 53.6
+    },
+    "silence_gate_cases": {
+      "zero_45s": {"status": 200, "wall_ms": 6.56, "server_ms": 4.6, "text": "", "skipped": "silence", "audio_s": 45},
+      "dc_offset_1200_45s": {"status": 200, "wall_ms": 3.94, "server_ms": 3.0, "text": "", "skipped": "silence", "audio_s": 45},
+      "clicks_40_45s": {"status": 200, "wall_ms": 4.06, "server_ms": 3.2, "text": "", "skipped": "silence", "audio_s": 45},
+      "hvac_hum_45s": {"status": 200, "wall_ms": 3.71, "server_ms": 2.8, "text": "", "skipped": "silence", "audio_s": 45},
+      "dc_offset_1200_pcm16_b64_45s": {"status": 200, "wall_ms": 5.21, "server_ms": 4.0, "text": "", "skipped": "silence", "audio_s": 45}
+    },
+    "long_dictation_cases": {
+      "sentinel_clip_standalone": {
+        "path": "/data/phonon/serve/testdata/elliot/bar_1796049574775_9204.wav",
+        "audio_s": 8.1,
+        "tokens": 28,
+        "ms": 279.6,
+        "text": "Yeah, this one is much slower. It's nowhere near the speed of our LFM and Parquet setup we had before."
+      },
+      "long_95s_plus": {
+        "status": 200,
+        "audio_s": 111.946,
+        "clips_concatenated": 8,
+        "chunks": 4,
+        "chunks_active": 4,
+        "prompt_tokens_max_chunk": 464,
+        "tokens": 311,
+        "exceeds_old_240_cap": true,
+        "ms": 3018.8,
+        "wall_ms": 3032.3,
+        "enc_ms": 41.9,
+        "prefill_ms": 577.5,
+        "dec_ms": 2974.5,
+        "step_ms": 7.81,
+        "tok_s": 104.6,
+        "tail_sentence_intact": true,
+        "text_tail": "Yeah this one is much slower. It's nowhere near the speed of our L F M and parakeet setup we had before."
+      },
+      "long_150s_plus": {
+        "status": 200,
+        "audio_s": 153.051,
+        "clips_concatenated": 12,
+        "chunks": 5,
+        "chunks_active": 5,
+        "prompt_tokens_max_chunk": 515,
+        "tokens": 445,
+        "exceeds_old_240_cap": true,
+        "ms": 4283.3,
+        "wall_ms": 4298.33,
+        "enc_ms": 54.9,
+        "prefill_ms": 766.4,
+        "dec_ms": 4225.0,
+        "step_ms": 7.86,
+        "tok_s": 105.3,
+        "tail_sentence_intact": true,
+        "text_tail": "yeah, this one is much slower. It's nowhere near the speed of our L F M and Paleo. It's set up we had before."
+      }
+    }
+  },
+  "verification_mac_tunnel_18766": {
+    "health": {"status": 200, "wall_ms": 16.41, "ok": true, "vram_gb": 14.68, "graphs": 20},
+    "prewarm": {"status": 200, "wall_ms": 58.07, "ok": true, "cached": false, "prefix_tokens": 52, "ms": 55.1},
+    "silence_dc_offset_1200_45s": {"status": 200, "wall_ms": 61.6, "server_ms": 5.4, "text": "", "skipped": "silence", "audio_s": 45},
+    "dictate_speech_8_1s": {
+      "status": 200,
+      "wall_ms": 299.15,
+      "server_ms": 293.7,
+      "prefix_hit": true,
+      "tokens": 29,
+      "tok_s": 100.1,
+      "text": "Yeah, this one is much slower. It's nowhere near the speed of our LFM and Parakeet setup we had before."
+    }
+  },
+  "mtp3l_feasibility": {
+    "checkpoint_host": "tetra",
+    "checkpoint_path": "/scratch/phonon_frontier/exports/prod_lookahead_kl_4k_q4_g64/drafter_mtp3l_q4_g64.safetensors",
+    "size_bytes": 178875416,
+    "tensors": 114,
+    "arch": "dflash2_mtp3l_markov_rnn",
+    "config": {
+      "num_layers": 3,
+      "hidden_size": 2304,
+      "intermediate_size": 9216,
+      "num_heads": 24,
+      "num_kv_heads": 8,
+      "head_dim": 128,
+      "local_layer_ids": [0, 2],
+      "num_taps": 4,
+      "block_size": 8,
+      "gamma": 7,
+      "head_type": "markov_rnn",
+      "markov_rank": 256,
+      "shortlist_k": 64,
+      "quant_format": "affine_q4_g64"
+    },
+    "verdict": "Drop MTP-3L from launch copy for phonon_cuda and ship with existing client-supplied draft_text spec_decode; revisit post-launch only if unassisted latency matters.",
+    "requirements_3_lines": [
+      "Architecture: 178.9 MB (114 tensors, affine_q4_g64) 3-layer dense Transformer (hidden 2304, FFN 9216, 24Q/8KV heads, local layers [0,2]) with 4-tap decoder hidden fusion (fuse_weight [4,4], mask_embed), dual-source cross+self attention (k/v_proj + k/v_proj_ctx + QK norms + dflare_norm), and a sequential markov_rnn head (rnn_proj [768,5120], hidden_out [2304,256], markov_w1 [201024,256], shortlist_k=64, gamma=7).",
+      "Engine/kernel work: Requires tapping 4 intermediate hidden states out of Decoder::run_hidden + drafter KV caches, writing new CUDA kernels for dual-source QK-norm attention, dense SwiGLU, block-8 mask/tap fusion, and the 7-step markov_rnn recurrence + shortlist-64/vocab head, plus CUDA graph capture and block-8 verification wiring.",
+      "Effort vs payoff: ~700-1000 LOC of new CUDA/C++ plus PyTorch/MLX bit-exact parity tests (~2-3 days engineering); meanwhile phonon_cuda already supports client draft_text speculative verification (3.6-6.2 ms/tok observed in live logs, ~100 tok/s unassisted), so dropping MTP-3L from launch copy is the clear call."
+    ]
+  }
+}

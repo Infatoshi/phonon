@@ -1,7 +1,7 @@
 // phonon_cuda: HTTP/1.1 dictation server (drop-in for serve/anvil_server.py v1.2 on :8765).
 //
-//   phonon_cuda [--model-dir DIR] [--host 0.0.0.0] [--port 8765] [--topk 6] [--max-ctx 2048] [--max-audio-s 90]
-//               [--spec-k 8] [--no-graphs] [--transcribe FILE...] [--batch ITEMS.json --out OUT.jsonl]
+//   phonon_cuda [--model-dir DIR] [--host 0.0.0.0] [--port 8765] [--topk 6] [--max-ctx 4096] [--max-audio-s 300]
+//               [--chunk-s 45] [--spec-k 8] [--no-graphs] [--transcribe FILE...] [--batch ITEMS.json --out OUT.jsonl]
 //
 // Endpoints: GET /health, POST /v1/prewarm, POST /v1/dictate, POST /v1/reload (same model dir only).
 // One GPU mutex serializes model work; a prewarm whose prefix is already cached answers without it.
@@ -46,7 +46,7 @@ static const char* VERBATIM_SYS =
     "Transcribe the spoken audio verbatim including all fillers, hesitations, and repetitions in the exact language "
     "spoken; never translate.";
 static const std::vector<int> GRAPH_TOPKS = {4, 6};
-static const std::vector<int> GRAPH_BUCKETS = {256, 512, 1024, 2048};
+static const std::vector<int> GRAPH_BUCKETS = {256, 512, 1024, 2048, 4096};
 static const int PREFIX_LRU = 4;
 
 static bool is_stop(int t) { return t == STOP_A || t == STOP_B; }
@@ -89,7 +89,115 @@ static std::string build_sys_prompt_v2(const std::vector<std::string>& vocab, co
   return s;
 }
 
-static int max_new_for(double audio_s) { return std::min(240, std::max(24, int(audio_s * 7.0) + 16)); }
+struct SilenceGateResult {
+  bool is_speech = false;
+  float p10 = 0.0f;
+  float p95 = 0.0f;
+  float max_med15 = 0.0f;
+  int n_frames = 0;
+  std::vector<float> frame_rms;
+};
+
+// DC-centered AC-RMS over 20 ms frames + 300 ms (15-frame) sliding-median speech detector.
+// wav is 16 kHz mono float already normalized by 32768.0 (identical scale to pcm16 / 32768.0).
+static SilenceGateResult check_speech_gate(const std::vector<float>& wav, int sr = SR) {
+  SilenceGateResult res;
+  const size_t frame_samples = size_t(sr / 50);
+  if (frame_samples == 0 || wav.size() < frame_samples) return res;
+  const size_t n_frames = wav.size() / frame_samples;
+  res.n_frames = int(n_frames);
+  res.frame_rms.resize(n_frames);
+  for (size_t f = 0; f < n_frames; ++f) {
+    const float* p = wav.data() + f * frame_samples;
+    double sum = 0.0;
+    for (size_t i = 0; i < frame_samples; ++i) sum += double(p[i]);
+    const double mean = sum / double(frame_samples);
+    double sq = 0.0;
+    for (size_t i = 0; i < frame_samples; ++i) {
+      const double d = double(p[i]) - mean;
+      sq += d * d;
+    }
+    res.frame_rms[f] = float(std::sqrt(sq / double(frame_samples)));
+  }
+  std::vector<float> sorted = res.frame_rms;
+  std::sort(sorted.begin(), sorted.end());
+  auto pct = [&](double q) -> float {
+    if (sorted.size() == 1) return sorted[0];
+    const double pos = (q / 100.0) * double(sorted.size() - 1);
+    const size_t lo = size_t(std::floor(pos));
+    const size_t hi = size_t(std::ceil(pos));
+    const double frac = pos - double(lo);
+    return float(double(sorted[lo]) * (1.0 - frac) + double(sorted[hi]) * frac);
+  };
+  res.p10 = pct(10.0);
+  res.p95 = pct(95.0);
+  if (n_frames < 15) {
+    res.max_med15 = sorted[n_frames / 2];
+  } else {
+    float max_m = 0.0f;
+    float win[15];
+    for (size_t i = 0; i + 15 <= n_frames; ++i) {
+      std::memcpy(win, res.frame_rms.data() + i, 15 * sizeof(float));
+      std::nth_element(win, win + 7, win + 15);
+      if (win[7] > max_m) max_m = win[7];
+    }
+    res.max_med15 = max_m;
+  }
+  res.is_speech = (res.p95 >= 0.0065f && res.max_med15 >= 0.0065f) ||
+                  (res.max_med15 >= 0.012f && res.max_med15 >= res.p10 * 2.5f);
+  return res;
+}
+
+// Split long audio (> max_chunk_s) at lowest-energy 100 ms dips inside [min_chunk_s, max_chunk_s].
+// Keeps every chunk within the decoder's 1024-token local sliding window (~585 audio tok + ~347 text tok < 1024).
+static std::vector<std::pair<size_t, size_t>> split_long_audio(const std::vector<float>& wav,
+                                                               const std::vector<float>& frame_rms, int sr,
+                                                               double max_chunk_s, double min_chunk_s = 25.0) {
+  std::vector<std::pair<size_t, size_t>> chunks;
+  if (max_chunk_s <= 0.0 || double(wav.size()) <= max_chunk_s * double(sr)) {
+    chunks.push_back({0, wav.size()});
+    return chunks;
+  }
+  const size_t frame_samples = size_t(sr / 50);
+  const size_t n_frames = frame_rms.size();
+  const size_t max_frames = std::max<size_t>(500, size_t(max_chunk_s * 50.0));
+  const size_t min_frames = std::min(max_frames - 100, std::max<size_t>(250, size_t(min_chunk_s * 50.0)));
+  size_t start_f = 0;
+  while (start_f < n_frames) {
+    const size_t rem = n_frames - start_f;
+    if (rem <= max_frames) {
+      chunks.push_back({start_f * frame_samples, wav.size()});
+      break;
+    }
+    size_t lo_f = start_f + min_frames;
+    size_t hi_f = std::min(n_frames - 1, start_f + max_frames);
+    if (rem <= max_frames + 400) {  // avoid leaving a tiny tail fragment; split near midpoint
+      const size_t mid = start_f + rem / 2;
+      lo_f = std::max(start_f + 400, mid > 250 ? mid - 250 : start_f + 400);
+      hi_f = std::min(n_frames - 400, mid + 250);
+    }
+    if (lo_f > hi_f) lo_f = hi_f;
+    size_t best_f = lo_f;
+    float best_e = 1e30f;
+    for (size_t f = lo_f; f <= hi_f && f < n_frames; ++f) {
+      const size_t a = f >= 2 ? f - 2 : 0;
+      const size_t b = std::min(n_frames, f + 3);
+      float sum = 0.0f;
+      for (size_t j = a; j < b; ++j) sum += frame_rms[j];
+      const float avg = sum / float(b - a);
+      if (avg < best_e) {
+        best_e = avg;
+        best_f = f;
+      }
+    }
+    chunks.push_back({start_f * frame_samples, best_f * frame_samples});
+    start_f = best_f;
+  }
+  if (chunks.empty()) chunks.push_back({0, wav.size()});
+  return chunks;
+}
+
+static int max_new_for(double audio_s) { return std::min(1280, std::max(24, int(audio_s * 7.0) + 32)); }
 
 // tokens banned by the 4-gram repeat rule for generated list gl
 static std::vector<int> ban_repeats(const std::vector<int>& gl) {
@@ -114,7 +222,7 @@ struct SpecStats {
 class Service {
  public:
   std::string model_dir, version;
-  int topk = 6, max_ctx = 2048, spec_k = 8;
+  int topk = 6, max_ctx = 4096, spec_k = 8;
   bool use_graphs = true;
   double load_s = 0;
   std::mutex gpu;     // model work
@@ -140,7 +248,8 @@ class Service {
     dec_.set_topk(topk);
     dec_.set_use_graphs(graphs);
     audio_.load(dir, st_);
-    max_aud_ = AudioEncoder::n_tokens(int(max_audio_s * SR) + SR);
+    const double enc_max_s = std::min(max_audio_s, double(AudioEncoder::kMaxFrames) / 100.0);
+    max_aud_ = AudioEncoder::n_tokens(int(enc_max_s * SR) + SR);
     CUDA_CHECK(cudaMalloc(&d_emb_, size_t(max_aud_) * W_ * sizeof(bf16)));
     load_s = (now_ms() - t0) / 1000.0;
     logf_("[phonon] ready in %.1fs version=%s", load_s, version.c_str());
@@ -228,7 +337,8 @@ class Service {
     if (!dt.empty()) draft_ids = tok_.encode(dt);
     const double audio_s = double(wav.size()) / SR;
     const int n_samples = int(wav.size());
-    if (AudioEncoder::n_tokens(n_samples) > max_aud_) throw HttpFail{413, "audio too long"};
+    if (AudioEncoder::n_frames(n_samples) > AudioEncoder::kMaxFrames || AudioEncoder::n_tokens(n_samples) > max_aud_)
+      throw HttpFail{413, "audio too long"};
     CUDA_CHECK(cudaStreamSynchronize(st_));
     const double t0 = now_ms();
     const int n_aud = audio_.encode(wav.data(), n_samples, d_emb_, st_);
@@ -243,15 +353,16 @@ class Service {
     std::vector<int> ids = pre;
     ids.insert(ids.end(), suffix.begin(), suffix.end());
     const int n_ids = int(ids.size());
-    const int max_new = max_new_for(audio_s);
-    if (int(draft_ids.size()) > max_new) draft_ids.resize(max_new);
     const int T = spec_k + 1;
     const int extra = draft_ids.empty() ? 0 : T;
-    if (n_ids + max_new + 1 + extra > max_ctx) {
+    const int avail = max_ctx - n_ids - 1 - extra;
+    if (avail < 32) {
       char b[160];
-      snprintf(b, sizeof b, "prompt %d + max_new %d exceeds context %d", n_ids, max_new, max_ctx);
+      snprintf(b, sizeof b, "prompt %d leaves only %d tokens in context %d", n_ids, avail, max_ctx);
       throw HttpFail{413, b};
     }
+    const int max_new = std::min(avail, max_new_for(audio_s));
+    if (int(draft_ids.size()) > max_new) draft_ids.resize(max_new);
     dec_.set_topk(k);
     if (use_graphs) {  // topk outside the pre-captured set: capture once, before the prefill
       const int b = dec_.kv_bucket(n_ids + max_new + 1 + extra);
@@ -358,7 +469,8 @@ class Service {
   }
 
   int prefix_len(const std::string& sys_msg) { return int(prefix_ids(sys_msg).size()); }
-  double max_audio_s = 90.0;
+  double max_audio_s = 300.0;
+  double chunk_s = 45.0;
 
   static double vram_gb() {
     size_t fr = 0, tot = 0;
@@ -540,6 +652,10 @@ struct App {
     o.set("quant", Json::make_str("affine_q4_g64"));
     o.set("act_quant", Json::make_str("trained"));
     o.set("spec_k", Json::make_num(svc.spec_k));
+    o.set("max_ctx", Json::make_num(svc.max_ctx));
+    o.set("max_audio_s", Json::make_num(svc.max_audio_s));
+    o.set("chunk_s", Json::make_num(svc.chunk_s));
+    o.set("silence_gate", Json::make_bool(true));
     Json ex = svc.health_extra();
     for (auto& kv : ex.obj) o.set(kv.first, kv.second);
     o.set("vram_gb", Json::make_num(Service::vram_gb()));
@@ -578,6 +694,7 @@ struct App {
   }
 
   HttpResponse dictate(const HttpRequest& req) {
+    const double t_req0 = now_ms();
     std::string ctype = req.header("content-type");
     std::vector<float> wav;
     std::string err;
@@ -640,6 +757,17 @@ struct App {
     }
     std::string mode = mode_of(jmode);
     int k = topk_of(jtopk);
+    const SilenceGateResult sg = check_speech_gate(wav, SR);
+    if (!sg.is_speech) {
+      Json r = Json::make_obj();
+      r.set("text", Json::make_str(""));
+      r.set("ms", Json::make_num(r1(now_ms() - t_req0)));
+      r.set("skipped", Json::make_str("silence"));
+      r.set("audio_s", Json::make_num(r3(double(wav.size()) / SR)));
+      logf_("[dictate] skipped=silence audio_s=%s p10=%.5f p95=%.5f max_med15=%.5f ms=%s",
+            r["audio_s"].str.c_str(), sg.p10, sg.p95, sg.max_med15, r["ms"].str.c_str());
+      return json_resp(r);
+    }
     Json r;
     {
       std::lock_guard<std::mutex> g(svc.gpu);
@@ -648,7 +776,60 @@ struct App {
         snprintf(b, sizeof b, "audio longer than %g s", svc.max_audio_s);
         throw HttpFail{413, b};
       }
-      r = svc.transcribe(wav, vocab, screen, mode, k, draft_text);
+      const auto ranges = split_long_audio(wav, sg.frame_rms, SR, svc.chunk_s);
+      if (ranges.size() == 1) {
+        r = svc.transcribe(wav, vocab, screen, mode, k, draft_text);
+      } else {
+        const double t_all0 = now_ms();
+        std::string full_text;
+        double sum_enc = 0.0, sum_pre = 0.0, sum_dec = 0.0, sum_graph = 0.0;
+        int sum_tok = 0, max_prompt = 0, prefix_tok = 0, n_active = 0;
+        bool first_hit = false;
+        for (size_t ci = 0; ci < ranges.size(); ++ci) {
+          std::vector<float> sub(wav.begin() + ranges[ci].first, wav.begin() + ranges[ci].second);
+          if (!check_speech_gate(sub, SR).is_speech) continue;
+          Json cr = svc.transcribe(sub, vocab, screen, mode, k, "");
+          if (n_active == 0) {
+            first_hit = cr["prefix_hit"].b;
+            prefix_tok = int(cr["prefix_tokens"].as_int(0));
+          }
+          n_active++;
+          sum_enc += cr["enc_ms"].as_double(0.0);
+          sum_pre += cr["prefill_ms"].as_double(0.0);
+          sum_dec += cr["dec_ms"].as_double(0.0);
+          sum_graph += cr["graph_ms"].as_double(0.0);
+          sum_tok += int(cr["tokens"].as_int(0));
+          max_prompt = std::max(max_prompt, int(cr["prompt_tokens"].as_int(0)));
+          const std::string ct = py_strip(cr["text"].as_str(""));
+          if (!ct.empty()) {
+            if (!full_text.empty()) full_text += ' ';
+            full_text += ct;
+          }
+        }
+        const double total_ms = now_ms() - t_all0;
+        r = Json::make_obj();
+        r.set("text", Json::make_str(full_text));
+        r.set("prefix_hit", Json::make_bool(first_hit));
+        r.set("prefix_tokens", Json::make_num(prefix_tok));
+        r.set("ms", Json::make_num(r1(total_ms)));
+        r.set("enc_ms", Json::make_num(r1(sum_enc)));
+        r.set("dec_ms", Json::make_num(r1(sum_dec)));
+        r.set("prefill_ms", Json::make_num(r1(sum_pre)));
+        r.set("graph_ms", Json::make_num(r1(sum_graph)));
+        r.set("step_ms", sum_tok > n_active ? Json::make_num(r2((sum_dec - sum_pre) / double(sum_tok - n_active))) : Json());
+        r.set("audio_s", Json::make_num(r3(double(wav.size()) / SR)));
+        r.set("tokens", Json::make_num(double(sum_tok)));
+        r.set("prompt_tokens", Json::make_num(max_prompt));
+        r.set("tok_s", sum_dec > 0 ? Json::make_num(r1(sum_tok / (sum_dec / 1000.0))) : Json());
+        r.set("chunks", Json::make_num(double(ranges.size())));
+        r.set("chunks_active", Json::make_num(double(n_active)));
+        r.set("model", Json::make_str(svc.version));
+        r.set("topk", Json::make_num(k));
+        r.set("quant", Json::make_str("affine_q4_g64"));
+        for (const char* f : {"spec_steps", "spec_accepted", "spec_proposed", "spec_accept_rate", "spec_plain_steps",
+                              "draft_tokens"})
+          r.set(f, Json());
+      }
     }
     std::string spec;
     if (!r["spec_steps"].is_null())
@@ -744,8 +925,8 @@ static int run_batch(App& app, const std::string& items_path, const std::string&
 
 int main(int argc, char** argv) {
   std::string model_dir = "/data/phonon/models/phonon_frontier_v6_e80_q4_g64", host = "0.0.0.0";
-  int port = 8765, topk = 6, max_ctx = 2048, spec_k = 8;
-  double max_audio_s = 90.0;
+  int port = 8765, topk = 6, max_ctx = 4096, spec_k = 8;
+  double max_audio_s = 300.0, chunk_s = 45.0;
   bool graphs = true, transcribe_mode = false;
   std::vector<std::string> files;
   std::string batch, out;
@@ -761,6 +942,7 @@ int main(int argc, char** argv) {
     else if (a == "--topk") topk = std::stoi(next());
     else if (a == "--max-ctx") max_ctx = std::stoi(next());
     else if (a == "--max-audio-s") max_audio_s = std::stod(next());
+    else if (a == "--chunk-s") chunk_s = std::stod(next());
     else if (a == "--spec-k") spec_k = std::stoi(next());
     else if (a == "--no-graphs") graphs = false;
     else if (a == "--batch") batch = next();
@@ -779,6 +961,7 @@ int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   App app;
   app.svc.max_audio_s = max_audio_s;
+  app.svc.chunk_s = chunk_s;
   app.svc.load(model_dir, topk, max_ctx, spec_k, graphs);
   app.svc.warmup();
   logf_("[phonon] vram=%.2f GB", Service::vram_gb());

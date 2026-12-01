@@ -34,7 +34,7 @@ class AudioEncoder {
   static constexpr int kMinLen = 8000, kChunk = 100, kTokPerChunk = 13;
   static constexpr int kD = 1024, kHeads = 16, kHeadDim = 64, kFFN = 4096, kLayers = 24, kConvC = 480;
   static constexpr int kMMOut = 2048, kOut = 2304;
-  static constexpr int kMaxFrames = 9000;  // 90 s of audio
+  static constexpr int kMaxFrames = 18000;  // 180 s of audio
   static constexpr int kConvGroup = 32;    // chunks per conv im2col group (bounds workspace)
 
   AudioEncoder() = default;
