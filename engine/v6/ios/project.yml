@@ -1,0 +1,36 @@
+name: PhononV6Engine
+options:
+  bundleIdPrefix: sh.phonon.ios
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    DEVELOPMENT_TEAM: ${PHONON_TEAM_ID}
+    CODE_SIGN_STYLE: Automatic
+    CLANG_CXX_LANGUAGE_STANDARD: c++17
+    CLANG_ENABLE_OBJC_ARC: YES
+targets:
+  PhononV6Engine:
+    type: application
+    platform: iOS
+    sources:
+      - path: app_main.mm
+      - path: ../metal/engine.mm
+      - path: ../metal/decoder.mm
+      - path: ../metal/audio.mm
+      - path: ../metal/gpu.mm
+      - path: ../metal/pager.mm
+      - path: ../metal/tokenizer.mm
+      # Metal sources compile at runtime (newLibraryWithSource:), so they ship as plain .txt resources
+      - path: build/shaders
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sh.phonon.ios.v6engine
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: PhononV6Engine.entitlements
+        HEADER_SEARCH_PATHS: ["$(SRCROOT)/../metal"]
+        GCC_OPTIMIZATION_LEVEL: 3
+        OTHER_CPLUSPLUSFLAGS: ["-Wno-unused-parameter"]
+        OTHER_LDFLAGS: ["-framework", "Metal", "-framework", "Foundation", "-framework", "UIKit", "-framework", "Accelerate", "-licucore"]

@@ -1,0 +1,10 @@
+AR:   Testing, testing, can you hear me?
+SPEC: Testing, testing, can you hear me?
+EXACT=True
+{"mode":"ar","audio_s":1.70,"audio_tokens":22,"prompt_tokens":55,"new_tokens":9,"enc_ms":10.67,"prefill_ms":100.99,"dec_ms":188.86,"step_ms":20.98,"total_ms":301.42,"passes":9,"accepted":0,"enc_gpu_ms":9.62,"prefill_gpu_ms":100.61,"dec_gpu_ms":186.00,"dispatches":8895,"peak_gb":10.78,"text":"Testing, testing, can you hear me?"}
+{"mode":"spec","audio_s":1.70,"audio_tokens":22,"prompt_tokens":55,"new_tokens":9,"enc_ms":9.92,"prefill_ms":100.71,"dec_ms":35.58,"step_ms":35.58,"total_ms":146.15,"passes":1,"accepted":8,"enc_gpu_ms":9.64,"prefill_gpu_ms":100.41,"dec_gpu_ms":35.26,"dispatches":2199,"peak_gb":10.78,"text":"Testing, testing, can you hear me?"}
+AR:   Right, but why is it taking so long to transcribe? Didn't we optimize it for performance or did we not do that yet?
+SPEC: Right, but why is it taking so long to transcribe? Didn't we optimize it for performance or did we not do that yet?
+EXACT=True
+{"mode":"ar","audio_s":7.90,"audio_tokens":103,"prompt_tokens":136,"new_tokens":30,"enc_ms":20.17,"prefill_ms":179.56,"dec_ms":667.24,"step_ms":22.24,"total_ms":866.96,"passes":30,"accepted":0,"enc_gpu_ms":19.91,"prefill_gpu_ms":179.17,"dec_gpu_ms":656.30,"dispatches":26591,"peak_gb":10.84,"text":"Right, but why is it taking so long to transcribe? Didn't we optimize it for performance or did we not do that yet?"}
+{"mode":"spec","audio_s":7.90,"audio_tokens":103,"prompt_tokens":136,"new_tokens":30,"enc_ms":20.16,"prefill_ms":179.30,"dec_ms":138.75,"step_ms":46.25,"total_ms":338.10,"passes":3,"accepted":27,"enc_gpu_ms":19.87,"prefill_gpu_ms":178.93,"dec_gpu_ms":137.69,"dispatches":3992,"peak_gb":10.84,"text":"Right, but why is it taking so long to transcribe? Didn't we optimize it for performance or did we not do that yet?"}

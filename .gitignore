@@ -1,6 +1,14 @@
 /target/
 /.build/
 /macos/.build/
+# engine/v6 build outputs (objects, binaries, SPIR-V, Xcode products); only sources are tracked
+/engine/v6/**/*.o
+/engine/v6/**/*.spv
+/engine/v6/android/out/
+/engine/v6/ios/build/
+/engine/v6/ios/*.xcodeproj/
+/engine/v6/metal/phonon_metal
+/engine/v6/metal/tok_test
 /macos/dist/
 /ref/
 /.pytest_cache/
