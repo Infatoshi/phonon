@@ -558,3 +558,88 @@ struct DictationTarget: Equatable {
         return (resolve(bundleID: bundleID, name: name, url: focus.url, denylist: denylist), focus)
     }
 }
+
+/// Where the user was when a delivered capture (capture.sock) began, for the fields
+/// its client asked for. The same policy as dictation: a private app or site, or one
+/// that cannot be identified, gives its app id and nothing read from it (no window
+/// title, selection or page). A field that cannot be read is left out, never faked.
+enum CaptureContextSnapshot {
+    /// The fields to report, given what the reads found. Pure, for tests.
+    static func fields(
+        requested: [CaptureContextField], target: DictationTarget, windowTitle: String?,
+        selection: String?, url: URL?
+    ) -> [String: String] {
+        var context: [String: String] = [:]
+        for field in requested {
+            switch field {
+            case .app:
+                if let bundleID = target.bundleID, !bundleID.isEmpty { context["app"] = bundleID }
+            case .window:
+                if !target.denied, let windowTitle, !windowTitle.isEmpty {
+                    context["window"] = windowTitle
+                }
+            case .selection:
+                if !target.denied, let selection { context["selection"] = selection }
+            case .url:
+                if !target.denied, let url, BrowserPage.pageHost(url) != nil {
+                    context["url"] = url.absoluteString
+                }
+            }
+        }
+        return context
+    }
+
+    /// Blocking AX reads, each bounded by `TextboxAccess.messagingTimeout`; call off the
+    /// main thread. `pid` is the frontmost app's, never Phonon's own.
+    static func read(
+        requested: [CaptureContextField], bundleID: String?, name: String?, pid: pid_t?,
+        denylist: [String]
+    ) -> [String: String] {
+        guard !requested.isEmpty else { return [:] }
+        let wants = Set(requested)
+        let wantsSelection = wants.contains(.selection)
+        let (target, focus) = DictationTarget.captureWithFocus(
+            bundleID: bundleID, name: name, pid: pid, readsFields: wantsSelection,
+            denylist: denylist)
+        guard !target.denied, let pid else {
+            return fields(
+                requested: requested, target: target, windowTitle: nil, selection: nil, url: nil)
+        }
+        var title: String?
+        if wants.contains(.window) {
+            title =
+                ContextPolicy.isBrowser(bundleID)
+                ? BrowserPage.focusedPage(pid: pid).title : focusedWindowTitle(pid: pid)
+        }
+        var selection: String?
+        if wantsSelection, let snapshot = TextboxAccess.focusedSnapshot(),
+            FieldReadPolicy.accepts(
+                fieldPID: snapshot.pid, targetPID: pid,
+                ownPID: ProcessInfo.processInfo.processIdentifier, isSecure: snapshot.isSecure),
+            let value = snapshot.value, let range = snapshot.selection
+        {
+            selection = TextboxContext.around(value: value, selection: range).selected
+        }
+        return fields(
+            requested: requested, target: target, windowTitle: title, selection: selection,
+            url: focus.url)
+    }
+
+    private static func focusedWindowTitle(pid: pid_t) -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, TextboxAccess.messagingTimeout)
+        var window: CFTypeRef?
+        guard
+            AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window)
+                == .success, let window, CFGetTypeID(window) == AXUIElementGetTypeID()
+        else { return nil }
+        var title: CFTypeRef?
+        guard
+            AXUIElementCopyAttributeValue(
+                unsafeBitCast(window, to: AXUIElement.self), kAXTitleAttribute as CFString, &title)
+                == .success
+        else { return nil }
+        return title as? String
+    }
+}
