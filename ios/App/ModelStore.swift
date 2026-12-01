@@ -36,6 +36,10 @@ final class ModelStore: @unchecked Sendable {
 
     private struct MismatchAgain: Error { let failure: Failure }
 
+    /// `ensure`'s `allowed` turned false (the network became metered): the part stays for a later resume. Not a
+    /// failed attempt (Android's ModelStore.Paused).
+    struct Paused: Error { let path: String }
+
     init(root: URL,
          log: @escaping @Sendable (String) -> Void = { _ in },
          sleep: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
@@ -92,8 +96,9 @@ final class ModelStore: @unchecked Sendable {
     }
 
     /// Fetch every file of `files` that is not ready. `progress` gets (bytes done, bytes total) over the whole list.
-    /// Throws `Failure` when the disk lacks space or a file still fails after `attempts` tries.
-    func ensure(_ files: [ModelFile], attempts: Int = 8,
+    /// Throws `Failure` when the disk lacks space or a file still fails after `attempts` tries, and `Paused` as soon
+    /// as `allowed` returns false (checked before each request and on every received chunk).
+    func ensure(_ files: [ModelFile], attempts: Int = 8, allowed: @escaping @Sendable () -> Bool = { true },
                 progress: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }) async throws {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let need = remaining(files)
@@ -104,7 +109,7 @@ final class ModelStore: @unchecked Sendable {
         var before = files.filter(isReady).reduce(0) { $0 + $1.size }
         for f in files where !isReady(f) {
             let base = before
-            try await fetch(f, attempts: attempts) { have in progress(base + have, total) }
+            try await fetch(f, attempts: attempts, allowed: allowed) { have in progress(base + have, total) }
             before += f.size
             progress(before, total)
         }
@@ -121,13 +126,24 @@ final class ModelStore: @unchecked Sendable {
         try Data((stamp(f) + "\n").utf8).write(to: m, options: .atomic)
     }
 
-    private func fetch(_ f: ModelFile, attempts: Int, progress: @escaping @Sendable (Int64) -> Void) async throws {
+    /// Hash a file already at its place (a hand-copied or older build's refiner.gguf) once: on a match, write its
+    /// marker so it is never hashed again and return true; otherwise leave the file alone and return false.
+    func verifyInPlace(_ f: ModelFile) -> Bool {
+        if isReady(f) { return true }
+        guard length(file(f)) == f.size, (try? Self.sha256(of: file(f))) == f.sha256 else { return false }
+        do { try writeMarker(f) } catch { return false }
+        log("VERIFY ok file=\(f.path) bytes=\(f.size)")
+        return true
+    }
+
+    private func fetch(_ f: ModelFile, attempts: Int, allowed: @escaping @Sendable () -> Bool,
+                       progress: @escaping @Sendable (Int64) -> Void) async throws {
         try? fm.removeItem(at: marker(f))
         var last: Error?
         var mismatches = 0
         for attempt in 1...max(attempts, 1) {
             do {
-                try await download(f, progress: progress)
+                try await download(f, allowed: allowed, progress: progress)
                 let p = part(f)
                 let got = try Self.sha256(of: p)
                 if got != f.sha256 {
@@ -147,6 +163,9 @@ final class ModelStore: @unchecked Sendable {
                 return
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let paused as Paused {
+                log("DOWNLOAD paused file=\(f.path) have=\(max(length(part(f)), 0))")
+                throw paused
             } catch let again as MismatchAgain {
                 log("DOWNLOAD failed file=\(f.path) error=\(again.failure.message)")
                 throw again.failure
@@ -161,17 +180,19 @@ final class ModelStore: @unchecked Sendable {
     }
 
     /// Bring the part to the full size, resuming from its current length.
-    private func download(_ f: ModelFile, progress: @escaping @Sendable (Int64) -> Void) async throws {
+    private func download(_ f: ModelFile, allowed: @escaping @Sendable () -> Bool,
+                          progress: @escaping @Sendable (Int64) -> Void) async throws {
         let p = part(f)
         try fm.createDirectory(at: p.deletingLastPathComponent(), withIntermediateDirectories: true)
         var have = max(length(p), 0)
         if have > f.size { try? fm.removeItem(at: p); have = 0 }
         if have == f.size { return }
+        guard allowed() else { throw Paused(path: f.path) }
         if !fm.fileExists(atPath: p.path) { fm.createFile(atPath: p.path, contents: nil) }
         var request = URLRequest(url: f.url, timeoutInterval: 60)
         request.setValue("phonon-ios", forHTTPHeaderField: "User-Agent")
         if have > 0 { request.setValue("bytes=\(have)-", forHTTPHeaderField: "Range") }
-        let sink = PartWriter(part: p, offset: have, size: f.size, path: f.path, progress: progress)
+        let sink = PartWriter(part: p, offset: have, size: f.size, path: f.path, allowed: allowed, progress: progress)
         let s = URLSession(configuration: session, delegate: sink, delegateQueue: sink.queue)
         defer { s.invalidateAndCancel() }
         let got = try await withTaskCancellationHandler {
@@ -208,17 +229,20 @@ private final class PartWriter: NSObject, URLSessionDataDelegate, @unchecked Sen
     private let part: URL
     private let size: Int64
     private let path: String
+    private let allowed: @Sendable () -> Bool
     private let progress: @Sendable (Int64) -> Void
     private var have: Int64
     private var handle: FileHandle?
     private var failure: Error?
     private var lastReport: Int64 = 0
 
-    init(part: URL, offset: Int64, size: Int64, path: String, progress: @escaping @Sendable (Int64) -> Void) {
+    init(part: URL, offset: Int64, size: Int64, path: String, allowed: @escaping @Sendable () -> Bool,
+         progress: @escaping @Sendable (Int64) -> Void) {
         self.part = part
         self.have = offset
         self.size = size
         self.path = path
+        self.allowed = allowed
         self.progress = progress
     }
 
@@ -271,6 +295,11 @@ private final class PartWriter: NSObject, URLSessionDataDelegate, @unchecked Sen
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard failure == nil, let handle else { return }
+        guard allowed() else {  // the network turned metered: stop here, the part keeps what arrived
+            failure = ModelStore.Paused(path: path)
+            dataTask.cancel()
+            return
+        }
         if have + Int64(data.count) > size {
             failure = ModelStore.Failure(message: "more bytes than expected for \(path)")
             dataTask.cancel()

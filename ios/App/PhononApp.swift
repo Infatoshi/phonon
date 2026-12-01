@@ -496,6 +496,12 @@ struct HomeView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(session.asrStatus)
             Text(session.refinerStatus)
+            // the refiner (988 MB) waits for Wi-Fi; one tap lets it use mobile data, remembered from then on
+            if session.refinerWaitingForWifi {
+                Button("Download it on mobile data") { session.allowRefinerOnCellular() }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Ember.soft)
+            }
         }
         .font(.system(size: 11, design: .monospaced))
         .foregroundStyle(Ember.dim)

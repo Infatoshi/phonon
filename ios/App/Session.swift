@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Network
 import Speech
 import UIKit
 
@@ -303,6 +304,9 @@ final class Session: ObservableObject {
             } catch {
                 asrStatus = "Speech model: Apple on-device (Parakeet failed: \(error.localizedDescription))"
             }
+            // stage 2: the refiner's download waits for the speech model, so the two never share the link
+            speechSettled = true
+            loadRefiner()
         }
     }
 
@@ -371,23 +375,130 @@ final class Session: ObservableObject {
     private let refineQueue = DispatchQueue(label: "sh.phonon.ios.refine", qos: .userInitiated)
     private var asrDoneAt = 0.0
 
-    static var modelURL: URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("refiner.gguf")
+    static var documents: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+
+    static var modelURL: URL? { documents.appendingPathComponent(RefinerModel.file.path) }
+
+    /// The pinned refiner's store: Documents/refiner.gguf, its part in Documents/.partial, its marker in
+    /// Documents/.verified (RefinerModel.swift).
+    private lazy var refinerStore = ModelStore(root: Self.documents, log: { print("REFINER", $0) })
+    private let refinerGate = NetworkGate(cellularAllowed: RefinerModel.cellularAllowed())
+    private var pathMonitor: NWPathMonitor?
+    /// a verify, download or load is in flight: loadRefiner does not start another
+    private var refinerBusy = false
+    /// stage 1 (Parakeet) has loaded or failed: only then may the refiner's download start
+    private var speechSettled = false
+    /// the refiner waits for Wi-Fi; the home screen offers the one-tap mobile-data override
+    @Published var refinerWaitingForWifi = false
+
+    /// The user's one tap: download the refiner on mobile data too, from now on.
+    func allowRefinerOnCellular() {
+        RefinerModel.allowCellular()
+        refinerGate.allowCellular()
     }
 
     func loadRefiner() {
-        // an A12 iPhone (no dot product) never enters llama.cpp: refiner stays nil, so dictations take the
-        // dictionary-only path in refineAndDeliver
-        guard RefinerSupport.onThisDevice else {
+        guard refiner == nil, !refinerBusy, let url = Self.modelURL else { return }
+        let plan = RefinerModel.plan(supported: RefinerSupport.onThisDevice, store: refinerStore,
+                                     physicalMemory: ProcessInfo.processInfo.physicalMemory)
+        switch plan {
+        case .unsupported:
+            // an A12 iPhone (no dot product) never enters llama.cpp: refiner stays nil, so dictations take the
+            // dictionary-only path in refineAndDeliver
             refinerStatus = "Refiner: off, this iPhone's CPU has no dot product"
+        case .skip:
+            refinerStatus = "Refiner: off, this iPhone has too little memory for it"
+        case .load, .loadSideloaded:
+            openRefiner(url)
+        case .verify:
+            refinerBusy = true
+            refinerStatus = "Refiner: checking Documents/refiner.gguf…"
+            let store = refinerStore
+            Task.detached(priority: .utility) {
+                let ok = store.verifyInPlace(RefinerModel.file)
+                await MainActor.run {
+                    self.refinerBusy = false
+                    // a same-size file that is not the pin is still someone's sideload: load it as it is
+                    if !ok { print("REFINER verify mismatch: loading Documents/refiner.gguf as a sideload") }
+                    self.excludeFromBackup(url)
+                    self.openRefiner(url)
+                }
+            }
+        case .download:
+            downloadRefiner(to: url)
+        }
+    }
+
+    /// Stage 2: the pinned refiner, after the speech model, on Wi-Fi (or mobile data once allowed), then loaded.
+    private func downloadRefiner(to url: URL) {
+        guard speechSettled else {
+            refinerStatus = "Refiner: downloads after the speech model"
             return
         }
-        guard refiner == nil, let url = Self.modelURL else { return }
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            refinerStatus = "Refiner: no model at Documents/refiner.gguf"
-            return
+        refinerBusy = true
+        startPathMonitor()
+        let store = refinerStore, gate = refinerGate, total = RefinerModel.file.size
+        refinerStatus = "Refiner: downloading (\(total >> 20) MB)…"
+        Task {
+            do {
+                try await store.ensureWhenAllowed([RefinerModel.file], gate: gate, onWaiting: {
+                    Task { @MainActor in
+                        self.refinerWaitingForWifi = true
+                        self.refinerStatus = "Refiner: waits for Wi-Fi (\(total >> 20) MB)"
+                    }
+                }, onAllowed: {
+                    Task { @MainActor in
+                        self.refinerWaitingForWifi = false
+                        self.refinerStatus = "Refiner: downloading…"
+                    }
+                }, progress: { done, all in
+                    Task { @MainActor in
+                        guard self.refinerBusy, done < all else { return }
+                        self.refinerStatus = "Refiner: downloading \(done >> 20) of \(all >> 20) MB…"
+                    }
+                })
+                stopPathMonitor()
+                refinerBusy = false
+                refinerWaitingForWifi = false
+                excludeFromBackup(url)
+                openRefiner(url)
+            } catch {
+                stopPathMonitor()
+                refinerBusy = false
+                refinerWaitingForWifi = false
+                // the part stays: the next start resumes it
+                refinerStatus = "Refiner: download failed (\(error.localizedDescription)); retries on the next start"
+            }
         }
+    }
+
+    private func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let m = NWPathMonitor()
+        let gate = refinerGate
+        m.pathUpdateHandler = { path in
+            gate.setUnmetered(NetworkGate.unmetered(satisfied: path.status == .satisfied,
+                                                    isExpensive: path.isExpensive, isConstrained: path.isConstrained))
+        }
+        m.start(queue: DispatchQueue(label: "sh.phonon.ios.network"))
+        pathMonitor = m
+    }
+
+    private func stopPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    /// 988 MB that the app downloads again on its own stays out of iCloud backups.
+    private func excludeFromBackup(_ url: URL) {
+        var u = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? u.setResourceValues(values)
+    }
+
+    private func openRefiner(_ url: URL) {
+        refinerBusy = true
         refinerStatus = "Refiner: loading…"
         let t0 = Date()
         refineQueue.async {
@@ -395,6 +506,7 @@ final class Session: ObservableObject {
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             DispatchQueue.main.async {
                 self.refiner = r
+                self.refinerBusy = false
                 self.refinerStatus = r == nil ? "Refiner: failed to load" : "Refiner: LFM3-1.7B on CPU (loaded in \(ms) ms)"
                 if let r {  // warm it so the first dictation is not the slow one
                     self.refineQueue.async { _ = r.refine("warm up", mode: "minimal") }
