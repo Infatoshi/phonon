@@ -92,7 +92,12 @@ class TestRemoteAsrAdversarial(unittest.TestCase):
     def _reset_cache(self):
         if hasattr(self.mod, "_DICT_CACHE"):
             n = len(self.mod._DICT_CACHE)
-            self.mod._DICT_CACHE = (None, [], {}) if n == 3 else (None, [], {}, {})
+            if n == 3:
+                self.mod._DICT_CACHE = (None, [], {})
+            elif n == 4:
+                self.mod._DICT_CACHE = (None, [], {}, {})
+            else:
+                self.mod._DICT_CACHE = (None, [], {}, {}, set())
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -282,6 +287,29 @@ class TestRemoteAsrAdversarial(unittest.TestCase):
         req = self.mod.shape_request([], [], {"max_vocab": 64, "topk": 6}, draft_text="push weights to hugging base")
         self.assertIn("Hugging Face", req["vocab"])
         self.assertNotIn("hugging base", req["vocab"])
+
+    def test_15_common_english_words_never_inject_garbage_vocab(self):
+        """Ordinary prose ('check my email, second delivery status') must NOT inject unrelated tech terms."""
+        entries = [
+            {"phrase": f"Starred{i:02d}", "source": "wispr-flow:manual", "starred": True, "usage_count": 5}
+            for i in range(64)
+        ] + [
+            {"phrase": "Emrakul", "source": "phonon-term-list", "starred": False, "usage_count": 0},
+            {"phrase": "SpecDeck", "source": "phonon-term-list", "starred": False, "usage_count": 0},
+            {"phrase": "TikTok", "source": "phonon-term-list", "starred": False, "usage_count": 0},
+            {"phrase": "Deepgram", "source": "phonon-term-list", "starred": False, "usage_count": 0},
+            {"phrase": "pallas", "source": "phonon-term-list", "starred": False, "usage_count": 0},
+        ]
+        self._write_dict(entries)
+        req = self.mod.shape_request(
+            [],
+            [],
+            {"max_vocab": 64, "topk": 6},
+            draft_text="Okay so check my email I think it has been the second time my delivery status was updated in the past",
+        )
+        for junk in ("Emrakul", "SpecDeck", "TikTok", "Deepgram", "pallas"):
+            self.assertNotIn(junk, req["vocab"], f"Common English word polluted vocab with {junk}")
+        self.assertEqual(len(req["vocab"]), 64)
 
 
 if __name__ == "__main__":

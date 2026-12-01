@@ -132,12 +132,18 @@ def speculative_draft_enabled(cfg: dict | None) -> bool:
     return bool(cfg) and _bool(cfg, "speculative_draft", False)
 
 
-_DICT_CACHE: tuple[tuple[int, int] | None, list[str], dict[str, str], dict[str, str]] = (None, [], {}, {})
+_DICT_CACHE: tuple[tuple[int, int] | None, list[str], dict[str, str], dict[str, str], set[str]] = (
+    None,
+    [],
+    {},
+    {},
+    set(),
+)
 _CAMEL_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+")
 
 
-def _load_dictionary_index() -> tuple[list[str], dict[str, str], dict[str, str]]:
-    """Return (ranked_terms, lower_to_canonical, alias_to_canonical) from dictionary.json.
+def _load_dictionary_index() -> tuple[list[str], dict[str, str], dict[str, str], set[str]]:
+    """Return (ranked_terms, lower_to_canonical, alias_to_canonical, personal_lower) from dictionary.json.
 
     Uses replacement (when present) over phrase so mishearing keys like 'hugging base' or 'kudo'
     never pollute Frontier's vocab prompt, while keeping phrase -> replacement in alias_to_canonical
@@ -146,17 +152,18 @@ def _load_dictionary_index() -> tuple[list[str], dict[str, str], dict[str, str]]
     global _DICT_CACHE
     try:
         if not DICT_PATH.is_file():
-            return [], {}, {}
+            return [], {}, {}, set()
         st = DICT_PATH.stat()
         sig = (st.st_mtime_ns, st.st_size)
         if _DICT_CACHE[0] == sig:
-            return _DICT_CACHE[1], _DICT_CACHE[2], _DICT_CACHE[3]
+            return _DICT_CACHE[1], _DICT_CACHE[2], _DICT_CACHE[3], _DICT_CACHE[4]
         data = json.loads(DICT_PATH.read_text(encoding="utf-8"))
         entries = data.get("entries") if isinstance(data, dict) else []
         if not isinstance(entries, list):
-            return [], {}, {}
+            return [], {}, {}, set()
         best: dict[str, tuple[tuple[bool, bool, bool, int], str]] = {}
         aliases: dict[str, str] = {}
+        personal_lower: set[str] = set()
         for e in entries:
             if not isinstance(e, dict):
                 continue
@@ -169,6 +176,9 @@ def _load_dictionary_index() -> tuple[list[str], dict[str, str], dict[str, str]]
             if phrase and repl and phrase.lower() != key:
                 aliases[phrase.lower()] = term
             usage = int(e.get("usage_count") or 0)
+            is_personal = bool(e.get("starred")) or usage > 0 or e.get("source") != "phonon-term-list"
+            if is_personal:
+                personal_lower.add(key)
             score = (
                 bool(e.get("starred")),
                 usage > 0,
@@ -180,14 +190,14 @@ def _load_dictionary_index() -> tuple[list[str], dict[str, str], dict[str, str]]
                 best[key] = (score, term)
         ranked = [term for _, term in sorted(best.values(), key=lambda x: x[0], reverse=True)]
         lookup = {term.lower(): term for term in ranked}
-        _DICT_CACHE = (sig, ranked, lookup, aliases)
-        return ranked, lookup, aliases
+        _DICT_CACHE = (sig, ranked, lookup, aliases, personal_lower)
+        return ranked, lookup, aliases, personal_lower
     except Exception:  # noqa: BLE001
-        return [], {}, {}
+        return [], {}, {}, set()
 
 
 def load_fallback_dictionary(limit: int = 64) -> list[str]:
-    ranked, _, _ = _load_dictionary_index()
+    ranked, _, _, _ = _load_dictionary_index()
     return ranked[:limit]
 
 
@@ -221,6 +231,29 @@ def _screen_matched_dict_terms(screen_terms: list[str] | None, lookup: dict[str,
     return out
 
 
+_ENGLISH_WORDS: set[str] | None = None
+
+
+def _load_english_words() -> set[str]:
+    global _ENGLISH_WORDS
+    if _ENGLISH_WORDS is not None:
+        return _ENGLISH_WORDS
+    candidates = [
+        Path(__file__).resolve().parent.parent / "assets" / "english_words.txt",
+        Path("/Applications/Phonon.app/Contents/Resources/assets/english_words.txt"),
+    ]
+    words: set[str] = set()
+    for p in candidates:
+        try:
+            if p.is_file():
+                words = {ln.strip().lower() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()}
+                break
+        except Exception:
+            pass
+    _ENGLISH_WORDS = words
+    return words
+
+
 def _draft_matched_dict_terms(
     draft_text: str,
     ranked: list[str],
@@ -228,8 +261,13 @@ def _draft_matched_dict_terms(
     aliases: dict[str, str],
     already_lower: set[str],
     limit: int = 8,
+    personal_lower: set[str] | None = None,
 ) -> list[str]:
-    """Promote buried dictionary terms that match or sound close to words in Parakeet's draft_text."""
+    """Promote buried dictionary terms that match or sound close to rare/OOV words in draft_text.
+
+    Exact matches cover all dictionary entries; fuzzy rescue runs ONLY against user personal/starred/used
+    terms and skips ordinary lowercase English words so prose never injects unrelated bundled tech terms.
+    """
     dt = (draft_text or "").strip()
     if not dt or not lookup:
         return []
@@ -250,17 +288,27 @@ def _draft_matched_dict_terms(
     if len(out) >= limit:
         return out
 
-    # 2. Exact token / fuzzy single-word & bigram match against buried dictionary entries
-    words = re.findall(r"[a-zA-Z0-9_.-]+", dt_low)
-    # Build candidate pool of buried single/short terms (skip tiny <=3-char common words for fuzzy)
-    buried_single = [(t.lower(), t) for t in ranked if t.lower() not in seen and " " not in t and len(t) >= 4]
-    for w in words:
+    # 2. Exact dictionary hits + fuzzy rescue ONLY against personal/starred/used terms
+    en_words = _load_english_words()
+    raw_tokens = re.findall(r"[A-Za-z0-9_.-]+", dt)
+    pers = personal_lower if personal_lower is not None else {t.lower() for t in ranked}
+    buried_single = [
+        (t.lower(), t)
+        for t in ranked
+        if t.lower() not in seen and t.lower() in pers and " " not in t and len(t) >= 4 and t.lower() not in en_words
+    ]
+    for idx, raw_tok in enumerate(raw_tokens):
+        w = raw_tok.lower()
         if len(w) < 3:
             continue
         if w in lookup:
             _add(lookup[w])
             continue
-        if len(w) < 4:
+        if len(w) < 5:
+            continue
+        is_common_english = w in en_words
+        is_mid_cap = idx > 0 and raw_tok[0].isupper() and not raw_tok.isupper()
+        if is_common_english and not is_mid_cap:
             continue
         best_score = 0.0
         best_term = None
@@ -269,18 +317,20 @@ def _draft_matched_dict_terms(
                 continue
             if abs(len(tl) - len(w)) > 4:
                 continue
-            # Require shared initial letter or shared 2-char prefix/trigram for fast, precise matching
             same_first = tl[0] == w[0]
             if not same_first and tl[:2] != w[:2] and tl[-3:] != w[-3:]:
                 continue
-            ratio = difflib.SequenceMatcher(None, w, tl).ratio()
-            # Boost same-first-2-letter matches (e.g. 'labyrinth' -> 'lapis' ratio ~0.43 -> +0.18)
-            if tl[:2] == w[:2]:
-                ratio += 0.18
-            elif same_first:
-                ratio += 0.06
-            if ratio > best_score:
-                best_score = ratio
+            raw_ratio = difflib.SequenceMatcher(None, w, tl).ratio()
+            if is_common_english:
+                if not (tl[:2] == w[:2] and raw_ratio >= 0.42) and raw_ratio < 0.72:
+                    continue
+                score = raw_ratio + (0.18 if tl[:2] == w[:2] else 0.0)
+            else:
+                if raw_ratio < 0.72:
+                    continue
+                score = raw_ratio
+            if score > best_score:
+                best_score = score
                 best_term = canon
         if best_term and best_score >= 0.60:
             _add(best_term)
@@ -298,7 +348,7 @@ def shape_request(
     """The prompt-defining fields of a /v1/dictate (and /v1/prewarm) request. Both go through
     this one function so the server builds the identical system prompt for each."""
     max_vocab = int(cfg.get("max_vocab", 64))
-    ranked, lookup, aliases = _load_dictionary_index()
+    ranked, lookup, aliases, personal_lower = _load_dictionary_index()
     out: list[str] = []
     seen: set[str] = set()
 
@@ -329,7 +379,11 @@ def shape_request(
     # 4. When draft_text is present, rescue buried dictionary terms matching/close to the draft
     #    (appended beyond base max_vocab so base prewarm hits whenever no rescue is needed).
     if draft_text:
-        out.extend(_draft_matched_dict_terms(draft_text, ranked, lookup, aliases, seen, limit=8))
+        out.extend(
+            _draft_matched_dict_terms(
+                draft_text, ranked, lookup, aliases, seen, limit=8, personal_lower=personal_lower
+            )
+        )
 
     scr = ", ".join(str(t).strip() for t in (screen_terms or [])[:20] if str(t).strip())
     return {
