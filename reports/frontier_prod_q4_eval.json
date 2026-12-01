@@ -1,0 +1,1617 @@
+{
+  "meta": {
+    "model": "frontier-v6-prod-lookahead-kl-4k",
+    "export_dir": "/scratch/phonon_frontier/exports/prod_lookahead_kl_4k_q4_g64",
+    "runtime": "phonon_cuda (C++17 + CUDA sm_120, affine_q4_g64)",
+    "host_gpu": "tetra GPU 3 (NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 96 GB)",
+    "decode_config": {
+      "topk": 6,
+      "temperature": 0.0,
+      "max_new": 1024,
+      "max_new_nonspeech": 512,
+      "max_ctx": 4096,
+      "repeat_4gram_ban": true
+    },
+    "hypotheses_dir_tetra": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps",
+    "hypothesis_files": {
+      "canto85": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/canto85.jsonl",
+      "extreme_nonspeech": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/extreme_nonspeech.jsonl",
+      "gt2_neg100": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/gt2_neg100.jsonl",
+      "gt2_voc100": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/gt2_voc100.jsonl",
+      "gt2_voc100_unhinted": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/gt2_voc100_unhinted.jsonl",
+      "hard500": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/hard500.jsonl",
+      "human_stress_v5": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/human_stress_v5.jsonl",
+      "libri_distractor_bias": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/libri_distractor_bias.jsonl",
+      "musan_nonspeech100": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/musan_nonspeech100.jsonl",
+      "omni_disfluency_clean": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/omni_disfluency_clean.jsonl",
+      "omni_disfluency_verbatim": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/omni_disfluency_verbatim.jsonl",
+      "pubeval_v0_default": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/pubeval_v0_default.jsonl",
+      "pubeval_v0_verbatim": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/pubeval_v0_verbatim.jsonl",
+      "t15_commands": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/t15_commands.jsonl"
+    }
+  },
+  "parameter_audit": {
+    "export_dir": "/scratch/phonon_frontier/exports/prod_lookahead_kl_4k_q4_g64",
+    "architecture": {
+      "model_type": "inkling2_loop",
+      "version": "frontier-v6-prod-lookahead-kl-4k",
+      "num_hidden_layers": 24,
+      "core_loop_range": "6..17 (core_start=6, core_end=18 exclusive, 12 layers x 3 passes)",
+      "effective_layer_visits_per_token": 48,
+      "hidden_size": 2304,
+      "intermediate_size": 1152,
+      "vocab_size_padded": 201024,
+      "vocab_size_unpadded": 200058,
+      "experts_exported": 80,
+      "experts_original": 128,
+      "default_topk": 4,
+      "prod_eval_topk": 6,
+      "quant_format": "affine_q4_g64"
+    },
+    "components": {
+      "audio_tower": {
+        "params": 317477504,
+        "params_M": 317.48,
+        "bytes": 635002736,
+        "mb": 635.0,
+        "dtype": "BF16",
+        "file": "audio_tower.safetensors"
+      },
+      "projector": {
+        "params": 10035968,
+        "params_M": 10.04,
+        "bytes": 40144360,
+        "mb": 40.14,
+        "dtype": "FP32",
+        "file": "projector.safetensors"
+      },
+      "decoder_dense_e80": {
+        "params": 1606548864,
+        "params_B": 1.6065,
+        "breakdown": {
+          "embed": 463159296,
+          "unembed": 463159296,
+          "attention_and_conv": 647119872,
+          "loop_control": 28422144,
+          "moe_router": 4425600,
+          "attn_res": 129024,
+          "norms": 133632
+        },
+        "non_core_dense_12L": 325837248,
+        "core_dense_12L_no_ctrl": 325837248,
+        "core_loop_ctrl_12L": 28311552,
+        "bytes_dense_file": 956229056,
+        "mb_dense_file": 956.23
+      },
+      "decoder_moe_experts": {
+        "params_e80_exported": 15288238080,
+        "params_e80_B": 15.2882,
+        "params_per_expert_all24": 191102976,
+        "params_per_expert_1layer": 7962624,
+        "params_e128_original": 24461180928,
+        "params_e128_B": 24.4612,
+        "params_pruned_48e": 9172942848,
+        "bytes_in_unified_safetensors": 8599633920,
+        "bytes_experts_bin": 8619311104,
+        "gb_experts_bin": 8.619
+      },
+      "decoder_total_e80": {
+        "params": 16894786944,
+        "params_B": 16.8948,
+        "bytes": 9555882640,
+        "gb": 9.556,
+        "gib": 8.9,
+        "dense_plus_experts_exact_match": true
+      },
+      "drafter_mtp3l": {
+        "params": 317897872,
+        "params_M": 317.9,
+        "bytes": 178875416,
+        "mb": 178.88,
+        "mib": 170.59,
+        "file": "drafter_mtp3l_q4_g64.safetensors"
+      }
+    },
+    "totals": {
+      "stored_params_e80_no_drafter": 17222300416,
+      "stored_params_e80_no_drafter_B": 17.2223,
+      "stored_params_e80_with_drafter": 17540198288,
+      "stored_params_e80_with_drafter_B": 17.5402,
+      "original_128e_no_drafter": 26395243264,
+      "original_128e_no_drafter_B": 26.3952,
+      "disk_unified_no_drafter_bytes": 10231029736,
+      "disk_unified_no_drafter_gb": 10.231,
+      "disk_unified_no_drafter_gib": 9.528,
+      "disk_unified_with_drafter_bytes": 10409905152,
+      "disk_unified_with_drafter_gb": 10.41,
+      "disk_unified_with_drafter_gib": 9.695,
+      "disk_paged_no_drafter_bytes": 10250687256,
+      "disk_paged_no_drafter_gb": 10.251,
+      "disk_paged_with_drafter_bytes": 10429562672,
+      "disk_paged_with_drafter_gb": 10.43
+    },
+    "active_params_per_token_decoder": {
+      "topk_4": {
+        "topk": 4,
+        "unique_blocks_no_emb_unemb_min": 1444642176,
+        "unique_blocks_no_emb_unemb_max": 2209054080,
+        "unique_with_unembed_min": 1907801472,
+        "unique_with_unembed_max": 2672213376,
+        "unique_with_embed_and_unembed_min": 2370960768,
+        "flop_equiv_blocks_no_emb_unemb": 2889040128,
+        "flop_equiv_with_unembed": 3352199424,
+        "flop_equiv_with_embed_and_unembed": 3815358720,
+        "human_readable_B": {
+          "unique_blocks_min_B": 1.445,
+          "unique_blocks_max_B": 2.209,
+          "unique_with_unembed_min_B": 1.908,
+          "unique_with_unembed_max_B": 2.672,
+          "flop_equiv_blocks_B": 2.889,
+          "flop_equiv_with_unembed_B": 3.352
+        }
+      },
+      "topk_6": {
+        "topk": 6,
+        "unique_blocks_no_emb_unemb_min": 1826848128,
+        "unique_blocks_no_emb_unemb_max": 2973465984,
+        "unique_with_unembed_min": 2290007424,
+        "unique_with_unembed_max": 3436625280,
+        "unique_with_embed_and_unembed_min": 2753166720,
+        "flop_equiv_blocks_no_emb_unemb": 3653452032,
+        "flop_equiv_with_unembed": 4116611328,
+        "flop_equiv_with_embed_and_unembed": 4579770624,
+        "human_readable_B": {
+          "unique_blocks_min_B": 1.827,
+          "unique_blocks_max_B": 2.973,
+          "unique_with_unembed_min_B": 2.29,
+          "unique_with_unembed_max_B": 3.437,
+          "flop_equiv_blocks_B": 3.653,
+          "flop_equiv_with_unembed_B": 4.117
+        }
+      }
+    }
+  },
+  "eval_results": {
+    "stress_suite_240": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/human_stress_v5.jsonl",
+      "decode_health": {
+        "n": 240,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 82,
+        "mean_tokens": 29.7,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 2183.5,
+        "total_wall_s": 39.55,
+        "rtfx": 55.2,
+        "mean_ms": 164.8
+      },
+      "combined_240": {
+        "n": 240,
+        "wer": 5.44,
+        "exact_pct": 35.4,
+        "mean_scenario_wer": 5.94
+      },
+      "scenarios": {
+        "car_highway_wind": {
+          "n": 30,
+          "wer": 6.5,
+          "exact_pct": 30.0,
+          "empty_pct": 0.0,
+          "entity_cs": 93.3,
+          "entity_flips_100": 0.0
+        },
+        "office_fan_typing_farfield": {
+          "n": 30,
+          "wer": 5.44,
+          "exact_pct": 50.0,
+          "empty_pct": 0.0,
+          "entity_cs": 95.0,
+          "entity_flips_100": 0.0
+        },
+        "hot_mic_clipping": {
+          "n": 30,
+          "wer": 3.73,
+          "exact_pct": 40.0,
+          "empty_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "voip_packet_loss": {
+          "n": 30,
+          "wer": 3.9,
+          "exact_pct": 43.3,
+          "empty_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "bt_hfp_noisy_walk": {
+          "n": 30,
+          "wer": 10.34,
+          "exact_pct": 30.0,
+          "empty_pct": 0.0,
+          "entity_cs": 94.1,
+          "entity_flips_100": 0.0
+        },
+        "hotkey_silence_pad": {
+          "n": 30,
+          "wer": 3.12,
+          "exact_pct": 53.3,
+          "empty_pct": 0.0,
+          "first_word_drop_pct": 0.0,
+          "trailing_halluc_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "itn_numbers_entities": {
+          "n": 30,
+          "wer": 12.67,
+          "exact_pct": 16.7,
+          "empty_pct": 0.0,
+          "digit_token_recall": 83.7,
+          "spelled_number_hyp_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "anti_spont_bullets": {
+          "n": 30,
+          "wer": 1.84,
+          "exact_pct": 20.0,
+          "empty_pct": 0.0,
+          "bullet_halluc_pct": 0.0,
+          "entity_cs": 98.4,
+          "entity_flips_100": 0.0
+        }
+      },
+      "provenance_note": "Auditing src_wav against /data/phonon/gt2/manifest.jsonl reveals 27 hard500/entity_hard_voc clips inside human_stress_v5 come from /data/phonon/gt2/audio/final/wav/G11_*.wav (Kokoro TTS). Therefore exact verified provenance is 135 real human clips + 105 Kokoro TTS clips, whereas naive suite-name filtering (gt2_voc100 + rl_dev = 78 vs rest = 162) mislabels those 27 TTS clips as human. Both splits are reported below.",
+      "splits": {
+        "verified_human_135": {
+          "n": 135,
+          "wer": 9.52,
+          "edits": 278,
+          "ref_words": 2920,
+          "exact_pct": 31.1
+        },
+        "verified_tts_105": {
+          "n": 105,
+          "wer": 0.71,
+          "edits": 18,
+          "ref_words": 2518,
+          "exact_pct": 87.6
+        },
+        "suite_label_non_gt2_rldev_162": {
+          "n": 162,
+          "wer": 7.34,
+          "edits": 280,
+          "ref_words": 3813,
+          "exact_pct": 41.4
+        },
+        "suite_label_gt2_rldev_78": {
+          "n": 78,
+          "wer": 0.98,
+          "edits": 16,
+          "ref_words": 1625,
+          "exact_pct": 85.9
+        }
+      },
+      "by_source": {
+        "canto2_real85:acl6060_human": {
+          "n": 19,
+          "wer": 6.25,
+          "edits": 20,
+          "ref_words": 320,
+          "exact_pct": 31.6
+        },
+        "gt2_voc100:gt2_kokoro_tts": {
+          "n": 43,
+          "wer": 1.06,
+          "edits": 13,
+          "ref_words": 1225,
+          "exact_pct": 81.4
+        },
+        "hard500:afrispeech_human": {
+          "n": 34,
+          "wer": 21.47,
+          "edits": 123,
+          "ref_words": 573,
+          "exact_pct": 23.5
+        },
+        "hard500:gt2_kokoro_tts": {
+          "n": 27,
+          "wer": 0.22,
+          "edits": 2,
+          "ref_words": 893,
+          "exact_pct": 92.6
+        },
+        "omni_disfluency_clean:human": {
+          "n": 34,
+          "wer": 6.07,
+          "edits": 39,
+          "ref_words": 643,
+          "exact_pct": 44.1
+        },
+        "omni_medical_en:human": {
+          "n": 48,
+          "wer": 6.94,
+          "edits": 96,
+          "ref_words": 1384,
+          "exact_pct": 27.1
+        },
+        "rl_dev:term_eval_kokoro_tts": {
+          "n": 35,
+          "wer": 0.75,
+          "edits": 3,
+          "ref_words": 400,
+          "exact_pct": 91.4
+        }
+      },
+      "baselines_same_splits": {
+        "nemotron_readable": {
+          "combined_240": {
+            "n": 240,
+            "wer": 11.68,
+            "edits": 635,
+            "ref_words": 5438,
+            "exact_pct": 28.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 13.36,
+            "edits": 390,
+            "ref_words": 2920,
+            "exact_pct": 30.4
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 9.73,
+            "edits": 245,
+            "ref_words": 2518,
+            "exact_pct": 26.7
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 11.78,
+            "edits": 449,
+            "ref_words": 3813,
+            "exact_pct": 29.0
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 11.45,
+            "edits": 186,
+            "ref_words": 1625,
+            "exact_pct": 28.2
+          }
+        },
+        "nemotron_hint": {
+          "combined_240": {
+            "n": 240,
+            "wer": 9.75,
+            "edits": 530,
+            "ref_words": 5438,
+            "exact_pct": 48.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 13.39,
+            "edits": 391,
+            "ref_words": 2920,
+            "exact_pct": 30.4
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 5.52,
+            "edits": 139,
+            "ref_words": 2518,
+            "exact_pct": 72.4
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 10.49,
+            "edits": 400,
+            "ref_words": 3813,
+            "exact_pct": 39.5
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 8.0,
+            "edits": 130,
+            "ref_words": 1625,
+            "exact_pct": 67.9
+          }
+        },
+        "nemotron_hint_num": {
+          "combined_240": {
+            "n": 240,
+            "wer": 8.16,
+            "edits": 444,
+            "ref_words": 5438,
+            "exact_pct": 50.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 12.33,
+            "edits": 360,
+            "ref_words": 2920,
+            "exact_pct": 30.4
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 3.34,
+            "edits": 84,
+            "ref_words": 2518,
+            "exact_pct": 77.1
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 9.57,
+            "edits": 365,
+            "ref_words": 3813,
+            "exact_pct": 40.1
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 4.86,
+            "edits": 79,
+            "ref_words": 1625,
+            "exact_pct": 73.1
+          }
+        },
+        "light_v2_fd4d10b2": {
+          "combined_240": {
+            "n": 240,
+            "wer": 6.66,
+            "edits": 362,
+            "ref_words": 5438,
+            "exact_pct": 47.9
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 11.03,
+            "edits": 322,
+            "ref_words": 2920,
+            "exact_pct": 26.7
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 1.59,
+            "edits": 40,
+            "ref_words": 2518,
+            "exact_pct": 75.2
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 8.52,
+            "edits": 325,
+            "ref_words": 3813,
+            "exact_pct": 37.0
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 2.28,
+            "edits": 37,
+            "ref_words": 1625,
+            "exact_pct": 70.5
+          }
+        },
+        "shipped_0439996b": {
+          "combined_240": {
+            "n": 240,
+            "wer": 7.72,
+            "edits": 420,
+            "ref_words": 5438,
+            "exact_pct": 38.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 11.58,
+            "edits": 338,
+            "ref_words": 2920,
+            "exact_pct": 23.7
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 3.26,
+            "edits": 82,
+            "ref_words": 2518,
+            "exact_pct": 58.1
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 9.21,
+            "edits": 351,
+            "ref_words": 3813,
+            "exact_pct": 30.2
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 4.25,
+            "edits": 69,
+            "ref_words": 1625,
+            "exact_pct": 56.4
+          }
+        }
+      },
+      "bf16_exact_ar_reference_wer": 5.39
+    },
+    "omni_disfluency_clean": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/omni_disfluency_clean.jsonl",
+      "decode_health": {
+        "n": 250,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 48,
+        "mean_tokens": 25.8,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 1633.0,
+        "total_wall_s": 33.95,
+        "rtfx": 48.1,
+        "mean_ms": 135.8
+      },
+      "score": {
+        "n": 250,
+        "wer": 5.43,
+        "exact_pct": 11.6,
+        "filler_leak_pct": 1.6
+      },
+      "bf16_exact_ar_reference": {
+        "wer": 5.67,
+        "filler_leak_pct": 1.6,
+        "score": {
+          "n": 250,
+          "wer": 5.67,
+          "exact_pct": 12.8,
+          "filler_leak_pct": 1.6
+        }
+      }
+    },
+    "omni_disfluency_verbatim": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/omni_disfluency_verbatim.jsonl",
+      "decode_health": {
+        "n": 250,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 54,
+        "mean_tokens": 30.3,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 1633.0,
+        "total_wall_s": 39.23,
+        "rtfx": 41.6,
+        "mean_ms": 156.9
+      },
+      "score": {
+        "n": 250,
+        "wer": 2.51,
+        "exact_pct": 18.0,
+        "filler_keep_pct": 100.0
+      }
+    },
+    "gt2_voc100_uncapped": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/gt2_voc100.jsonl",
+      "decode_health": {
+        "n": 100,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 256,
+        "mean_tokens": 87.4,
+        "clips_ge_200_tokens": 17,
+        "total_audio_s": 2287.8,
+        "total_wall_s": 45.42,
+        "rtfx": 50.4,
+        "mean_ms": 454.2
+      },
+      "score": {
+        "n": 100,
+        "wer": 1.16,
+        "ci": 97.1,
+        "cs": 95.7,
+        "flips_100": 0.0
+      },
+      "capped_200_bf16_artifact_reference": {
+        "wer": 6.52,
+        "cs": 89.9,
+        "score": {
+          "n": 100,
+          "wer": 6.52,
+          "ci": 92.1,
+          "cs": 89.9,
+          "flips_100": 0.0
+        }
+      }
+    },
+    "gt2_voc100_unhinted": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/gt2_voc100_unhinted.jsonl",
+      "decode_health": {
+        "n": 100,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 256,
+        "mean_tokens": 87.5,
+        "clips_ge_200_tokens": 17,
+        "total_audio_s": 2287.8,
+        "total_wall_s": 43.46,
+        "rtfx": 52.6,
+        "mean_ms": 434.6
+      },
+      "score": {
+        "n": 100,
+        "wer": 2.97,
+        "ci": 58.3,
+        "cs": 35.3,
+        "flips_100": 0.0
+      }
+    },
+    "gt2_neg100": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/gt2_neg100.jsonl",
+      "decode_health": {
+        "n": 100,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 252,
+        "mean_tokens": 87.4,
+        "clips_ge_200_tokens": 17,
+        "total_audio_s": 2287.8,
+        "total_wall_s": 46.91,
+        "rtfx": 48.8,
+        "mean_ms": 469.1
+      },
+      "score": {
+        "n": 100,
+        "wer": 2.57,
+        "ci": 70.5,
+        "cs": 54.7,
+        "flips_100": 0.0
+      }
+    },
+    "t13_t14_t15": {
+      "t15_commands": {
+        "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/t15_commands.jsonl",
+        "decode_health": {
+          "n": 200,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 22,
+          "mean_tokens": 11.9,
+          "clips_ge_200_tokens": 0,
+          "total_audio_s": 1360.6,
+          "total_wall_s": 14.8,
+          "rtfx": 91.9,
+          "mean_ms": 74.0
+        },
+        "score": {
+          "cmd_n": 150,
+          "cmd_obey_pct": 97.3,
+          "lit_n": 50,
+          "lit_wrong_pct": 4.0,
+          "by_cmd": {
+            "bullet": "21/25",
+            "comma": "25/25",
+            "new line": "25/25",
+            "new paragraph": "25/25",
+            "period": "25/25",
+            "question mark": "25/25"
+          }
+        }
+      },
+      "t13_t14_status": {
+        "audio_exists": false,
+        "reason": "T13 (GT13, 96 rows x 4 modes) and T14 (GT14, 300 rows x 4 modes) are text-only refiner writing-mode benchmarks (minimal/casual/formal/prompt) with zero audio WAVs in /data/phonon/std_v2/work_t13_16/. Frontier v6 (phonon_cuda) supports only two audio modes: 'default' (clean punctuated dictation with optional domain vocab/on-screen hints) and 'verbatim' (preserves fillers/hesitations/repetitions); style-transfer modes (minimal/casual/formal/prompt) are handled by the Light refiner tier, not Frontier."
+      }
+    },
+    "canto85": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/canto85.jsonl",
+      "decode_health": {
+        "n": 85,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 81,
+        "mean_tokens": 25.6,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 724.1,
+        "total_wall_s": 11.72,
+        "rtfx": 61.8,
+        "mean_ms": 137.9
+      },
+      "score": {
+        "personal_holdout": {
+          "n": 25,
+          "phonon_wer": 10.6,
+          "canto2_wer": 6.03
+        },
+        "pub_acl6060": {
+          "n": 20,
+          "phonon_wer": 7.76,
+          "canto2_wer": 6.32
+        },
+        "pub_ami": {
+          "n": 15,
+          "phonon_wer": 19.87,
+          "canto2_wer": 19.87
+        },
+        "accent_afri": {
+          "n": 10,
+          "phonon_wer": 14.37,
+          "canto2_wer": 10.92
+        },
+        "multiling_t1": {
+          "n": 15,
+          "phonon_wer": 14.56,
+          "canto2_wer": 9.2
+        },
+        "OVERALL_85": {
+          "n": 85,
+          "phonon_wer": 12.81,
+          "canto2_wer": 9.78
+        }
+      },
+      "bf16_exact_ar_reference_wer": 12.26
+    },
+    "hard500": {
+      "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/hard500.jsonl",
+      "decode_health": {
+        "n": 500,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 258,
+        "mean_tokens": 36.5,
+        "clips_ge_200_tokens": 19,
+        "total_audio_s": 5568.7,
+        "total_wall_s": 97.14,
+        "rtfx": 57.3,
+        "mean_ms": 194.3
+      },
+      "score": {
+        "accent_afri": 16.36,
+        "accent_edacc": 21.68,
+        "noisy_svq": 11.99,
+        "multiling_t1": 11.27,
+        "entity_hard_voc": 1.82,
+        "OVERALL": 8.7,
+        "entity_hard_voc_terms": {
+          "n": 100,
+          "wer": 1.82,
+          "ci": 98.2,
+          "cs": 98.2,
+          "flips_100": 0.0
+        }
+      },
+      "multiling_t1_by_lang": {
+        "de": {
+          "n": 25,
+          "wer": 13.92
+        },
+        "es": {
+          "n": 25,
+          "wer": 7.58
+        },
+        "fr": {
+          "n": 25,
+          "wer": 10.74
+        },
+        "pt": {
+          "n": 25,
+          "wer": 14.34
+        }
+      },
+      "bf16_exact_ar_reference_wer": 9.76
+    },
+    "nonspeech_insertion_checks": {
+      "extreme_nonspeech_106": {
+        "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/extreme_nonspeech.jsonl",
+        "decode_health": {
+          "n": 106,
+          "not_stop": 0,
+          "empty": 103,
+          "max_tokens": 9,
+          "mean_tokens": 0.2,
+          "clips_ge_200_tokens": 0,
+          "total_audio_s": 465.8,
+          "total_wall_s": 1.89,
+          "rtfx": 247.0,
+          "mean_ms": 17.8
+        },
+        "score": {
+          "n": 106,
+          "empty_pct": 97.2,
+          "halluc_words": 12,
+          "by_src": {
+            "ns_coswara": "35/36",
+            "ns_demand": "30/30",
+            "ns_esc50": "38/40"
+          },
+          "insertion_rate_pct": 2.8,
+          "words_per_clip": 0.113,
+          "words_per_audio_min": 1.55
+        }
+      },
+      "musan_nonspeech_100": {
+        "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/musan_nonspeech100.jsonl",
+        "decode_health": {
+          "n": 100,
+          "not_stop": 0,
+          "empty": 83,
+          "max_tokens": 45,
+          "mean_tokens": 3.2,
+          "clips_ge_200_tokens": 0,
+          "total_audio_s": 717.6,
+          "total_wall_s": 3.44,
+          "rtfx": 208.7,
+          "mean_ms": 34.4
+        },
+        "overall": {
+          "n": 100,
+          "empty_pct": 83.0,
+          "non_empty_insertion_pct": 17.0,
+          "halluc_words": 222,
+          "words_per_clip": 2.22,
+          "words_per_audio_min": 18.56
+        },
+        "by_kind": {
+          "music": {
+            "n": 50,
+            "empty_pct": 70.0,
+            "non_empty_insertion_pct": 30.0,
+            "halluc_words": 187,
+            "words_per_clip": 3.74,
+            "words_per_audio_min": 28.05
+          },
+          "noise": {
+            "n": 50,
+            "empty_pct": 96.0,
+            "non_empty_insertion_pct": 4.0,
+            "halluc_words": 35,
+            "words_per_clip": 0.7,
+            "words_per_audio_min": 6.61
+          }
+        }
+      }
+    },
+    "public_benchmarks": {
+      "pubeval_v0_verbatim": {
+        "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/pubeval_v0_verbatim.jsonl",
+        "decode_health": {
+          "n": 1351,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 235,
+          "mean_tokens": 50.0,
+          "clips_ge_200_tokens": 8,
+          "total_audio_s": 20855.6,
+          "total_wall_s": 347.1,
+          "rtfx": 60.1,
+          "mean_ms": 256.9
+        },
+        "overall_1351": {
+          "n": 1351,
+          "ref_words_en_norm": 52031,
+          "wer_leaderboard_en": 8.7,
+          "parakeet_v2_wer_leaderboard_en": 6.67,
+          "wer_phonon_norm": 10.54,
+          "parakeet_v2_wer_phonon_norm": 9.0,
+          "boot_vs_parakeet_v2_en": {
+            "delta_pp": 2.03,
+            "ci95": [
+              1.53,
+              2.54
+            ],
+            "p_cand_better": 0.0,
+            "n_clips": 1351,
+            "resamples": 1000
+          }
+        },
+        "by_source": {
+          "ami": {
+            "n": 250,
+            "ref_words_en_norm": 11326,
+            "wer_leaderboard_en": 10.51,
+            "parakeet_v2_wer_leaderboard_en": 7.36,
+            "wer_phonon_norm": 13.72,
+            "parakeet_v2_wer_phonon_norm": 8.89,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 3.14,
+              "ci95": [
+                2.09,
+                4.16
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "earnings22": {
+            "n": 250,
+            "ref_words_en_norm": 10451,
+            "wer_leaderboard_en": 10.53,
+            "parakeet_v2_wer_leaderboard_en": 11.16,
+            "wer_phonon_norm": 11.94,
+            "parakeet_v2_wer_phonon_norm": 18.68,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": -0.62,
+              "ci95": [
+                -1.74,
+                0.51
+              ],
+              "p_cand_better": 0.847,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "voxpopuli": {
+            "n": 200,
+            "ref_words_en_norm": 8429,
+            "wer_leaderboard_en": 7.01,
+            "parakeet_v2_wer_leaderboard_en": 5.16,
+            "wer_phonon_norm": 8.35,
+            "parakeet_v2_wer_phonon_norm": 5.71,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 1.85,
+              "ci95": [
+                1.3,
+                2.41
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 200,
+              "resamples": 1000
+            }
+          },
+          "libri": {
+            "n": 151,
+            "ref_words_en_norm": 7107,
+            "wer_leaderboard_en": 5.46,
+            "parakeet_v2_wer_leaderboard_en": 2.74,
+            "wer_phonon_norm": 5.7,
+            "parakeet_v2_wer_phonon_norm": 3.31,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 2.72,
+              "ci95": [
+                2.17,
+                3.31
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          },
+          "fleurs": {
+            "n": 99,
+            "ref_words_en_norm": 2237,
+            "wer_leaderboard_en": 6.48,
+            "parakeet_v2_wer_leaderboard_en": 5.54,
+            "wer_phonon_norm": 7.11,
+            "parakeet_v2_wer_phonon_norm": 5.24,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 0.94,
+              "ci95": [
+                0.09,
+                1.86
+              ],
+              "p_cand_better": 0.014,
+              "n_clips": 99,
+              "resamples": 1000
+            }
+          },
+          "acl6060": {
+            "n": 250,
+            "ref_words_en_norm": 5167,
+            "wer_leaderboard_en": 12.31,
+            "parakeet_v2_wer_leaderboard_en": 9.64,
+            "wer_phonon_norm": 15.14,
+            "parakeet_v2_wer_phonon_norm": 10.92,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 2.67,
+              "ci95": [
+                0.5,
+                6.07
+              ],
+              "p_cand_better": 0.001,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "lecture": {
+            "n": 151,
+            "ref_words_en_norm": 7314,
+            "wer_leaderboard_en": 6.48,
+            "parakeet_v2_wer_leaderboard_en": 2.97,
+            "wer_phonon_norm": 8.4,
+            "parakeet_v2_wer_phonon_norm": 3.66,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 3.51,
+              "ci95": [
+                2.42,
+                4.56
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          }
+        }
+      },
+      "pubeval_v0_default": {
+        "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/pubeval_v0_default.jsonl",
+        "decode_health": {
+          "n": 1351,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 226,
+          "mean_tokens": 46.2,
+          "clips_ge_200_tokens": 3,
+          "total_audio_s": 20855.6,
+          "total_wall_s": 323.51,
+          "rtfx": 64.5,
+          "mean_ms": 239.5
+        },
+        "overall_1351": {
+          "n": 1351,
+          "ref_words_en_norm": 52031,
+          "wer_leaderboard_en": 10.44,
+          "parakeet_v2_wer_leaderboard_en": 6.67,
+          "wer_phonon_norm": 13.12,
+          "parakeet_v2_wer_phonon_norm": 9.0,
+          "boot_vs_parakeet_v2_en": {
+            "delta_pp": 3.77,
+            "ci95": [
+              3.26,
+              4.3
+            ],
+            "p_cand_better": 0.0,
+            "n_clips": 1351,
+            "resamples": 1000
+          }
+        },
+        "by_source": {
+          "ami": {
+            "n": 250,
+            "ref_words_en_norm": 11326,
+            "wer_leaderboard_en": 16.91,
+            "parakeet_v2_wer_leaderboard_en": 7.36,
+            "wer_phonon_norm": 23.03,
+            "parakeet_v2_wer_phonon_norm": 8.89,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 9.54,
+              "ci95": [
+                8.32,
+                10.74
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "earnings22": {
+            "n": 250,
+            "ref_words_en_norm": 10451,
+            "wer_leaderboard_en": 12.46,
+            "parakeet_v2_wer_leaderboard_en": 11.16,
+            "wer_phonon_norm": 16.98,
+            "parakeet_v2_wer_phonon_norm": 18.68,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 1.3,
+              "ci95": [
+                -0.02,
+                2.78
+              ],
+              "p_cand_better": 0.026,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "voxpopuli": {
+            "n": 200,
+            "ref_words_en_norm": 8429,
+            "wer_leaderboard_en": 6.63,
+            "parakeet_v2_wer_leaderboard_en": 5.16,
+            "wer_phonon_norm": 7.45,
+            "parakeet_v2_wer_phonon_norm": 5.71,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 1.47,
+              "ci95": [
+                0.92,
+                2.08
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 200,
+              "resamples": 1000
+            }
+          },
+          "libri": {
+            "n": 151,
+            "ref_words_en_norm": 7107,
+            "wer_leaderboard_en": 5.53,
+            "parakeet_v2_wer_leaderboard_en": 2.74,
+            "wer_phonon_norm": 5.83,
+            "parakeet_v2_wer_phonon_norm": 3.31,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 2.79,
+              "ci95": [
+                2.18,
+                3.41
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          },
+          "fleurs": {
+            "n": 99,
+            "ref_words_en_norm": 2237,
+            "wer_leaderboard_en": 5.9,
+            "parakeet_v2_wer_leaderboard_en": 5.54,
+            "wer_phonon_norm": 6.31,
+            "parakeet_v2_wer_phonon_norm": 5.24,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 0.36,
+              "ci95": [
+                -0.51,
+                1.37
+              ],
+              "p_cand_better": 0.186,
+              "n_clips": 99,
+              "resamples": 1000
+            }
+          },
+          "acl6060": {
+            "n": 250,
+            "ref_words_en_norm": 5167,
+            "wer_leaderboard_en": 10.59,
+            "parakeet_v2_wer_leaderboard_en": 9.64,
+            "wer_phonon_norm": 11.84,
+            "parakeet_v2_wer_phonon_norm": 10.92,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 0.95,
+              "ci95": [
+                -0.04,
+                1.89
+              ],
+              "p_cand_better": 0.028,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "lecture": {
+            "n": 151,
+            "ref_words_en_norm": 7314,
+            "wer_leaderboard_en": 7.98,
+            "parakeet_v2_wer_leaderboard_en": 2.97,
+            "wer_phonon_norm": 8.25,
+            "parakeet_v2_wer_phonon_norm": 3.66,
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 5.02,
+              "ci95": [
+                3.83,
+                6.1
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          }
+        }
+      },
+      "libri_distractor_bias_151": {
+        "hyp_file": "/scratch/phonon_frontier/evals/prod_q4_launch/hyps/libri_distractor_bias.jsonl",
+        "decode_health": {
+          "n": 151,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 205,
+          "mean_tokens": 62.0,
+          "clips_ge_200_tokens": 2,
+          "total_audio_s": 2671.0,
+          "total_wall_s": 47.53,
+          "rtfx": 56.2,
+          "mean_ms": 314.8
+        },
+        "n_distractors_per_clip": 20,
+        "unhinted_wer_leaderboard_en": 5.53,
+        "with_20_distractors_wer_leaderboard_en": 5.63,
+        "boot_distractor_minus_unhinted": {
+          "delta_pp": 0.1,
+          "ci95": [
+            -0.07,
+            0.28
+          ],
+          "p_cand_better": 0.113,
+          "n_clips": 151,
+          "resamples": 1000
+        },
+        "false_positive_distractor_hits": 0,
+        "false_positive_rate_pct": 0.0,
+        "fp_examples": []
+      }
+    }
+  },
+  "paired_bootstraps_1000": {
+    "stress_240:q4_vs_nemotron_readable": {
+      "delta_pp": -6.23,
+      "ci95": [
+        -8.1,
+        -4.5
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:q4_vs_nemotron_readable": {
+      "delta_pp": -3.84,
+      "ci95": [
+        -6.11,
+        -1.75
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:q4_vs_nemotron_readable": {
+      "delta_pp": -9.02,
+      "ci95": [
+        -12.34,
+        -6.65
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_label162:q4_vs_nemotron_readable": {
+      "delta_pp": -4.43,
+      "ci95": [
+        -6.06,
+        -2.71
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 162,
+      "resamples": 1000
+    },
+    "stress_label78:q4_vs_nemotron_readable": {
+      "delta_pp": -10.46,
+      "ci95": [
+        -15.69,
+        -6.97
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 78,
+      "resamples": 1000
+    },
+    "stress_240:q4_vs_nemotron_hint": {
+      "delta_pp": -4.3,
+      "ci95": [
+        -7.74,
+        -2.06
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:q4_vs_nemotron_hint": {
+      "delta_pp": -3.87,
+      "ci95": [
+        -6.23,
+        -1.77
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:q4_vs_nemotron_hint": {
+      "delta_pp": -4.81,
+      "ci95": [
+        -11.41,
+        -1.29
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_label162:q4_vs_nemotron_hint": {
+      "delta_pp": -3.15,
+      "ci95": [
+        -4.83,
+        -1.48
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 162,
+      "resamples": 1000
+    },
+    "stress_label78:q4_vs_nemotron_hint": {
+      "delta_pp": -7.02,
+      "ci95": [
+        -17.48,
+        -1.49
+      ],
+      "p_cand_better": 0.999,
+      "n_clips": 78,
+      "resamples": 1000
+    },
+    "stress_240:q4_vs_nemotron_hint_num": {
+      "delta_pp": -2.72,
+      "ci95": [
+        -4.59,
+        -1.16
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:q4_vs_nemotron_hint_num": {
+      "delta_pp": -2.81,
+      "ci95": [
+        -4.91,
+        -0.99
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:q4_vs_nemotron_hint_num": {
+      "delta_pp": -2.62,
+      "ci95": [
+        -6.03,
+        -0.54
+      ],
+      "p_cand_better": 0.999,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_label162:q4_vs_nemotron_hint_num": {
+      "delta_pp": -2.23,
+      "ci95": [
+        -3.7,
+        -0.73
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 162,
+      "resamples": 1000
+    },
+    "stress_label78:q4_vs_nemotron_hint_num": {
+      "delta_pp": -3.88,
+      "ci95": [
+        -9.6,
+        -0.66
+      ],
+      "p_cand_better": 0.994,
+      "n_clips": 78,
+      "resamples": 1000
+    },
+    "stress_240:q4_vs_light_v2_fd4d10b2": {
+      "delta_pp": -1.21,
+      "ci95": [
+        -1.98,
+        -0.4
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:q4_vs_light_v2_fd4d10b2": {
+      "delta_pp": -1.51,
+      "ci95": [
+        -2.83,
+        -0.21
+      ],
+      "p_cand_better": 0.986,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:q4_vs_light_v2_fd4d10b2": {
+      "delta_pp": -0.87,
+      "ci95": [
+        -1.54,
+        -0.31
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_label162:q4_vs_light_v2_fd4d10b2": {
+      "delta_pp": -1.18,
+      "ci95": [
+        -2.28,
+        -0.1
+      ],
+      "p_cand_better": 0.982,
+      "n_clips": 162,
+      "resamples": 1000
+    },
+    "stress_label78:q4_vs_light_v2_fd4d10b2": {
+      "delta_pp": -1.29,
+      "ci95": [
+        -2.28,
+        -0.29
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 78,
+      "resamples": 1000
+    },
+    "stress_240:q4_vs_shipped_0439996b": {
+      "delta_pp": -2.28,
+      "ci95": [
+        -3.13,
+        -1.39
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:q4_vs_shipped_0439996b": {
+      "delta_pp": -2.05,
+      "ci95": [
+        -3.44,
+        -0.81
+      ],
+      "p_cand_better": 0.999,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:q4_vs_shipped_0439996b": {
+      "delta_pp": -2.54,
+      "ci95": [
+        -3.65,
+        -1.62
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_label162:q4_vs_shipped_0439996b": {
+      "delta_pp": -1.86,
+      "ci95": [
+        -2.97,
+        -0.83
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 162,
+      "resamples": 1000
+    },
+    "stress_label78:q4_vs_shipped_0439996b": {
+      "delta_pp": -3.26,
+      "ci95": [
+        -5.04,
+        -1.93
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 78,
+      "resamples": 1000
+    },
+    "disfluency_clean_250:q4_vs_nemotron_readable": {
+      "delta_pp": -3.09,
+      "ci95": [
+        -3.98,
+        -2.2
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "disfluency_clean_250:q4_vs_light_v2_fd4d10b2": {
+      "delta_pp": -3.81,
+      "ci95": [
+        -4.93,
+        -2.75
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "disfluency_clean_250:q4_vs_shipped_0439996b": {
+      "delta_pp": -2.36,
+      "ci95": [
+        -3.16,
+        -1.54
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:q4_vs_nemotron_unhinted": {
+      "delta_pp": -3.42,
+      "ci95": [
+        -5.76,
+        -2.07
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:q4_vs_nemotron_hinted": {
+      "delta_pp": -0.86,
+      "ci95": [
+        -3.29,
+        0.44
+      ],
+      "p_cand_better": 0.809,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:q4_vs_nemotron_hint_num": {
+      "delta_pp": -0.31,
+      "ci95": [
+        -2.24,
+        0.74
+      ],
+      "p_cand_better": 0.602,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:q4_vs_light_v2_fd4d10b2": {
+      "delta_pp": -0.23,
+      "ci95": [
+        -0.65,
+        0.21
+      ],
+      "p_cand_better": 0.836,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:q4_vs_shipped_0439996b": {
+      "delta_pp": -0.89,
+      "ci95": [
+        -1.38,
+        -0.4
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "canto85_overall:q4_vs_nemotron": {
+      "delta_pp": -0.06,
+      "ci95": [
+        -2.67,
+        2.49
+      ],
+      "p_cand_better": 0.492,
+      "n_clips": 85,
+      "resamples": 1000
+    },
+    "canto85_personal_holdout:q4_vs_nemotron": {
+      "delta_pp": -6.58,
+      "ci95": [
+        -10.31,
+        -2.97
+      ],
+      "p_cand_better": 0.995,
+      "n_clips": 25,
+      "resamples": 1000
+    },
+    "canto85_pub_acl6060:q4_vs_nemotron": {
+      "delta_pp": 2.59,
+      "ci95": [
+        0.0,
+        5.49
+      ],
+      "p_cand_better": 0.024,
+      "n_clips": 20,
+      "resamples": 1000
+    },
+    "canto85_pub_ami:q4_vs_nemotron": {
+      "delta_pp": 4.73,
+      "ci95": [
+        1.5,
+        8.49
+      ],
+      "p_cand_better": 0.0,
+      "n_clips": 15,
+      "resamples": 1000
+    },
+    "canto85_accent_afri:q4_vs_nemotron": {
+      "delta_pp": -5.75,
+      "ci95": [
+        -19.57,
+        3.64
+      ],
+      "p_cand_better": 0.769,
+      "n_clips": 10,
+      "resamples": 1000
+    },
+    "canto85_multiling_t1:q4_vs_nemotron": {
+      "delta_pp": 8.05,
+      "ci95": [
+        2.66,
+        13.44
+      ],
+      "p_cand_better": 0.001,
+      "n_clips": 15,
+      "resamples": 1000
+    }
+  }
+}
