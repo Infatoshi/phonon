@@ -1770,6 +1770,43 @@ def main() -> None:
                 stream_reset()
                 emit({"ok": False, "error": "empty inputText"})
                 return True
+            try:
+                import remote_asr as _remote_asr
+            except Exception:  # noqa: BLE001
+                _remote_asr = None
+            if _remote_asr is not None:
+                matched = _remote_asr.consume_remote_result(transcript_payload(text))
+                if matched is not None:
+                    remote_text, rmeta = matched
+                    stream_reset()
+                    emit(
+                        {
+                            "ok": True,
+                            "outputText": remote_text,
+                            "diagnostics": {
+                                "latencyMilliseconds": float(rmeta.get("ms") or 0.1),
+                                "timeToFirstTokenMilliseconds": float(rmeta.get("ms") or 0.1),
+                                "tokensPerSecond": 0.0,
+                                "generatedTokenCount": int(rmeta.get("tokens") or 0),
+                                "inputCharacterCount": len(text),
+                                "outputCharacterCount": len(remote_text),
+                                "maxOutputTokenBudget": 0,
+                                "promptTokenCount": 0,
+                                "cachedPromptTokenCount": 0,
+                                "profileTokenCount": 0,
+                                "refiner": False,
+                                "writingMode": None,
+                                "guardFired": False,
+                                "engine": "remote-anvil",
+                                "streamCommits": 0,
+                                "streamDraftTokenCount": 0,
+                                "releaseForwardPasses": [],
+                                "streamWaste": 0,
+                                "streamFrozenParts": 0,
+                            },
+                        }
+                    )
+                    return True
             mode = request_lines(
                 mode_lines, mode_table, request.get("context"), context_lines, text
             )

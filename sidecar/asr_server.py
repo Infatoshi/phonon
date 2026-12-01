@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 import wave
@@ -41,9 +42,15 @@ def stream_refine_enabled() -> bool:
     return value.strip().lower() in ("1", "true", "on")
 
 
+_EMIT_LOCK = threading.Lock()
+
+
 def emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    # remote chunk results are emitted from a worker thread; one line per write, never interleaved
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _EMIT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def decode_pcm16(encoded: str):
@@ -74,6 +81,22 @@ def read_wav(path: str, sample_rate: int):
     if channels > 1:
         samples = samples.reshape(-1, channels).mean(axis=1)
     return resample_linear(samples, rate, sample_rate)
+
+
+def wav_pcm16_beyond(path: str, start_sample: int) -> bytes:
+    """Mono 16 kHz PCM16 of the wav past `start_sample` (audio the stream never received);
+    b"" when there is none or the wav is in another format."""
+    try:
+        with wave.open(path, "rb") as wav:
+            if wav.getsampwidth() != 2 or wav.getnchannels() != 1 or wav.getframerate() != 16000:
+                return b""
+            n = wav.getnframes()
+            if n <= start_sample:
+                return b""
+            wav.setpos(start_sample)
+            return wav.readframes(n - start_sample)
+    except Exception:  # noqa: BLE001
+        return b""
 
 
 def resample_linear(samples, rate: int, sample_rate: int):
@@ -323,6 +346,21 @@ def stream_transcriber(model, req: dict):
     return StreamTranscriber(transcribe_words, **settings)
 
 
+def draft_after(segments, start_s: float) -> str:
+    """The local transcript-so-far from `start_s` (seconds on the stream's clock) on, for the
+    remote tail's speculative draft: committed pieces ending after start_s (whole: the server
+    tolerates extra leading text) plus the last round's words starting at or after start_s."""
+    from stream_asr import FRAME_S, join
+
+    lr = segments.last_round
+    k = lr[2] if lr is not None else len(segments.pieces)
+    parts = [p["text"] for p in segments.pieces[:k] if p["e"] * FRAME_S > start_s]
+    if lr is not None:
+        lo = max(start_s, lr[0] * FRAME_S)
+        parts.append(" ".join(w for w, s in lr[3] if s >= lo))
+    return join(parts)
+
+
 def _takes_entries(fn) -> bool:
     import inspect
 
@@ -507,14 +545,56 @@ def main() -> None:
     segments = None  # StreamTranscriber while a segment stream is open
     segment_seq = 0
     stable_commits = False
+    remote_vocab: list[str] = []
+    remote_screen_terms: list[str] = []
+    remote_pcm_chunks: list[bytes] = []
+    remote_chunks = None  # remote_asr.RemoteChunkStream while a remote segment stream is open
+    remote_prewarmed = None  # the payload last prewarmed for the open stream
+    remote_draft_text = ""  # latest local Parakeet transcript (speculative_draft), never emitted
+
+    try:
+        import remote_asr
+    except Exception:  # noqa: BLE001
+        remote_asr = None
 
     def close_stream() -> None:
-        nonlocal streamer, stream_id, segments
+        nonlocal streamer, stream_id, segments, remote_pcm_chunks, remote_chunks, remote_prewarmed
+        nonlocal remote_draft_text
         if streamer is not None:
             streamer.__exit__(None, None, None)
         streamer = None
         stream_id = None
         segments = None
+        remote_pcm_chunks = []
+        remote_prewarmed = None
+        remote_draft_text = ""
+        if remote_chunks is not None:
+            try:
+                remote_chunks.close()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc(file=sys.stderr)
+            remote_chunks = None
+
+    def remote_prewarm() -> None:
+        """Warm the server's prompt prefix for the open stream with the vocab/screen terms the
+        later dictate request will carry; re-sent only when they changed (screen terms arrive
+        from the bar's accessibility read after stream_start)."""
+        nonlocal remote_prewarmed
+        if remote_asr is None or stream_id is None:
+            return
+        try:
+            cfg = remote_asr.load_config()
+            if not cfg:
+                return
+            if remote_prewarmed is not None and remote_prewarmed == remote_asr.shape_request(
+                remote_vocab, remote_screen_terms, cfg
+            ):
+                return
+            sent = remote_asr.prewarm_async(remote_vocab, remote_screen_terms, cfg)
+            if sent is not None:
+                remote_prewarmed = sent
+        except Exception:  # noqa: BLE001
+            traceback.print_exc(file=sys.stderr)
 
     from linereader import LineReader
 
@@ -534,6 +614,8 @@ def main() -> None:
         cmd = req.get("cmd")
         # the user's dictionary for in-decode boosting (Metal only), from the engine
         if cmd == "terms":
+            remote_vocab = [str(t) for t in req.get("terms") or [] if str(t).strip()]
+            remote_prewarm()  # a dictionary reload mid-dictation changes the remote prompt
             try:
                 note = apply_terms(model, req)
             except Exception as e:  # noqa: BLE001  (a bad list must not take the sidecar down)
@@ -543,6 +625,8 @@ def main() -> None:
             continue
         # unfamiliar terms read off the screen, for the dictation under way (Metal rescoring only)
         if cmd == "screen_terms":
+            remote_screen_terms = [str(t) for t in req.get("terms") or [] if str(t).strip()]
+            remote_prewarm()  # usually lands just after stream_start (the bar's AX read)
             try:
                 note = apply_screen_terms(model, req)
             except Exception as e:  # noqa: BLE001
@@ -562,6 +646,13 @@ def main() -> None:
             try:
                 segments = stream_transcriber(model, req)
                 emit({"type": "stream_started", "id": stream_id, "segments": True})
+                rcfg = remote_asr.load_config() if remote_asr else None
+                if rcfg:
+                    remote_prewarm()
+                    if remote_asr.rolling_precommit_enabled(rcfg):
+                        remote_chunks = remote_asr.RemoteRollingStream(stream_id, rcfg, emit)
+                    elif remote_asr.stream_chunks_enabled(rcfg):
+                        remote_chunks = remote_asr.RemoteChunkStream(stream_id, rcfg, emit)
             except Exception as e:  # noqa: BLE001
                 close_stream()
                 emit(
@@ -597,13 +688,43 @@ def main() -> None:
                     and p.get("id") == rid
                     for p in pending
                 )
+                rcfg = remote_asr.load_config() if remote_asr else None
+                use_remote = rcfg is not None
+                # speculative_draft: local Parakeet keeps its rounds so the remote call can carry
+                # its transcript as a draft; the text stays internal (anvil's text is the result)
+                spec_draft = use_remote and remote_asr.speculative_draft_enabled(rcfg)
                 texts = []
+                pending_remote_pcm = []
                 for i, chunk in enumerate(chunks):
-                    work = i == len(chunks) - 1 and not finishing
+                    raw_b64 = chunk.get("pcm16") or ""
+                    if use_remote and raw_b64:
+                        import base64 as _b64
+                        raw_pcm = _b64.b64decode(raw_b64)
+                        remote_pcm_chunks.append(raw_pcm)  # full audio, for the fallback
+                        pending_remote_pcm.append(raw_pcm)
+                    work = (not use_remote or spec_draft) and (i == len(chunks) - 1) and not finishing
                     texts = (
-                        segments.feed(decode_pcm16(chunk.get("pcm16") or ""), work=work)
+                        segments.feed(decode_pcm16(raw_b64), work=work)
                         or texts
                     )
+                if use_remote:
+                    if texts:
+                        remote_draft_text = texts[-1]
+                    if remote_chunks is not None and pending_remote_pcm:
+                        joined_pcm = b"".join(pending_remote_pcm)
+                        try:
+                            if isinstance(remote_chunks, remote_asr.RemoteRollingStream):
+                                remote_chunks.feed(
+                                    joined_pcm,
+                                    remote_vocab,
+                                    remote_screen_terms,
+                                    draft_text=remote_draft_text if spec_draft else "",
+                                )
+                            else:
+                                remote_chunks.feed(joined_pcm, remote_vocab, remote_screen_terms)
+                        except Exception:  # noqa: BLE001
+                            traceback.print_exc(file=sys.stderr)
+                    texts = []  # no local partials: the remote stream emits its own
                 for text in texts:
                     # the transcript so far for the correction stage to refine early ("text"
                     # leaves out the last words the release may still revise; "preview" has all)
@@ -640,15 +761,77 @@ def main() -> None:
                 continue
             t1 = time.perf_counter()
             try:
-                tail = None
                 path = req.get("path") or ""
-                if path and Path(path).is_file():
-                    # the recorder sends audio in 0.4 s chunks, so the last part of the
-                    # recording is only in the wav
-                    full = read_wav(path, model.preprocessor_config.sample_rate)
-                    if full is not None and len(full) > segments.n:
-                        tail = full[segments.n :]
-                text = segments.finish(tail)
+                text = None
+                spec_draft = bool(remote_asr) and remote_asr.speculative_draft_enabled(
+                    remote_asr.load_config()
+                )
+                draft = remote_draft_text if spec_draft else ""
+                if remote_asr and remote_asr.is_enabled() and remote_chunks is not None and remote_chunks.submitted:
+                    # background chunks went out at pauses: wait for them, send only the tail
+                    try:
+                        extra = b""
+                        if path and Path(path).is_file():
+                            streamed = sum(len(c) for c in remote_pcm_chunks) // 2
+                            extra = wav_pcm16_beyond(path, streamed)
+                        # the tail's draft: the local words timed from the tail's start on
+                        tail_draft = (lambda t0, s=segments: draft_after(s, t0)) if draft else ""
+                        text, rmeta = remote_chunks.finish(
+                            extra, remote_vocab, remote_screen_terms, draft_text=tail_draft
+                        )
+                        remote_asr.record_remote_result(text, rmeta)
+                        print(
+                            f"asr_server: remote chunked stream_finish ok ({rmeta.get('ms', 0):.0f}ms after release,"
+                            f" hit={rmeta.get('rolling_hit')} srv_ms={rmeta.get('srv_ms')}"
+                            f" {rmeta.get('chunks')} chunks, tail sent={rmeta.get('tail_sent')},"
+                            f" draft_words={rmeta.get('draft_words')} spec_accept_rate={rmeta.get('spec_accept_rate')})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    except Exception as ce:  # noqa: BLE001
+                        print(
+                            f"asr_server: remote chunked stream_finish failed, single-shot fallback: {ce}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        remote_chunks.close()  # no late chunk events for this rid
+                        text = None
+                if text is None and remote_asr and remote_asr.is_enabled():
+                    try:
+                        if path and Path(path).is_file():
+                            text, rmeta = remote_asr.dictate_wav_path(
+                                path, vocab=remote_vocab, screen_terms=remote_screen_terms, draft_text=draft
+                            )
+                        elif remote_pcm_chunks:
+                            wav_bytes = remote_asr.pcm16_to_wav_bytes(remote_pcm_chunks, 16000)
+                            text, rmeta = remote_asr.dictate_wav_bytes(
+                                wav_bytes, vocab=remote_vocab, screen_terms=remote_screen_terms, draft_text=draft
+                            )
+                        if text is not None:
+                            remote_asr.record_remote_result(text, rmeta)
+                            print(
+                                f"asr_server: remote stream_finish ok ({rmeta.get('ms', 0):.0f}ms,"
+                                f" draft_words={len(draft.split())} spec_steps={rmeta.get('spec_steps')}"
+                                f" spec_accept_rate={rmeta.get('spec_accept_rate')})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    except Exception as re_err:  # noqa: BLE001
+                        print(
+                            f"asr_server: remote stream_finish failed, falling back local: {re_err}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        text = None
+                if text is None:
+                    tail = None
+                    if path and Path(path).is_file():
+                        # the recorder sends audio in 0.4 s chunks, so the last part of the
+                        # recording is only in the wav
+                        full = read_wav(path, model.preprocessor_config.sample_rate)
+                        if full is not None and len(full) > segments.n:
+                            tail = full[segments.n :]
+                    text = segments.finish(tail)
                 emit(
                     {
                         "type": "result",
@@ -671,6 +854,8 @@ def main() -> None:
                 streamer = model.transcribe_stream(context_size=(128, 64))
                 streamer.__enter__()
                 emit({"type": "stream_started", "id": stream_id})
+                # the dictation ends in a `transcribe`, which goes remote when enabled
+                remote_prewarm()
             except Exception as e:  # noqa: BLE001
                 close_stream()
                 emit(
@@ -773,11 +958,31 @@ def main() -> None:
             )
             t1 = time.perf_counter()
             try:
-                result = transcribe_file(model, path)
-                text = getattr(result, "text", None)
+                text = None
+                if remote_asr and remote_asr.is_enabled():
+                    try:
+                        text, rmeta = remote_asr.dictate_wav_path(
+                            path, vocab=remote_vocab, screen_terms=remote_screen_terms
+                        )
+                        remote_asr.record_remote_result(text, rmeta)
+                        print(
+                            f"asr_server: remote transcribe ok ({rmeta.get('ms', 0):.0f}ms)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    except Exception as re_err:  # noqa: BLE001
+                        print(
+                            f"asr_server: remote transcribe failed, falling back local: {re_err}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        text = None
                 if text is None:
-                    text = str(result)
-                text = (text or "").strip()
+                    result = transcribe_file(model, path)
+                    text = getattr(result, "text", None)
+                    if text is None:
+                        text = str(result)
+                    text = (text or "").strip()
                 emit(
                     {
                         "type": "result",
