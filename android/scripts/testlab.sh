@@ -28,6 +28,6 @@ EV=(); [ -n "$ENVV" ] && EV=(--environment-variables "$ENVV")
 gcloud --configuration="$CFG" firebase test android run --type instrumentation \
   --app "$B/phonon-apk/$STAMP/app-debug.apk" --test "$B/phonon-apk/$STAMP/app-debug-androidTest.apk" \
   --test-targets "class ai.phonon.keyboard.$CLASS" "${EV[@]}" --other-files "$F" \
-  --directories-to-pull /sdcard/Android/data/ai.phonon.keyboard/files/shots \
+  --directories-to-pull /sdcard/Android/data/sh.phonon.android/files/shots \
   --timeout 25m --num-flaky-test-attempts 0 --no-record-video --results-dir "$RES" "${DEVS[@]}" --async 2>&1 \
   | grep -oE 'matrix-[a-z0-9]+|ERROR.*' | head -2

@@ -3,7 +3,7 @@
 A=/data/android/sdk/platform-tools/adb
 WORD=${1:-hello world}
 $A logcat -c
-$A shell am start -W -n ai.phonon.keyboard/.TestActivity >/dev/null
+$A shell am start -W -n sh.phonon.android/ai.phonon.keyboard.TestActivity >/dev/null
 sleep 3
 $A shell input tap 540 330   # the EditText, in case it did not take focus
 sleep 2
@@ -16,5 +16,5 @@ for ((i=0; i<${#WORD}; i++)); do
 done
 sleep 1
 $A shell uiautomator dump /sdcard/ui.xml >/dev/null
-$A shell cat /sdcard/ui.xml | tr '>' '\n' | grep -o 'text="[^"]*" resource-id="ai.phonon.keyboard:id/field"'
+$A shell cat /sdcard/ui.xml | tr '>' '\n' | grep -o 'text="[^"]*" resource-id="sh.phonon.android:id/field"'
 $A logcat -d -s Phonon:I | grep -E "IME_CREATE|KEY " | tail -12

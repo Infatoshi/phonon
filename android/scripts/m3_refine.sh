@@ -3,7 +3,7 @@
 # (rep 0 prefills the fixed head after a mode switch, rep 1 reuses it), triggered by adb broadcasts.
 A=/data/android/sdk/platform-tools/adb
 $A logcat -c
-send() { $A shell "am broadcast -p ai.phonon.keyboard -a ai.phonon.keyboard.REFINE --es mode $1 --es text '$2'" </dev/null >/dev/null; }
+send() { $A shell "am broadcast -p sh.phonon.android -a ai.phonon.keyboard.REFINE --es mode $1 --es text '$2'" </dev/null >/dev/null; }
 while IFS='|' read -r mode raw; do send "$mode" "$raw"; send "$mode" "$raw"; done <<'CASES'
 minimal|um so the first thing we do is call could a malloc to to allocate memory on the GPU
 prompt|okay so I want you to add a retry to the fetch function like three retries no actually make it five with exponential backoff and um also log every failure to the console

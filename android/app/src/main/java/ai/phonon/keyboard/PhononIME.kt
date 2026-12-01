@@ -37,9 +37,10 @@ import kotlin.concurrent.thread
  * Parakeet and refines with the LFM3-1.7B GGUF through llama.cpp, all in this process, then commits the text.
  * The models are downloaded on first use (ModelFetch); each loads as soon as its files are verified.
  *
- * Debug broadcasts, debuggable builds only (adb shell am broadcast -p ai.phonon.keyboard -a ACTION ...):
+ * Debug broadcasts, debuggable builds only (adb shell am broadcast -p sh.phonon.android -a ACTION ...; the
+ * applicationId is sh.phonon.android, the action names keep the ai.phonon.keyboard namespace):
  *   ai.phonon.keyboard.REFINE  --es text "..." [--es mode minimal] [--ez commit true]
- *   ai.phonon.keyboard.WAV     --es path /sdcard/Android/data/ai.phonon.keyboard/files/x.wav  (stands in for a hold)
+ *   ai.phonon.keyboard.WAV     --es path /sdcard/Android/data/sh.phonon.android/files/x.wav  (stands in for a hold)
  *   ai.phonon.keyboard.STATUS
  */
 class PhononIME : InputMethodService() {

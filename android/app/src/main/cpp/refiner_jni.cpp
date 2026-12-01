@@ -94,10 +94,11 @@ long readLong(const std::string &path, long dflt) {
 
 // Cores this process may run on, highest cpu_capacity first (then max frequency; ties keep ascending index), as
 // RefinerKernelBenchTest's topN.
-std::vector<Core> coresByCapacity() {
+// filter false: every configured CPU, whatever the current affinity mask (allCoresByCapacity).
+std::vector<Core> coresByCapacity(bool filter = true) {
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
-    bool haveMask = sched_getaffinity(0, sizeof allowed, &allowed) == 0;
+    bool haveMask = filter && sched_getaffinity(0, sizeof allowed, &allowed) == 0;
     int n = (int)sysconf(_SC_NPROCESSORS_CONF);
     std::vector<Core> v;
     for (int i = 0; i < n && i < CPU_SETSIZE; i++) {
@@ -110,6 +111,25 @@ std::vector<Core> coresByCapacity() {
         return a.cap != b.cap ? a.cap > b.cap : a.khz > b.khz;
     });
     return v;
+}
+
+// Every configured CPU in the same order, not filtered by sched_getaffinity. Android puts a process started in the
+// background (the IME pre-bound before a text field opens, a launch while locked) in the bg cpuset, whose mask on a
+// Pixel 10a is only the 4 little cores: the tune key and K must come from the whole device, not that mask.
+std::vector<Core> allCoresByCapacity() { return coresByCapacity(false); }
+
+// True when a big core (capacity >= half the top one) of the device is outside this process's current affinity mask,
+// i.e. the process sits in a restricted (background) cpuset. A device whose mask always holds every big core is never
+// restricted, whatever little cores it hides.
+bool bigCoreMissing(const std::vector<Core> &all) {
+    if (all.empty()) return false;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return false;
+    long maxCap = all.front().cap;
+    for (auto &c : all)
+        if (c.cap * 2 >= maxCap && c.cpu < CPU_SETSIZE && !CPU_ISSET(c.cpu, &allowed)) return true;
+    return false;
 }
 
 struct Pool {
@@ -237,7 +257,46 @@ struct Refiner {
     // which keeps the stock greedy sampler and the stock output matmul.
     bool shortlist = false;
     int slDbg = 0;  // bench spec sldbg=N: log the top-5 logits (id space) of the first N decode steps
+    // Loaded in a background cpuset (bigCoreMissing): `pool` is a temporary unpinned pool and the real K-core pools
+    // are built on fgCores by maybeRebindForeground once the big cores come back into the mask.
+    bool pendingFgRebind = false;
+    std::vector<Core> fgCores;
+    int targetK = 0, targetKb = 0;
 };
+
+// Zero cost unless the model was loaded in a background cpuset. Once the top targetK cores of the device are all in
+// this thread's mask again (the keyboard came to the foreground), swaps the temporary pool for the pinned K-core pools
+// the foreground load would have built. The old pools are retired: the backend still points at them until a graph runs.
+void maybeRebindForeground(Refiner *r) {
+    if (!r->pendingFgRebind) return;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return;
+    if (r->targetK <= 0 || r->targetK > (int)r->fgCores.size()) return;
+    for (int i = 0; i < r->targetK; i++) {
+        int c = r->fgCores[i].cpu;
+        if (c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(c, &allowed)) return;
+    }
+    Pool np = makePool(r->fgCores, r->targetK, r->poll, r->pin);
+    if (!np.tp) return;
+    Pool nb;
+    if (r->targetKb > 0 && r->targetKb != r->targetK) nb = makePool(r->fgCores, r->targetKb, r->poll, r->pin);
+    llama_detach_threadpool(r->ctx);
+    if (g_tpPause) {
+        if (r->pool.tp) g_tpPause(r->pool.tp);
+        if (r->poolBatch.tp) g_tpPause(r->poolBatch.tp);
+    }
+    if (r->pool.tp) r->retired.push_back(r->pool);
+    if (r->poolBatch.tp) r->retired.push_back(r->poolBatch);
+    r->pool = np;
+    r->poolBatch = nb;
+    llama_attach_threadpool(r->ctx, r->pool.tp, r->poolBatch.tp ? r->poolBatch.tp : r->pool.tp);
+    llama_set_n_threads(r->ctx, r->pool.k, r->poolBatch.tp ? r->poolBatch.k : r->pool.k);
+    r->cores = r->fgCores;
+    r->refTokMs = 0;
+    r->pendingFgRebind = false;
+    LOGP("TUNE rebind=fg k=%d cpus=%s kb=%d", r->pool.k, join(r->pool.cpus).c_str(), r->poolBatch.k);
+}
 
 // Top-5 (id:logit, logits in id space) of the last output: the full head's logits, or for a shortlist model every row
 // recomputed by llama_phonon_sl_full_logits; plus, for a shortlist model, what rule R1 alone and the full argmax pick.
@@ -538,10 +597,16 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
     bool pin = true;
     long memT = -1, memA = -1;
     std::string tuneKey;
+    std::vector<Core> allowedCores;  // the current affinity mask's cores (== cores unless bgRestricted)
+    bool bgRestricted = false;
     if (autoTune) {
         resolvePool();
         memInfo(memT, memA);
-        cores = coresByCapacity();
+        allowedCores = coresByCapacity();
+        std::vector<Core> allCores = allCoresByCapacity();
+        bgRestricted = bigCoreMissing(allCores);
+        // restricted: K candidates and the tune key come from the whole device, so a foreground tune file still hits
+        cores = bgRestricted ? allCores : allowedCores;
         if ((memT >= 0 && memT < 4000) || (memA >= 0 && memA < 1500)) {
             LOGP("TUNE gate=skip memtotal_mb=%ld memavail_mb=%ld (refiner off: raw transcript)", memT, memA);
             env->ReleaseStringUTFChars(jpath, path);
@@ -622,7 +687,14 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
         auto t0 = std::chrono::steady_clock::now();
         std::string probeLog;
         int best = cachedK, bestKb = cachedKb;
-        if (!best && cands.size() == 1) best = cands[0];
+        if (!best && cands.size() == 1) best = cands[0];  // also the forced K
+        if (!best && bgRestricted) {
+            // no probe on the little cores (14 s on a Pixel 10a, and its K would be wrong in the foreground) and no
+            // tune file write: a device default until the foreground rebind
+            long maxCap = cores.front().cap;
+            int nBigAll = (int)std::count_if(cores.begin(), cores.end(), [&](const Core &c) { return c.cap * 2 >= maxCap; });
+            best = std::min(std::min(4, std::max(2, nBigAll)), (int)cores.size());
+        }
         if (!best) {
             std::vector<llama_token> toks = tokenize(r->vocab, "<|startoftext|><|im_start|>system\n" + std::string(kSystemPrompt));
             // passes > 1: the candidates again in reverse order, keeping each K's best time, so one slow sample (a
@@ -672,8 +744,17 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
             }
         }
         if (kb <= 0) kb = bestKb;  // spec kb overrides the probed one
-        if (best) r->pool = makePool(cores, best, poll, pin);
-        if (r->pool.tp && kb > 0 && kb != best) r->poolBatch = makePool(cores, kb, poll, pin);
+        if (bgRestricted) {
+            // temporary pool, unpinned (a cpumask on the hidden big cores would fail), at most the allowed core count
+            if (best) r->pool = makePool(allowedCores, std::min(best, std::max(1, (int)allowedCores.size())), poll, false);
+            r->pendingFgRebind = best > 0;
+            r->fgCores = cores;
+            r->targetK = best;
+            r->targetKb = kb;
+        } else {
+            if (best) r->pool = makePool(cores, best, poll, pin);
+            if (r->pool.tp && kb > 0 && kb != best) r->poolBatch = makePool(cores, kb, poll, pin);
+        }
         if (r->pool.tp) {
             llama_attach_threadpool(r->ctx, r->pool.tp, r->poolBatch.tp ? r->poolBatch.tp : r->pool.tp);
             llama_set_n_threads(r->ctx, r->pool.k, r->poolBatch.tp ? r->poolBatch.k : r->pool.k);
@@ -681,7 +762,7 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
             llama_set_n_threads(r->ctx, std::min(4, std::max(1, (int)cores.size())), std::min(4, std::max(1, (int)cores.size())));
         }
         guard.pause = {r->pool.tp, r->poolBatch.tp};
-        r->cores = cores;
+        r->cores = bgRestricted ? allowedCores : cores;
         r->poll = poll;
         r->pin = pin;
         r->slDbg = specInt(spec, "sldbg", 0);
@@ -689,10 +770,10 @@ Java_ai_phonon_keyboard_Refiner_nativeLoad(JNIEnv *env, jclass, jstring jpath, j
         r->tuneKey = tuneKey;
         r->guardOn = forced <= 0 && specInt(spec, "guard", 1) != 0;
         LOGP("TUNE gate=run memtotal_mb=%ld memavail_mb=%ld repack=%d k=%d cpus=%s kb=%d poll=%d cached=%d probe=%s "
-             "tune_ms=%lld pause=%d key=%s",
+             "tune_ms=%lld pause=%d bg_restricted=%d target_k=%d key=%s",
              memT, memA, useRepack ? 1 : 0, r->pool.k, join(r->pool.cpus).c_str(), r->poolBatch.k, poll,
              cachedK ? 1 : 0, probeLog.empty() ? "-" : probeLog.c_str(), (long long)msSince(t0), g_tpPause != nullptr,
-             tuneKey.c_str());
+             bgRestricted ? 1 : 0, bgRestricted ? r->targetK : r->pool.k, tuneKey.c_str());
     } else if (autoTune) {
         LOGP("TUNE gate=run no-threadpool-api repack=%d threads=%d", useRepack ? 1 : 0, k0);
     }
@@ -721,6 +802,7 @@ extern "C" JNIEXPORT jbyteArray JNICALL
 Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstring jraw, jstring jmode,
                                              jstring jvocab) {
     auto *r = (Refiner *)h;
+    maybeRebindForeground(r);
     std::string raw = jstr(env, jraw), mode = jstr(env, jmode), vocabLine = jstr(env, jvocab);
 
     std::vector<llama_token> head = tokenize(r->vocab, headText(mode, vocabLine));
@@ -775,7 +857,9 @@ Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstri
         gen++;
         auto ts = std::chrono::steady_clock::now();
         ok = llama_decode(r->ctx, llama_batch_get_one(&tok, 1)) == 0;
-        if (r->guardOn && r->pool.tp) {
+        // not on the background temporary pool: its K and cores are not the device's, and a switch would write the
+        // tune file under the foreground key
+        if (r->guardOn && r->pool.tp && !r->pendingFgRebind) {
             double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count();
             if (r->refTokMs > 0 && d > 4 * r->refTokMs && d > r->refTokMs + 150) {
                 if (++slowRun >= 2) {
@@ -820,6 +904,7 @@ Java_ai_phonon_keyboard_Refiner_nativeRefine(JNIEnv *env, jclass, jlong h, jstri
 extern "C" JNIEXPORT jlong JNICALL
 Java_ai_phonon_keyboard_Refiner_nativePrime(JNIEnv *env, jclass, jlong h, jstring jmode, jstring jvocab) {
     auto *r = (Refiner *)h;
+    maybeRebindForeground(r);
     std::string mode = jstr(env, jmode), vocabLine = jstr(env, jvocab);
     std::vector<llama_token> head = tokenize(r->vocab, headText(mode, vocabLine));
     AffinityGuard guard;

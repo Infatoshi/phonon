@@ -79,7 +79,8 @@ class WifiOnlyE2ETest {
         ModelFetch.forceMetered = true
 
         sh("pm grant $pkg android.permission.RECORD_AUDIO")
-        sh("ime enable $pkg/.PhononIME"); sh("ime set $pkg/.PhononIME")
+        val ime = "$pkg/${PhononIME::class.java.name}"  // applicationId != class namespace
+        sh("ime enable $ime"); sh("ime set $ime")
         sh("logcat -c")
         val t0 = SystemClock.elapsedRealtime()
         val activity = inst.startActivitySync(

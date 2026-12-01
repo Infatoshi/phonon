@@ -117,11 +117,12 @@ class RefinerKernelBenchTest {
             log("PERF $tag run cfg=${c.name} $r")
             logBlock("PERF $tag", out, 45)
         }
-        during("simpleperf stat --app ai.phonon.keyboard --duration 3 " +
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.packageName  // sh.phonon.android
+        during("simpleperf stat --app $app --duration 3 " +
             "-e cpu-cycles,instructions,cache-references,cache-misses,stalled-cycles-backend", "stat")
-        during("simpleperf stat --app ai.phonon.keyboard --duration 3 " +
+        during("simpleperf stat --app $app --duration 3 " +
             "-e raw-l2d-cache-refill,raw-l3d-cache-refill,raw-bus-access,raw-mem-access,raw-ll-cache-miss-rd", "stat_raw")
-        during("simpleperf record --app ai.phonon.keyboard --duration 3 -f 4000 -o /data/local/tmp/kb_perf.data", "record")
+        during("simpleperf record --app $app --duration 3 -f 4000 -o /data/local/tmp/kb_perf.data", "record")
         logBlock("PERF report", sh("simpleperf report -i /data/local/tmp/kb_perf.data --sort symbol --percent-limit 0.8"), 45)
         logBlock("PERF report_thread", sh("simpleperf report -i /data/local/tmp/kb_perf.data --sort tid,comm --percent-limit 1"), 20)
         copyOut("PERF", "/data/local/tmp/kb_perf.data")

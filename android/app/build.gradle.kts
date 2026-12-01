@@ -3,26 +3,31 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// -Pphonon.skipNative=true: no CMake, no NDK and no llama.cpp checkout (CI runs the JVM unit tests on a stock
+// Ubuntu runner this way). The APK such a build makes has no refiner library and is not for phones.
+val skipNative = (project.findProperty("phonon.skipNative") as String?)?.toBoolean() == true
+val llamaDir = (project.findProperty("phonon.llamaDir") as String?) ?: "/nonexistent"
+
 android {
     namespace = "ai.phonon.keyboard"
-    compileSdk = 35
-    ndkVersion = "27.2.12479018"
+    compileSdk = 36
+    if (!skipNative) ndkVersion = "27.2.12479018"
     defaultConfig {
-        applicationId = "ai.phonon.keyboard"
+        applicationId = "sh.phonon.android"
         minSdk = 29
-        targetSdk = 35
-        versionCode = 3
+        targetSdk = 36
+        versionCode = 4
         versionName = "1.5.0"
         // x86_64 for the emulator, arm64-v8a for phones (the CMake file sets each ABI's CPU flags)
         ndk { abiFilters += listOf("x86_64", "arm64-v8a") }
         // androidTest/RefinerBenchTest: the refiner benchmark on a real phone (Firebase Test Lab)
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        externalNativeBuild {
+        if (!skipNative) externalNativeBuild {
             cmake {
                 // 16 KB ELF segment alignment for every native library we build (ggml, llama, the refiner JNI):
                 // 4 KB-aligned libraries made Android 16 show PageSizeMismatchDialog over the app (Pixel 10 Pro,
                 // Test Lab, 2026-11-08), and Google Play requires 16 KB support for apps targeting Android 15+.
-                arguments += listOf("-DLLAMA_DIR=" + project.property("phonon.llamaDir"), "-DCMAKE_BUILD_TYPE=Release",
+                arguments += listOf("-DLLAMA_DIR=$llamaDir", "-DCMAKE_BUILD_TYPE=Release",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
                 cppFlags += listOf("-O3")
             }
@@ -42,12 +47,15 @@ android {
         }
     }
     buildTypes {
-        debug { isJniDebuggable = false; externalNativeBuild { cmake { arguments += "-DCMAKE_BUILD_TYPE=Release" } } }
+        debug {
+            isJniDebuggable = false
+            if (!skipNative) externalNativeBuild { cmake { arguments += "-DCMAKE_BUILD_TYPE=Release" } }
+        }
         release { if (releaseStore != null) signingConfig = signingConfigs.getByName("release") }
     }
     // -Pphonon.testBuildType=release runs the instrumentation tests (Test Lab) against the release APK.
     testBuildType = (project.findProperty("phonon.testBuildType") as String?) ?: "debug"
-    externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
+    if (!skipNative) externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     // sherpa-onnx prebuilt JNI libs (libsherpa-onnx-jni.so, libonnxruntime.so) are copied in by scripts/sync_build.sh
     sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
     // the English word list the dictionary's phonetic guesses check against (repo assets/, shared with the desktop)
@@ -58,8 +66,9 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 
+// the shared word list (repo assets/); a checkout without it still builds, the dictionary then makes no phonetic guesses
 val copyWordList = tasks.register<Copy>("copyWordList") {
-    from(rootProject.file("../assets/english_words.txt"))
+    from(rootProject.file("../assets")) { include("english_words.txt") }
     into(layout.buildDirectory.dir("generated/wordlist"))
 }
 tasks.named("preBuild") { dependsOn(copyWordList) }

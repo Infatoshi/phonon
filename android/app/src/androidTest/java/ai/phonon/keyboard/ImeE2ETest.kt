@@ -37,7 +37,8 @@ class ImeE2ETest {
     private val inst = InstrumentationRegistry.getInstrumentation()
     private val ctx: Context = inst.targetContext
     private val pkg = ctx.packageName
-    private val ime = "$pkg/.PhononIME"
+    // applicationId (sh.phonon.android) differs from the class namespace (ai.phonon.keyboard): full class name
+    private val ime = "$pkg/${PhononIME::class.java.name}"
     private val dir: File = ctx.getExternalFilesDir(null)!!
 
     private fun log(s: String) {
