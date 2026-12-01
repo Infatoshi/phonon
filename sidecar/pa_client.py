@@ -116,6 +116,7 @@ class MetalParakeet:
         self._weights = weights
         self._max_restarts = max(0, int(max_restarts))
         self._consecutive_failures = 0
+        self._rescore_failures = 0
         # per call JSON lines: samples, frames, path, GPU / wall ms; open for the session
         self.log = open(log, "a") if log else None  # noqa: SIM115
         self.dead = False
@@ -250,8 +251,20 @@ class MetalParakeet:
                 8 * len(jobs) - 4
             )
         except Exception as ex:  # noqa: BLE001  (the helper exited, its pipe broke or it did not answer)
-            self._recover_or_off(f"rescore: {ex!r}", stuck=isinstance(ex, TimeoutError))
+            self._rescore_failures += 1
+            stuck = isinstance(ex, TimeoutError)
+            if self._rescore_failures > self._max_restarts:
+                self.rescore = False
+                self._stop_proc(stuck=stuck)
+                self.p = None
+                print(
+                    f"pa_client: acoustic span rescoring off for this session (rescore: {ex!r})",
+                    file=sys.stderr,
+                )
+            else:
+                self._recover_or_off(f"rescore: {ex!r}", stuck=stuck)
             return None
+        self._rescore_failures = 0
         sc = np.frombuffer(raw, dtype="<f4").reshape(len(jobs), 2)
         return [(float(a), float(b)) for a, b in sc]
 

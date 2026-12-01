@@ -482,3 +482,20 @@ def test_rescore_mode_keeps_full_dictionary_without_64_term_cutoff(fake_pa, tmp_
     assert len(voc) == 122
     assert voc[-1].term == "CustomTerm119"
     m.close()
+
+
+def test_rescore_repeated_timeouts_latch_rescoring_off(fake_pa, capsys):
+    """When decode succeeds (resetting _consecutive_failures) but rescore_spans keeps timing out,
+    rescore must latch off after max_restarts instead of looping 10 s forever on every window."""
+    m, _ = fake_pa("ok", max_restarts=2)
+    m.rescore = True
+    m._read = lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("no answer from pa in 10 s"))
+    for _ in range(3):
+        m._consecutive_failures = 0  # mimics metal_rows() succeeding each window
+        if m.p is None:
+            m.p = m._spawn()
+        assert m.rescore_spans([(0, 4, [], [1], [2])]) is None
+    assert not m.rescore
+    assert not m.dead
+    assert "acoustic span rescoring off for this session" in capsys.readouterr().err
+    m.close()
