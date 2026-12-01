@@ -47,10 +47,10 @@ final class RefinerModelTests: XCTestCase {
     func testPinIsAndroidsCleanRoomLightV2c() {
         let f = RefinerModel.file
         XCTAssertEqual(f.url.absoluteString,
-                       "https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/72db57266d029d3c3499db9aab7683c2582c5e29/"
+                       "https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/90e40ad29f234f3c3e8261e2af6acd9d126bf8d8/"
                        + "phonon-refiner-1.7b-Q4_K_S-e4.gguf")
-        XCTAssertEqual(f.size, 988_453_728)
-        XCTAssertEqual(f.sha256, "ffe3cfea0badede278bda9a9a54a3717c27e69d6f755b8c340045ca77f388740")
+        XCTAssertEqual(f.size, 988_453_504)
+        XCTAssertEqual(f.sha256, "8ef78f5f5d0a052a032034365a07e4045043c9a5adb7364c1404d1f9d938258a")
         XCTAssertEqual(f.path, "refiner.gguf")  // the Documents path a sideload has always used
     }
 

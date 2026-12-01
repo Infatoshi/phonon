@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 /// after the upload and before tagging, together with the file hashes in
 /// sidecar/model_pins.json (a test checks the two agree).
 pub const POLISH_MODEL_ID: &str = "Infatoshi/phonon-refiner-1.7b";
-pub const POLISH_MODEL_REVISION: &str = "2a2f6ef99da599e7db244905faf7da77ce3755d1";
+pub const POLISH_MODEL_REVISION: &str = "90e40ad29f234f3c3e8261e2af6acd9d126bf8d8";
 /// Pinned runtime, for the same reason: the inline dependency of
 /// sidecar/polish_server.py, installed from its hashed lock
 /// (`phonon_asr::sidecar_run_args`); this copy is for display, and a test keeps

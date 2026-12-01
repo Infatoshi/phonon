@@ -11,10 +11,10 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** The pinned public refiner (Infatoshi/phonon-refiner-1.7b @72db572, Clean-Room Light v2c Q4_K_S-e4). */
+/** The pinned public refiner (Infatoshi/phonon-refiner-1.7b @90e40ad, Clean-Room Light v2c Q4_K_S-e4). */
 const val REFINER_URL = "https://huggingface.co/Infatoshi/phonon-refiner-1.7b/resolve/" +
-    "72db57266d029d3c3499db9aab7683c2582c5e29/phonon-refiner-1.7b-Q4_K_S-e4.gguf"
-const val REFINER_BYTES = 988_453_728L
+    "90e40ad29f234f3c3e8261e2af6acd9d126bf8d8/phonon-refiner-1.7b-Q4_K_S-e4.gguf"
+const val REFINER_BYTES = 988_453_504L
 
 /**
  * The refiner benchmark on a real phone (Firebase Test Lab): the same 4 transcripts x 2 as the iOS self-test

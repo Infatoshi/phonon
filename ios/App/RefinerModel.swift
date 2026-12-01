@@ -11,15 +11,15 @@ import Foundation
 /// unit tests compile it.
 enum RefinerModel {
     static let repo = "Infatoshi/phonon-refiner-1.7b"
-    /// Clean-Room Light v2c Q4_K_S-e4, the same pin as Android's Models.kt
-    static let revision = "72db57266d029d3c3499db9aab7683c2582c5e29"
+    /// Clean-Room Light v2c Q4_K_S-e4 (stripped metadata), unified across all 4 platforms
+    static let revision = "90e40ad29f234f3c3e8261e2af6acd9d126bf8d8"
     static let remoteName = "phonon-refiner-1.7b-Q4_K_S-e4.gguf"
 
     static let file = ModelFile(
         path: "refiner.gguf",
         url: URL(string: "https://huggingface.co/\(repo)/resolve/\(revision)/\(remoteName)")!,
-        sha256: "ffe3cfea0badede278bda9a9a54a3717c27e69d6f755b8c340045ca77f388740",
-        size: 988_453_728)
+        sha256: "8ef78f5f5d0a052a032034365a07e4045043c9a5adb7364c1404d1f9d938258a",
+        size: 988_453_504)
 
     /// The automatic download is skipped below this much RAM (ProcessInfo.physicalMemory, MB): the iPhone SE 2nd
     /// generation (3 GB, A13 so RefinerSupport would allow it) reports about 2.8 GB, a 4 GB iPhone about 3.7 GB.
