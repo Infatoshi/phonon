@@ -1,0 +1,871 @@
+{
+  "generated_at_utc": "2026-12-01T07:51:17Z",
+  "model_name": "Clean-Room Light v2c (v2c2)",
+  "baseline_model": "en_v6_avg (HF revision 2a2f6ef, GGUF sha256 04558179, MLX sha256 afbff564)",
+  "hardware_compliance": {
+    "tetra_gpu_used": "GPU 1 only (CUDA_VISIBLE_DEVICES=1); GPUs 0, 2, 3 untouched",
+    "hf_or_git_pushed": false,
+    "mac_tmp_cleaned": true
+  },
+  "artifacts": {
+    "gguf": {
+      "source_path": "/data/phonon/refiner_alb_v1/gguf/light_v2c_clean-Q4_K_S.gguf",
+      "source_bytes": 988453728,
+      "source_sha256": "ffe3cfea0badede278bda9a9a54a3717c27e69d6f755b8c340045ca77f388740",
+      "stripped_path": "/data/phonon/light_v2c_clean/release/phonon-refiner-1.7b-Q4_K_S-e4.gguf",
+      "stripped_bytes": 988453504,
+      "stripped_sha256": "8ef78f5f5d0a052a032034365a07e4045043c9a5adb7364c1404d1f9d938258a",
+      "bytes_match_en_v6_avg": true,
+      "tensor_count": 287,
+      "tensors_identical": true,
+      "metadata_key_count": 40,
+      "removed_metadata_keys": [
+        "quantize.imatrix.dataset",
+        "quantize.imatrix.file"
+      ],
+      "changed_metadata_keys": {
+        "GGUF.kv_count": {
+          "before": [
+            "'\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+          ],
+          "after": [
+            "%\u0000\u0000\u0000\u0000\u0000\u0000\u0000"
+          ]
+        },
+        "general.name": {
+          "before": [
+            "Merged"
+          ],
+          "after": [
+            "Phonon Refiner 1.7B"
+          ]
+        }
+      },
+      "zero_internal_paths": true,
+      "internal_path_hits": [],
+      "stripped_gt14_gt15_recheck": {
+        "GT14": {
+          "system": "light_v2c_rel",
+          "value": 0.99,
+          "worst_mode": "prompt",
+          "per_mode": {
+            "prompt": "297/300",
+            "minimal": "297/300",
+            "casual": "299/300",
+            "formal": "298/300"
+          },
+          "added_items_per_mode": {
+            "prompt": 0,
+            "minimal": 0,
+            "casual": 0,
+            "formal": 0
+          },
+          "added_items_rate_all": 0.0,
+          "idiom_digitised": {
+            "prompt": 0,
+            "minimal": 0,
+            "casual": 0,
+            "formal": 0
+          }
+        },
+        "GT15": {
+          "system": "light_v2c_rel",
+          "value": 0.9867,
+          "worst_mode": "prompt",
+          "literal_value": 0.0,
+          "literal_worst_mode": "prompt",
+          "per_mode": {
+            "prompt": "148/150",
+            "minimal": "148/150",
+            "casual": "148/150",
+            "formal": "148/150"
+          },
+          "literal_per_mode": {
+            "prompt": "0/50",
+            "minimal": "0/50",
+            "casual": "0/50",
+            "formal": "0/50"
+          }
+        }
+      }
+    },
+    "mlx": {
+      "mlx_dir": "/data/phonon/light_v2c_clean/release/mlx",
+      "model_safetensors_path": "/data/phonon/light_v2c_clean/release/mlx/model.safetensors",
+      "model_safetensors_bytes": 1133072561,
+      "model_safetensors_sha256": "0e40e593735364ac753a87a51eb974239f559f4a55c57b73faab7108982a26ba",
+      "bytes_match_en_v6_avg": true,
+      "tensor_count": 594,
+      "tensor_names_match_en_v6_avg": true,
+      "tensor_shape_dtype_diffs": [],
+      "safetensors_metadata": {
+        "format": "mlx"
+      },
+      "zero_internal_paths": true,
+      "sibling_files_identical_to_hf_2a2f6ef": {
+        "config.json": true,
+        "model.safetensors.index.json": true,
+        "tokenizer.json": true,
+        "tokenizer_config.json": true,
+        "chat_template.jinja": true,
+        "generation_config.json": true
+      }
+    }
+  },
+  "tetra_release_gates": {
+    "accented_english_alb_en6": {
+      "source_receipts": [
+        "/data/phonon/refiner_alb_v1/score/alb_light_v2c_rel_en.json",
+        "/data/phonon/refiner_alb_v1/score/del_guard_light_v2c_rel.json",
+        "/data/phonon/refiner_alb_v1/score/alb_en_v6_en.json",
+        "/data/phonon/refiner_alb_v1/score/del_guard_en_v6.json"
+      ],
+      "en6_macro_wer_raw": 9.49,
+      "en6_macro_wer_en_v6_avg": 9.919,
+      "en6_macro_wer_light_v2c": 9.874,
+      "en6_macro_delta_v2c_minus_v6_pp": -0.045,
+      "en6_macro_delta_v2c_minus_ctx6_pp": -0.446,
+      "per_group_v3n8r": {
+        "en_NA": {
+          "raw_wer": 4.507,
+          "en_v6_avg_wer": 4.78,
+          "light_v2c_wer": 4.714,
+          "delta_v2c_minus_v6_pp": -0.066,
+          "en_v6_avg_worse_pct": 0.65,
+          "light_v2c_worse_pct": 1.01
+        },
+        "en_BI": {
+          "raw_wer": 5.596,
+          "en_v6_avg_wer": 5.969,
+          "light_v2c_wer": 6.043,
+          "delta_v2c_minus_v6_pp": 0.074,
+          "en_v6_avg_worse_pct": 1.13,
+          "light_v2c_worse_pct": 1.63
+        },
+        "en_AUS": {
+          "raw_wer": 1.892,
+          "en_v6_avg_wer": 1.892,
+          "light_v2c_wer": 1.873,
+          "delta_v2c_minus_v6_pp": -0.019,
+          "en_v6_avg_worse_pct": 0.0,
+          "light_v2c_worse_pct": 0.38
+        },
+        "en_SAS": {
+          "raw_wer": 10.003,
+          "en_v6_avg_wer": 10.166,
+          "light_v2c_wer": 10.289,
+          "delta_v2c_minus_v6_pp": 0.123,
+          "en_v6_avg_worse_pct": 2.92,
+          "light_v2c_worse_pct": 4.45
+        },
+        "en_AFR": {
+          "raw_wer": 20.96,
+          "en_v6_avg_wer": 21.894,
+          "light_v2c_wer": 21.235,
+          "delta_v2c_minus_v6_pp": -0.659,
+          "en_v6_avg_worse_pct": 3.24,
+          "light_v2c_worse_pct": 4.85
+        },
+        "en_L2": {
+          "raw_wer": 13.979,
+          "en_v6_avg_wer": 14.814,
+          "light_v2c_wer": 15.091,
+          "delta_v2c_minus_v6_pp": 0.277,
+          "en_v6_avg_worse_pct": 8.91,
+          "light_v2c_worse_pct": 9.89
+        }
+      },
+      "official_gate_vs_ctx6_pass": true,
+      "macro_non_inferiority_vs_en_v6_pass": true,
+      "strict_per_cell_holm_vs_en_v6_note": "EN6 macro (-0.045 pp), en_NA (-0.067 pp), en_AUS (-0.019 pp), en_BI (+0.074 pp), and en_AFR (-0.660 pp) all pass or improve vs en_v6_avg; en_L2 (+0.277 pp, harm 9.89% vs 8.91%) and en_SAS (+0.123 pp, harm 4.45% vs 2.92%) are slightly above en_v6_avg while still beating previous ctx6 (L2 harm 16.22%, SAS harm 5.53%) by wide margins."
+    },
+    "gt2_and_neg_insertions": {
+      "source_receipts": [
+        "/data/phonon/refiner_alb_v1/score/gt2_light_v2c_rel.json",
+        "/data/phonon/refiner_alb_v1/score/gt2_en_v6.json"
+      ],
+      "utterances": 552,
+      "scored_terms": 1493,
+      "neg_insertions_per_100": {
+        "s3d_ctx6_s1": 0.54,
+        "en_v6_avg": 0.72,
+        "light_v2c": 0.72
+      },
+      "neg_insertions_pct": {
+        "s3d_ctx6_s1": 0.54,
+        "en_v6_avg": 0.72,
+        "light_v2c": 0.72
+      },
+      "en_v6_avg": {
+        "mean4_recall_ci": 88.23,
+        "conditions": {
+          "STD": {
+            "recall_ci": 77.7,
+            "recall_cs": 57.94,
+            "keep": 99.9,
+            "spacepunct": 39.36,
+            "misspelt": 29.31,
+            "other": 45.28,
+            "wer": 2.36,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "VOC": {
+            "recall_ci": 93.77,
+            "recall_cs": 87.74,
+            "keep": 99.9,
+            "spacepunct": 86.75,
+            "misspelt": 80.46,
+            "other": 76.42,
+            "wer": 1.55,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "SCR": {
+            "recall_ci": 91.96,
+            "recall_cs": 85.6,
+            "keep": 100.0,
+            "spacepunct": 83.13,
+            "misspelt": 72.99,
+            "other": 70.75,
+            "wer": 1.62,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "CLU": {
+            "recall_ci": 89.48,
+            "recall_cs": 81.45,
+            "keep": 100.0,
+            "spacepunct": 75.5,
+            "misspelt": 64.94,
+            "other": 66.98,
+            "wer": 1.75,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "NEG": {
+            "recall_ci": 76.69,
+            "recall_cs": 56.8,
+            "keep": 99.27,
+            "spacepunct": 38.96,
+            "misspelt": 27.59,
+            "other": 40.57,
+            "wer": 2.52,
+            "ins_per_100": 0.72,
+            "ins_pct": 0.72
+          },
+          "LONGSCR": {
+            "recall_ci": 93.7,
+            "recall_cs": 88.14,
+            "keep": 99.9,
+            "spacepunct": 87.15,
+            "misspelt": 79.31,
+            "other": 76.42,
+            "wer": 1.57,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          }
+        }
+      },
+      "light_v2c": {
+        "mean4_recall_ci": 88.48,
+        "conditions": {
+          "STD": {
+            "recall_ci": 77.63,
+            "recall_cs": 59.01,
+            "keep": 99.69,
+            "spacepunct": 39.76,
+            "misspelt": 29.89,
+            "other": 44.34,
+            "wer": 2.35,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "VOC": {
+            "recall_ci": 94.11,
+            "recall_cs": 88.88,
+            "keep": 100.0,
+            "spacepunct": 88.35,
+            "misspelt": 79.89,
+            "other": 77.36,
+            "wer": 1.57,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "SCR": {
+            "recall_ci": 92.5,
+            "recall_cs": 86.81,
+            "keep": 100.0,
+            "spacepunct": 84.34,
+            "misspelt": 74.14,
+            "other": 73.58,
+            "wer": 1.6,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "CLU": {
+            "recall_ci": 89.69,
+            "recall_cs": 82.38,
+            "keep": 99.79,
+            "spacepunct": 78.71,
+            "misspelt": 63.22,
+            "other": 66.98,
+            "wer": 1.77,
+            "ins_per_100": 0.18,
+            "ins_pct": 0.18
+          },
+          "NEG": {
+            "recall_ci": 77.36,
+            "recall_cs": 58.27,
+            "keep": 99.27,
+            "spacepunct": 39.76,
+            "misspelt": 29.89,
+            "other": 44.34,
+            "wer": 2.4,
+            "ins_per_100": 0.72,
+            "ins_pct": 0.72
+          },
+          "LONGSCR": {
+            "recall_ci": 93.84,
+            "recall_cs": 88.35,
+            "keep": 99.69,
+            "spacepunct": 89.16,
+            "misspelt": 78.74,
+            "other": 76.42,
+            "wer": 1.57,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          }
+        }
+      },
+      "s3d_ctx6_s1": {
+        "mean4_recall_ci": 88.33,
+        "conditions": {
+          "STD": {
+            "recall_ci": 77.63,
+            "recall_cs": 58.0,
+            "keep": 99.59,
+            "spacepunct": 38.96,
+            "misspelt": 32.76,
+            "other": 42.45,
+            "wer": 2.34,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "VOC": {
+            "recall_ci": 93.77,
+            "recall_cs": 87.47,
+            "keep": 100.0,
+            "spacepunct": 87.15,
+            "misspelt": 79.31,
+            "other": 76.42,
+            "wer": 1.52,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "SCR": {
+            "recall_ci": 92.3,
+            "recall_cs": 86.07,
+            "keep": 99.9,
+            "spacepunct": 83.53,
+            "misspelt": 74.71,
+            "other": 72.64,
+            "wer": 1.61,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "CLU": {
+            "recall_ci": 89.62,
+            "recall_cs": 81.78,
+            "keep": 100.0,
+            "spacepunct": 76.31,
+            "misspelt": 64.37,
+            "other": 67.92,
+            "wer": 1.74,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          },
+          "NEG": {
+            "recall_ci": 76.89,
+            "recall_cs": 57.6,
+            "keep": 99.07,
+            "spacepunct": 37.75,
+            "misspelt": 32.18,
+            "other": 40.57,
+            "wer": 2.47,
+            "ins_per_100": 0.54,
+            "ins_pct": 0.54
+          },
+          "LONGSCR": {
+            "recall_ci": 93.77,
+            "recall_cs": 87.41,
+            "keep": 99.9,
+            "spacepunct": 85.94,
+            "misspelt": 80.46,
+            "other": 78.3,
+            "wer": 1.56,
+            "ins_per_100": 0.0,
+            "ins_pct": 0.0
+          }
+        }
+      },
+      "note": "Light v2c matches en_v6_avg on NEG insertions (0.7/100, 0.7%), improves NEG WER (2.40% vs 2.52%) and NEG recall_ci (77.4% vs 76.7%), and beats both en_v6_avg (88.2%) and ctx6 (88.3%) on real-use mean4 recall_ci (88.5%) plus +1.0 to +1.5 pp recall_cs across STD/VOC/SCR/CLU/NEG. Minor note: CLU had 1 distractor insertion (0.2/100) vs 0.0/100 on en_v6_avg."
+    },
+    "ctxbc_before_cursor": {
+      "source_receipts": [
+        "/data/phonon/refiner_alb_v1/tmp/ctx_reg/light_v2c_rel/CTXBC.jsonl",
+        "/data/phonon/refiner_alb_v1/tmp/ctx_reg/en_v6/CTXBC.jsonl",
+        "/data/phonon/refiner_alb_v1/score/ctx_reg_en_v6.txt"
+      ],
+      "n_rows": 398,
+      "exact_match_with_en_v6_avg": 361,
+      "exact_match_with_en_v6_avg_pct": 90.7,
+      "first_char_case_agree_with_en_v6_avg": 397,
+      "first_char_case_agree_with_en_v6_avg_pct": 99.75,
+      "en_v6_avg": {
+        "n": 398,
+        "no_punct_before_n": 378,
+        "sent_punct_before_n": 20,
+        "out_lower_no_punct_count": 357,
+        "out_lower_no_punct_pct": 94.44,
+        "out_upper_sent_punct_count": 13,
+        "out_upper_sent_punct_pct": 65.0,
+        "lead_ws_or_punct": 0,
+        "repeat_2word_tail": 1,
+        "empty_outputs": 0
+      },
+      "light_v2c": {
+        "n": 398,
+        "no_punct_before_n": 378,
+        "sent_punct_before_n": 20,
+        "out_lower_no_punct_count": 358,
+        "out_lower_no_punct_pct": 94.71,
+        "out_upper_sent_punct_count": 13,
+        "out_upper_sent_punct_pct": 65.0,
+        "lead_ws_or_punct": 0,
+        "repeat_2word_tail": 0,
+        "empty_outputs": 0
+      },
+      "en_v6_avg_original_gold_receipt": {
+        "source": "/data/phonon/refiner_alb_v1/score/ctx_reg_en_v6.txt",
+        "exact_pct": 76.9,
+        "soft_pct": 80.4,
+        "caseOK_pct": 98.2,
+        "join_case_err": 3,
+        "out_lower_no_punct_pct": 94.2
+      },
+      "first_char_case_diffs": [
+        {
+          "pid": "bc|58122",
+          "before_tail": "A store called",
+          "user": "countdown. Yeah, yeah. But I think it's a good place to start. And then we'll ju",
+          "en_v6": "Countdown. But I think it's a good place to start. Then we'll just do one mutati",
+          "light_v2c": "countdown. But I think it's a good place to start. Then we'll just do one mutati"
+        }
+      ],
+      "note": "ctx_v0/data/ctxbc.jsonl gold file was previously pruned from tetra; scored head-to-head on all 398 exact CTXBC requests against saved en_v6_avg outputs. 397/398 (99.75%) identical continuation casing, 361/398 (90.7%) exact string match, 358/378 (94.71%) out-lower on non-sentence-punct Before-cursor rows (vs en_v6_avg 357/378, 94.44%), 0/398 empty outputs, 0 repeated tail words (vs 1 on en_v6_avg)."
+    },
+    "empty_outputs": {
+      "aggregate": {
+        "en_v6": {
+          "all_suites_nonempty_inputs": 19448,
+          "all_suites_empty_outputs": 18,
+          "all_suites_empty_rate_pct": 0.0926,
+          "non_noisy_suites_nonempty_inputs": 14550,
+          "non_noisy_suites_empty_outputs": 0,
+          "non_noisy_suites_empty_rate_pct": 0.0
+        },
+        "light_v2c": {
+          "all_suites_nonempty_inputs": 19448,
+          "all_suites_empty_outputs": 10,
+          "all_suites_empty_rate_pct": 0.0514,
+          "non_noisy_suites_nonempty_inputs": 14550,
+          "non_noisy_suites_empty_outputs": 0,
+          "non_noisy_suites_empty_rate_pct": 0.0
+        }
+      },
+      "r26x_noisy_short_3319": {
+        "en_v6_avg_empties": 18,
+        "light_v2c_empties": 10,
+        "ctx6_empties": 51,
+        "en_v6_avg_wer": 57.9,
+        "light_v2c_wer": 57.84,
+        "raw_wer": 57.84,
+        "en_v6_avg_empty_rate_of_3319_pct": 0.5423,
+        "light_v2c_empty_rate_of_3319_pct": 0.3013
+      },
+      "per_suite": {
+        "r26x_3319_raw_model_out": {
+          "en_v6": {
+            "total_rows": 3380,
+            "nonempty_inputs": 2453,
+            "empty_outputs": 18,
+            "empty_outputs_all": 945,
+            "empty_rate_pct": 0.7338
+          },
+          "light_v2c_rel": {
+            "total_rows": 3380,
+            "nonempty_inputs": 2453,
+            "empty_outputs": 10,
+            "empty_outputs_all": 937,
+            "empty_rate_pct": 0.4077
+          }
+        },
+        "r26x_3319_official_post_guard": {
+          "en_v6": {
+            "tag": "en_v6",
+            "clips": 3319,
+            "raw_wer": 57.84,
+            "ctx6_wer": 60.04,
+            "cand_wer": 57.9,
+            "cand_minus_ctx6": {
+              "n": 3319,
+              "wer_a": 0.6004,
+              "wer_b": 0.579,
+              "diff": -0.0214,
+              "ci95": [
+                -0.0269,
+                -0.0161
+              ],
+              "p_lower": 1.0,
+              "rows_better": 129,
+              "rows_worse": 31,
+              "errors_a": 2915,
+              "errors_b": 2811,
+              "ref_words": 4855
+            },
+            "cand_minus_raw": {
+              "n": 3319,
+              "wer_a": 0.5784,
+              "wer_b": 0.579,
+              "diff": 0.0006,
+              "ci95": [
+                0.0,
+                0.0017
+              ],
+              "p_lower": 0.0,
+              "rows_better": 0,
+              "rows_worse": 2,
+              "errors_a": 2808,
+              "errors_b": 2811,
+              "ref_words": 4855
+            },
+            "changed": 39,
+            "emptied": 18
+          },
+          "light_v2c_rel": {
+            "tag": "light_v2c_rel",
+            "clips": 3319,
+            "raw_wer": 57.84,
+            "ctx6_wer": 60.04,
+            "cand_wer": 57.84,
+            "cand_minus_ctx6": {
+              "n": 3319,
+              "wer_a": 0.6004,
+              "wer_b": 0.5784,
+              "diff": -0.022,
+              "ci95": [
+                -0.0275,
+                -0.0168
+              ],
+              "p_lower": 1.0,
+              "rows_better": 127,
+              "rows_worse": 27,
+              "errors_a": 2915,
+              "errors_b": 2808,
+              "ref_words": 4855
+            },
+            "cand_minus_raw": {
+              "n": 3319,
+              "wer_a": 0.5784,
+              "wer_b": 0.5784,
+              "diff": 0.0,
+              "ci95": [
+                -0.0013,
+                0.0014
+              ],
+              "p_lower": 0.4464,
+              "rows_better": 5,
+              "rows_worse": 4,
+              "errors_a": 2808,
+              "errors_b": 2808,
+              "ref_words": 4855
+            },
+            "changed": 45,
+            "emptied": 10
+          }
+        },
+        "alb_en_clean_v3n8r": {
+          "en_v6": {
+            "total_rows": 4782,
+            "nonempty_inputs": 4777,
+            "empty_outputs": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 4782,
+            "nonempty_inputs": 4777,
+            "empty_outputs": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "alb_en_noisy_v3n8r": {
+          "en_v6": {
+            "total_rows": 2450,
+            "nonempty_inputs": 2445,
+            "empty_outputs": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 2450,
+            "nonempty_inputs": 2445,
+            "empty_outputs": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "gt2_all_6conds_3312": {
+          "en_v6": {
+            "total_rows": 3312,
+            "nonempty_inputs": 3312,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 3312,
+            "nonempty_inputs": 3312,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "ctx_reg_CTXBC": {
+          "en_v6": {
+            "total_rows": 398,
+            "nonempty_inputs": 398,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 398,
+            "nonempty_inputs": 398,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "ctx_reg_T300b": {
+          "en_v6": {
+            "total_rows": 378,
+            "nonempty_inputs": 378,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 378,
+            "nonempty_inputs": 378,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "ctx_reg_GT13": {
+          "en_v6": {
+            "total_rows": 384,
+            "nonempty_inputs": 384,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 384,
+            "nonempty_inputs": 384,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "ctx_reg_GT14": {
+          "en_v6": {
+            "total_rows": 1200,
+            "nonempty_inputs": 1200,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 1200,
+            "nonempty_inputs": 1200,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "ctx_reg_GT15": {
+          "en_v6": {
+            "total_rows": 800,
+            "nonempty_inputs": 800,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 800,
+            "nonempty_inputs": 800,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "ctx_reg_T4P": {
+          "en_v6": {
+            "total_rows": 291,
+            "nonempty_inputs": 291,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 291,
+            "nonempty_inputs": 291,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "ctx_reg_TASTE": {
+          "en_v6": {
+            "total_rows": 36,
+            "nonempty_inputs": 36,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c_rel": {
+            "total_rows": 36,
+            "nonempty_inputs": 36,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "official_asr_590": {
+          "en_v6": {
+            "total_rows": 590,
+            "nonempty_inputs": 590,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c": {
+            "total_rows": 590,
+            "nonempty_inputs": 590,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        },
+        "official_modes_2384": {
+          "en_v6": {
+            "total_rows": 2384,
+            "nonempty_inputs": 2384,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          },
+          "light_v2c": {
+            "total_rows": 2384,
+            "nonempty_inputs": 2384,
+            "empty_outputs": 0,
+            "empty_outputs_all": 0,
+            "empty_rate_pct": 0.0
+          }
+        }
+      }
+    }
+  },
+  "mac_dflash2_gate": {
+    "host": "Apple M4 Max (macOS)",
+    "pe_binary": "/Applications/Phonon.app/Contents/Helpers/pe",
+    "drafter_path": "/Users/infatoshi/.cache/huggingface/hub/models--Infatoshi--phonon-refiner-1.7b/blobs/56eccf7c9cb760231aee8bd6744e2144b4219987222fef770fe3970d143f5fd7",
+    "drafter_sha256": "56eccf7c9cb760231aee8bd6744e2144b4219987222fef770fe3970d143f5fd7",
+    "n_warmup": 5,
+    "n_measured": 50,
+    "mode_counts": {
+      "minimal": 17,
+      "casual": 13,
+      "formal": 9,
+      "prompt": 11
+    },
+    "host_gpu_contention_note": "During measurement, macOS IOAccelerator reported Device Utilization % = 99, Renderer Utilization % = 99, and 8.21 GB GPU memory in use by another background workload on the Mac (pe bench prefill 175 = 186.9 ms vs ~18 ms on idle M4 Max). Both Light v2c and shipping en_v6_avg (04558179) were measured apples-to-apples under identical load across 2 interleaved runs.",
+    "with_prefix_cache_production_config": {
+      "light_v2c": {
+        "lossless_matches": "50/50",
+        "lossless_rate": 1.0,
+        "drafts_accepted": 500,
+        "drafts_proposed": 1001,
+        "acceptance_rate": 0.4995,
+        "tokens_per_step": 4.5,
+        "p50_ms_run1": 163.99,
+        "p50_ms_run2": 159.25,
+        "p50_ms_avg": 161.62,
+        "p95_ms_run1": 291.94,
+        "p95_ms_run2": 304.67,
+        "p95_ms_avg": 298.31,
+        "p95_ms_spread": 12.73,
+        "decode_plus_spec_p50_ms_avg": 45.91,
+        "decode_plus_spec_p95_ms_avg": 130.16,
+        "empty_outputs": 0
+      },
+      "en_v6_avg_04558179": {
+        "lossless_matches": "50/50",
+        "lossless_rate": 1.0,
+        "drafts_accepted": 506,
+        "drafts_proposed": 1001,
+        "acceptance_rate": 0.5055,
+        "tokens_per_step": 4.5,
+        "p50_ms_run1": 155.27,
+        "p50_ms_run2": 147.84,
+        "p50_ms_avg": 151.56,
+        "p95_ms_run1": 328.7,
+        "p95_ms_run2": 305.86,
+        "p95_ms_avg": 317.28,
+        "p95_ms_spread": 22.84,
+        "decode_plus_spec_p50_ms_avg": 43.2,
+        "decode_plus_spec_p95_ms_avg": 151.01,
+        "empty_outputs": 0
+      }
+    },
+    "without_prefix_cache": {
+      "light_v2c": {
+        "lossless_matches": "50/50",
+        "no_draft_p50_ms": 238.74,
+        "no_draft_p95_ms": 575.36,
+        "dflash2n_p50_ms_avg": 217.27,
+        "dflash2n_p95_ms_avg": 364.57,
+        "dflash2n_p95_ms_spread": 68.46
+      },
+      "en_v6_avg_04558179": {
+        "lossless_matches": "50/50",
+        "no_draft_p50_ms": 250.11,
+        "no_draft_p95_ms": 404.28,
+        "dflash2n_p50_ms_avg": 190.97,
+        "dflash2n_p95_ms_avg": 309.57,
+        "dflash2n_p95_ms_spread": 2.87
+      }
+    }
+  },
+  "verdicts": {
+    "gguf_metadata_strip_and_tensor_parity": "PASS",
+    "mlx_safetensors_export_and_audit": "PASS",
+    "accented_english_alb_en6": "PASS_VS_CTX6_AND_MACRO_VS_V6 (note: L2 +0.277 pp, harm 9.89% vs en_v6 8.91%)",
+    "neg_insertions_and_gt2": "PASS",
+    "ctxbc_before_cursor": "PASS",
+    "empty_outputs_all_suites": "PASS",
+    "mac_dflash2_lossless_and_acceptance": "PASS (50/50 lossless, 4.5 tok/step = en_v6_avg)",
+    "mac_dflash2_p95_le_150ms": "BLOCKED_BY_HOST_GPU_CONTENTION (298.31 ms vs en_v6_avg 317.28 ms at 99% background GPU load; parity PASS, re-time on idle Mac GPU for absolute <=150 ms receipt)",
+    "overall_release_readiness": "READY_WITH_TWO_NOTES (1: re-time Mac p95 on idle GPU for clean <=150 ms receipt; 2: accept minor L2 +0.277 pp vs en_v6 in exchange for -0.66 pp AFR, -0.045 pp EN6 macro, -3.44 pp Disfl, -0.63 pp Stress, -44% R26x empties, and 0 TTS rows)"
+  }
+}
