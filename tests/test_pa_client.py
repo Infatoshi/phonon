@@ -33,6 +33,8 @@ while True:
     if n == 0:
         break
     log.write(f"{{n}}\\n"); log.flush()
+    if n == 0xFFFFFFFE and mode.endswith("stale_pa"):  # an older pa: the marker is a decode of 2 G samples it waits for
+        time.sleep(30)
     if n == 0xFFFFFFFE:  # rescore: jobs -> (heard, cand) per job; WEIGHTS *rescore_exit: exits, *_far: cand far off
         (nj,) = struct.unpack("<I", inp.read(4))
         res = []
@@ -357,6 +359,51 @@ def test_rescore_spans_falls_back_when_pa_fails(fake_pa, tmp_path):
     assert m.metal_rows(SAMPLES, FRAMES) == [(7, 1, 0, 0.5)]
     m._off("test")
     assert m.rescore_spans([(0, 2, [], [1], [2])]) is None  # off: no helper to ask
+
+
+def test_a_helper_that_cannot_rescore_costs_one_timeout_then_boosts_in_the_decode(
+    fake_pa, tmp_path, capsys
+):
+    m = rescorer(tmp_path, "stale_pa", rescore_timeout_s=0.4)
+    m.set_terms(["vLLM", "cuBLAS"])
+    job = [(0, 2, [], [1], [2])]
+    t0 = time.monotonic()
+    assert m.rescore_spans(job) is None
+    assert time.monotonic() - t0 < 5  # the rescore timeout, not the decode's 10 s
+    # off for the session; not a decode failure: not dead, no restart spent, and the helper (its pipe out of step) is gone
+    assert not m.rescore and not m.dead and m._consecutive_failures == 0 and m.p is None
+    assert capsys.readouterr().err.count("dictionary rescoring off for this session") == 1
+    t0 = time.monotonic()
+    assert m.rescore_spans(job) is None  # nothing left to wait on
+    assert time.monotonic() - t0 < 0.2
+    # the next windows run on Metal, the dictionary sent as in-decode boosting, and decode successes do not turn rescoring back on
+    for _ in range(2):
+        assert m.metal_rows(SAMPLES, FRAMES) == [(7, 1, 0, 0.5)]
+    assert not m.rescore and len(trie_sizes(tmp_path / "stale_pa.log")) == 1
+    m.close()
+
+
+def test_rescore_timeout_does_not_cost_the_window_its_transcript(fake_pa, tmp_path):
+    m = rescorer(tmp_path, "stale_pa", rescore_timeout_s=0.4)
+    m.set_screen_terms(["FluidAudio"])
+    rows = rows_of("I use fluid audio daily")
+    t0 = time.monotonic()
+    assert m.rescore_rows(rows, len(rows) + 4) == []  # no replacements, no exception
+    assert time.monotonic() - t0 < 5 and not m.rescore and not m.dead
+    m.close()
+
+
+def test_self_test_finds_a_helper_that_cannot_rescore_before_the_first_dictation(
+    fake_pa, tmp_path
+):
+    m = rescorer(tmp_path, "stale_pa", rescore_timeout_s=0.4)
+    passed, _ = m.self_test(load=False, budget_ms=1e6)
+    assert passed and not m.rescore and not m.dead and m.p is not None
+    m.close()
+    ok = rescorer(tmp_path, "ok")
+    assert ok.self_test(load=False, budget_ms=1e6)[0] and ok.rescore
+    assert rescores(tmp_path / "ok.log") == [(0, 0, 0, 0, 0)]  # the probe: one empty job
+    ok.close()
 
 
 def test_screen_terms_are_temporary(fake_pa, tmp_path):
