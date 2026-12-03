@@ -85,6 +85,7 @@ class MetalParakeet:
         timeout_s=10.0,
         max_restarts=2,
         rescore=None,
+        rescore_timeout_s=3.0,
     ):
         """weights: the Parakeet snapshot's model.safetensors (pa converts it at startup) or an exported .bin;
         pa_dir: pa.metal and melfb.npy (default: the dev layout, the directory above bin/pa); rewrite: boosted
@@ -112,11 +113,11 @@ class MetalParakeet:
         self.gpu_mel = gpu_mel  # send the samples: pa computes get_logmel's log-mel on the GPU (melfb.npy)
         # per window: an answer later than this means a stuck GPU path
         self.timeout_s = timeout_s
+        self.rescore_timeout_s = rescore_timeout_s
         self.pa_bin = pa
         self._weights = weights
         self._max_restarts = max(0, int(max_restarts))
         self._consecutive_failures = 0
-        self._rescore_failures = 0
         # per call JSON lines: samples, frames, path, GPU / wall ms; open for the session
         self.log = open(log, "a") if log else None  # noqa: SIM115
         self.dead = False
@@ -153,6 +154,7 @@ class MetalParakeet:
             "last_boost",
             "dead",
             "timeout_s",
+            "rescore_timeout_s",
             "pa_bin",
             "_weights",
             "_pa_env",
@@ -232,7 +234,7 @@ class MetalParakeet:
     def rescore_spans(self, jobs, timeout_s=None):
         """jobs: (f_start, f_end, prefix tokens, heard tokens, candidate tokens) over the last decoded window ->
         [(log P(heard), log P(cand))] from pa (request 0xFFFFFFFE), or None when the helper is off or fails (a
-        failure counts as a failed window: the helper restarts or turns off)."""
+        failure turns rescoring off for the session: see _rescore_failed)."""
         if self.dead or self.p is None:
             return None
         jobs = list(jobs)
@@ -247,26 +249,36 @@ class MetalParakeet:
         try:
             self.p.stdin.write(b"".join(parts))
             self.p.stdin.flush()
-            raw = self._read(4, first=True, timeout_s=timeout_s) + self._read(
-                8 * len(jobs) - 4
-            )
+            raw = self._read(
+                4, first=True, timeout_s=timeout_s or self.rescore_timeout_s
+            ) + self._read(8 * len(jobs) - 4)
         except Exception as ex:  # noqa: BLE001  (the helper exited, its pipe broke or it did not answer)
-            self._rescore_failures += 1
-            stuck = isinstance(ex, TimeoutError)
-            if self._rescore_failures > self._max_restarts:
-                self.rescore = False
-                self._stop_proc(stuck=stuck)
-                self.p = None
-                print(
-                    f"pa_client: acoustic span rescoring off for this session (rescore: {ex!r})",
-                    file=sys.stderr,
-                )
-            else:
-                self._recover_or_off(f"rescore: {ex!r}", stuck=stuck)
+            self._rescore_failed(ex)
             return None
-        self._rescore_failures = 0
         sc = np.frombuffer(raw, dtype="<f4").reshape(len(jobs), 2)
         return [(float(a), float(b)) for a, b in sc]
+
+    def _rescore_failed(self, ex):
+        """Rescoring off for the rest of the session, once: a helper that does not answer it (an older pa reads
+        the request as a decode of 2 G samples and waits for them) costs one timeout, not one per window. Its
+        pipe is out of step, so it is stopped; the next window respawns it and, rescoring being off, sends the
+        dictionary as in-decode boosting. Not a decode failure: the window keeps its transcript and the restart
+        budget is untouched."""
+        if not self.rescore:
+            return
+        self.rescore = False
+        print(
+            f"pa_client: dictionary rescoring off for this session (rescore: {ex!r}); "
+            "boosting the dictionary in the decode instead",
+            file=sys.stderr,
+        )
+        self._stop_proc(stuck=True)
+        self.p = None
+
+    def _probe_rescore(self):
+        """One invalid job (answered with -inf, never scored): a helper without rescoring does not answer."""
+        if self.rescore and not self.dead and self.p is not None:
+            self.rescore_spans([(0, 0, [], [], [])])
 
     def rescore_rows(self, rows, n_frames):
         """Dictionary terms into the greedy decode's rows: exact spoken forms first, then acoustic rescoring of the
@@ -341,6 +353,9 @@ class MetalParakeet:
                 if self.tokens(x, samples=True) is None:
                     return False, self.last_ms[2]
             warm = self.last_ms[2]
+            self._probe_rescore()
+            if self.p is None and not self.dead:  # the probe stopped a helper that cannot rescore
+                self.p = self._spawn()
             if not load:
                 return warm < budget_ms, warm
             busy = self._busy()
