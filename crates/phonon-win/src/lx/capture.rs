@@ -149,6 +149,30 @@ impl Recording {
         )
     }
 
+    /// Read all 16-bit mono samples captured so far into memory for incremental live preview.
+    pub fn snapshot_samples(&self) -> Option<Vec<i16>> {
+        let mut file = File::open(&self.path).ok()?;
+        let offset = match self.data_offset {
+            Some(o) => o,
+            None => {
+                let mut head = Vec::with_capacity(4096);
+                (&mut file).take(4096).read_to_end(&mut head).ok()?;
+                wav_data_offset(&head)?
+            }
+        };
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
+                .collect(),
+        )
+    }
+
     /// Stop the recorder and delete its file: no transcription, no paste, nothing kept.
     pub fn discard(mut self) {
         let _ = self.child.kill();

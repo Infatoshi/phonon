@@ -174,6 +174,28 @@ impl Engine {
         self.recognizer.is_resident()
     }
 
+    /// Cheap handle to the shared resident speech model for non-blocking live preview passes.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn recognizer_handle(&self) -> Recognizer {
+        self.recognizer.clone()
+    }
+
+    /// Run a non-blocking ASR pass on in-memory 16 kHz mono PCM16 samples for live card updates.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn transcribe_live_samples(recognizer: &Recognizer, pcm16: &[i16]) -> Option<String> {
+        if pcm16.len() < 4_800 {
+            return None;
+        }
+        let samples: Vec<f32> = pcm16.iter().map(|&s| s as f32 / 32768.0).collect();
+        match recognizer.transcribe_samples(16_000, &samples)? {
+            Ok(t) => {
+                let trimmed = t.text.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            Err(_) => None,
+        }
+    }
+
     /// Run a dictation's captured audio (mono, -1..1) through both stages without
     /// writing a file. Requires a resident speech model (`resident`). A correction
     /// that fails leaves the raw transcript (see `correct_or_raw`).
@@ -235,6 +257,26 @@ impl Engine {
             asr_ms,
             polish_ms: started.elapsed().as_secs_f64() * 1000.0,
         }
+    }
+
+    /// Transcribe an audio file through the resident recognizer (for Meeting Notes).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn transcribe_file(&self, wav: &Path) -> Result<String> {
+        let transcript = self
+            .recognizer
+            .transcribe(wav)
+            .with_context(|| format!("transcribe {}", wav.display()))?;
+        Ok(transcript.text)
+    }
+
+    /// Summarize a meeting transcript cleanly using the resident LLM server.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn summarize_meeting(&self, transcript: &str) -> Result<String> {
+        if transcript.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let prompt = crate::meetings::summary_prompt(transcript);
+        self.corrector.complete_prompt(&prompt, 640)
     }
 
     /// Run one wave file through both stages in the default mode (minimal), whatever

@@ -94,6 +94,16 @@ pub struct Look {
     pub heat: f32,
 }
 
+impl Look {
+    pub const fn rest() -> Self {
+        Self {
+            half_width: WIDE_WIDTH,
+            strength: 0.0,
+            heat: 0.0,
+        }
+    }
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -424,12 +434,23 @@ pub fn press() -> u64 {
     let s = shared();
     s.level.store(LEVEL_FLOOR.to_bits(), Ordering::Relaxed);
     s.shown.store(LEVEL_FLOOR.to_bits(), Ordering::Relaxed);
-    with_machine(|m, t| m.press(t)).unwrap_or(0)
+    let n = with_machine(|m, t| m.press(t)).unwrap_or(0);
+    #[cfg(target_os = "linux")]
+    {
+        crate::lx::overlay::set_stage(Some(Stage::Listening));
+        crate::lx::cue::play_start();
+    }
+    n
 }
 
 /// Dictation `dictation`'s key came up (or a stop): processing begins. Nothing for an older dictation.
 pub fn release(dictation: u64) {
     with_machine(|m, t| m.release(dictation, t));
+    #[cfg(target_os = "linux")]
+    {
+        crate::lx::overlay::set_stage(Some(Stage::Processing));
+        crate::lx::cue::play_stop();
+    }
 }
 
 /// Dictation `dictation` ended (pasted, empty, error, cancelled, kept on the clipboard): the light fades.
@@ -437,7 +458,13 @@ pub fn release(dictation: u64) {
 pub fn dropped(dictation: u64) {
     let reduced = reduced();
     let level = shown_level();
-    with_machine(|m, t| m.dropped(dictation, t, level, reduced));
+    let _stage = with_machine(|m, t| {
+        m.dropped(dictation, t, level, reduced);
+        m.stage()
+    })
+    .flatten();
+    #[cfg(target_os = "linux")]
+    crate::lx::overlay::set_stage(_stage);
 }
 
 /// Drops its dictation when it goes out of scope, so no path out of a dictation's processing, a panic
@@ -461,6 +488,8 @@ pub fn push_level(rms: f32) {
         return;
     }
     s.level.store(level.to_bits(), Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    crate::lx::overlay::set_level(level);
     // through the lock, so a drawing thread about to sleep either sees the new level or this wake-up
     drop(s.state.lock());
     s.wake.notify_all();
@@ -484,9 +513,15 @@ pub fn start(sink: Sink) {
 /// setting changed during one dictation applies from a later one.
 fn follow_reduced_motion(read: fn() -> bool, requests: mpsc::Receiver<()>) {
     let s = shared();
-    s.reduced.store(read(), Ordering::Relaxed);
+    let r = read();
+    s.reduced.store(r, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    crate::lx::overlay::set_reduced_motion(r);
     while requests.recv().is_ok() {
-        s.reduced.store(read(), Ordering::Relaxed);
+        let r = read();
+        s.reduced.store(r, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        crate::lx::overlay::set_reduced_motion(r);
         std::thread::sleep(REDUCED_MOTION_REREAD);
         while requests.try_recv().is_ok() {}
     }

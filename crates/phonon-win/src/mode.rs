@@ -44,35 +44,62 @@ pub fn load_from(path: &Path) -> &'static str {
     })
 }
 
+/// Normalize an executable name, Flatpak/Snap id, or X11 `WM_CLASS` into a compact lowercase key.
+pub fn normalize_app_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let no_exe = trimmed.strip_suffix(".exe").unwrap_or(&trimmed);
+    let tail = no_exe.rsplit('.').next().unwrap_or(no_exe);
+    tail.to_string()
+}
+
 /// The writing mode for a focused window's executable/class name and optional title.
 pub fn for_app(app_name: Option<&str>, window_title: Option<&str>) -> &'static str {
-    let app = app_name
-        .map(|s| {
-            let trimmed = s.trim().to_ascii_lowercase();
-            trimmed.strip_suffix(".exe").unwrap_or(&trimmed).to_string()
-        })
+    let raw_app = app_name
+        .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    let app = app_name.map(normalize_app_key).unwrap_or_default();
     let title = window_title
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
     const BROWSERS: &[&str] = &[
-        "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "chromium", "zen",
+        "chrome",
+        "google-chrome",
+        "msedge",
+        "microsoft-edge",
+        "firefox",
+        "firefox_firefox",
+        "navigator",
+        "brave",
+        "brave-browser",
+        "opera",
+        "vivaldi",
+        "arc",
+        "chromium",
+        "zen",
+        "zen-browser",
         "iexplore",
+        "epiphany",
     ];
-    if BROWSERS.iter().any(|b| app == *b) {
+    if BROWSERS.iter().any(|b| app == *b || raw_app == *b) {
         return for_browser_title(&title);
     }
 
     const CASUAL_APPS: &[&str] = &[
         "slack",
+        "slack_slack",
         "discord",
+        "discord_discord",
+        "vesktop",
         "teams",
         "ms-teams",
         "whatsapp",
         "whatsapp.root",
         "telegram",
+        "telegram-desktop",
+        "telegramdesktop",
         "signal",
+        "signal-desktop",
         "messenger",
         "beeper",
         "element",
@@ -81,7 +108,7 @@ pub fn for_app(app_name: Option<&str>, window_title: Option<&str>) -> &'static s
         "line",
         "wechat",
     ];
-    if CASUAL_APPS.iter().any(|a| app == *a) {
+    if CASUAL_APPS.iter().any(|a| app == *a || raw_app == *a) {
         return "casual";
     }
 
@@ -92,8 +119,10 @@ pub fn for_app(app_name: Option<&str>, window_title: Option<&str>) -> &'static s
         "mailspring",
         "bluemail",
         "protonmail",
+        "geary",
+        "evolution",
     ];
-    if FORMAL_APPS.iter().any(|a| app == *a) {
+    if FORMAL_APPS.iter().any(|a| app == *a || raw_app == *a) {
         return "formal";
     }
 
@@ -111,15 +140,20 @@ pub fn for_app(app_name: Option<&str>, window_title: Option<&str>) -> &'static s
         "wezterm-gui",
         "kitty",
         "ghostty",
+        "ptyxis",
+        "ptyxis-agent",
         "foot",
         "konsole",
         "gnome-terminal",
         "gnome-terminal-server",
+        "terminal",
+        "blackbox",
         "xterm",
         "terminator",
         "tilix",
         "hyper",
         "tabby",
+        "warp",
         "code",
         "cursor",
         "windsurf",
@@ -131,8 +165,9 @@ pub fn for_app(app_name: Option<&str>, window_title: Option<&str>) -> &'static s
         "webstorm64",
         "rustrover64",
         "lapis",
+        "neovide",
     ];
-    if PROMPT_APPS.iter().any(|a| app == *a) {
+    if PROMPT_APPS.iter().any(|a| app == *a || raw_app == *a) {
         return "prompt";
     }
 
@@ -191,10 +226,41 @@ fn for_browser_title(title: &str) -> &'static str {
     DEFAULT_MODE
 }
 
-/// The writing mode for the currently focused application.
+/// Resolve the writing mode for an app using `settings` overrides + focused-app category.
+pub fn resolve(
+    settings: &crate::settings::Settings,
+    app_name: Option<&str>,
+    window_title: Option<&str>,
+) -> &'static str {
+    let by_app = settings.writing_modes_by_app();
+    if let Some(app) = app_name {
+        let raw = app.trim().to_ascii_lowercase();
+        let short = normalize_app_key(app);
+        if let Some(m) = by_app.get(&raw).or_else(|| by_app.get(&short)) {
+            if let Some(valid) = parse(m) {
+                return valid;
+            }
+        }
+    }
+    let choice = settings.writing_style_choice();
+    if choice != "app" {
+        if let Some(valid) = parse(choice) {
+            return valid;
+        }
+    }
+    for_app(app_name, window_title)
+}
+
+/// The writing mode for the currently focused application (honoring `settings.json`).
 pub fn current() -> &'static str {
+    let settings = crate::settings::Settings::load();
     let (app, title) = focused_app();
-    for_app(app.as_deref(), title.as_deref())
+    resolve(&settings, app.as_deref(), title.as_deref())
+}
+
+/// The currently focused `(app_name, window_title)` on this desktop session.
+pub fn current_focused_app() -> (Option<String>, Option<String>) {
+    focused_app()
 }
 
 #[cfg(windows)]
@@ -248,6 +314,16 @@ fn focused_app() -> (Option<String>, Option<String>) {
 
 #[cfg(target_os = "linux")]
 fn focused_app() -> (Option<String>, Option<String>) {
+    if let Some(obs) = crate::lx::gnome_ext::query_focused_window(1.0, |_, _| {
+        (false, crate::snap::ControlKind::OtherNonEditable)
+    }) {
+        if !obs.app.is_empty() || !obs.window_title.is_empty() {
+            return (
+                (!obs.app.is_empty()).then_some(obs.app),
+                (!obs.window_title.is_empty()).then_some(obs.window_title),
+            );
+        }
+    }
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         if let Ok(out) = std::process::Command::new("hyprctl")
             .args(["activewindow", "-j"])

@@ -11,13 +11,13 @@
 //! readers track which modifiers are down across every keyboard, so Ctrl on one
 //! keyboard and Space on another still make Ctrl+Space.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -93,8 +93,7 @@ pub fn follow_settings() -> Option<String> {
     // a press of the old key may be half done; start clean on the new one
     if let Some(state) = STATE.get() {
         if let Ok(mut s) = state.lock() {
-            s.keys.held = false;
-            s.keys.combo = false;
+            s.keys.clear();
             s.latch.reset();
         }
     }
@@ -152,11 +151,12 @@ impl SidedModifiers {
 /// The dictation key's own state, apart from the latch: what one key event means.
 #[derive(Debug, Default)]
 struct Keys {
-    /// The dictation key (or chord) is down.
-    held: bool,
-    /// A chord's press is open: its release, or a release of one of its modifiers, ends it.
-    combo: bool,
-    mods: SidedModifiers,
+    /// Devices currently holding the dictation key (or chord).
+    held_by: HashSet<u64>,
+    /// Devices currently holding a chord (`combo == true`).
+    combo_by: HashSet<u64>,
+    /// Modifier state per input device id so injector/remapper devices never overwrite each other.
+    mods_by: HashMap<u64, SidedModifiers>,
 }
 
 /// What one event does to the dictation key.
@@ -168,12 +168,41 @@ enum Step {
 }
 
 impl Keys {
+    fn clear(&mut self) {
+        self.held_by.clear();
+        self.combo_by.clear();
+        self.mods_by.clear();
+    }
+
+    fn all_mods(&self) -> Modifiers {
+        self.mods_by
+            .values()
+            .fold(Modifiers::NONE, |acc, m| acc | m.held())
+    }
+
+    /// Release all tracked state when an input device unplugs or restarts (e.g. `keyd` reload).
+    fn disconnect_device(&mut self, device_id: u64) -> Step {
+        self.mods_by.remove(&device_id);
+        let was_held = !self.held_by.is_empty();
+        self.held_by.remove(&device_id);
+        self.combo_by.remove(&device_id);
+        if was_held && self.held_by.is_empty() {
+            Step::Up
+        } else {
+            Step::Nothing
+        }
+    }
+
     /// One EV_KEY event: value 1 = press, 0 = release, 2 = auto-repeat. `latched` is whether a
     /// tap has latched the recording on, so a fresh press must reach the latch to stop it.
-    fn step(&mut self, watched: u32, code: u16, value: i32, latched: bool) -> Step {
-        let before = self.mods.held();
+    fn step(&mut self, watched: u32, device_id: u64, code: u16, value: i32, latched: bool) -> Step {
+        let before = self.all_mods();
         if value != 2 {
-            self.mods.set(code, value == 1);
+            let entry = self.mods_by.entry(device_id).or_default();
+            entry.set(code, value == 1);
+            if *entry == SidedModifiers::default() {
+                self.mods_by.remove(&device_id);
+            }
         }
         let trigger = (watched & 0xFFFF) as u16;
         let mods = Modifiers::from_bits((watched >> 16) as u8).unwrap_or(Modifiers::NONE);
@@ -182,13 +211,21 @@ impl Keys {
                 return Step::Nothing;
             }
             return match value {
-                1 if !self.held || latched => {
-                    self.held = true;
-                    Step::Down
+                1 => {
+                    let was_empty = self.held_by.is_empty();
+                    self.held_by.insert(device_id);
+                    if was_empty || latched {
+                        Step::Down
+                    } else {
+                        Step::Nothing
+                    }
                 }
                 0 => {
-                    self.held = false;
-                    Step::Up
+                    if self.held_by.remove(&device_id) && self.held_by.is_empty() {
+                        Step::Up
+                    } else {
+                        Step::Nothing
+                    }
                 }
                 _ => Step::Nothing,
             };
@@ -196,24 +233,31 @@ impl Keys {
         if code == trigger {
             let own = Key::from_evdev(trigger).modifier();
             return match value {
-                1 if before.without(own) == mods && (!self.held || latched) => {
-                    self.held = true;
-                    self.combo = true;
+                1 if before.without(own) == mods && (self.held_by.is_empty() || latched) => {
+                    self.held_by.insert(device_id);
+                    self.combo_by.insert(device_id);
                     Step::Down
                 }
-                0 if self.combo => {
-                    self.held = false;
-                    self.combo = false;
-                    Step::Up
+                0 if self.combo_by.remove(&device_id) => {
+                    self.held_by.remove(&device_id);
+                    if self.held_by.is_empty() {
+                        Step::Up
+                    } else {
+                        Step::Nothing
+                    }
                 }
                 _ => Step::Nothing,
             };
         }
         // a required modifier let go (both sides of it) ends the chord
-        let released = before.without(self.mods.held());
-        if value == 0 && self.combo && !released.is_empty() && mods.contains(released) {
-            self.held = false;
-            self.combo = false;
+        let released = before.without(self.all_mods());
+        if value == 0
+            && !self.combo_by.is_empty()
+            && !released.is_empty()
+            && mods.contains(released)
+        {
+            self.held_by.clear();
+            self.combo_by.clear();
             return Step::Up;
         }
         Step::Nothing
@@ -228,6 +272,22 @@ struct State {
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+
+/// Skip virtual keyboards used solely for synthetic text/snippet injection
+/// (while keeping key remappers like `keyd virtual keyboard`, `kanata`, `kmonad`).
+fn should_ignore_device_name(name: Option<&str>) -> bool {
+    let Some(name) = name else {
+        return false;
+    };
+    if name == VIRTUAL_KEYBOARD_NAME {
+        return true;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("vicinae-snippet")
+        || lower == "xdotool"
+        || lower.starts_with("ydotool")
+        || lower.starts_with("dotool")
+}
 
 /// Keyboards Phonon can read now, and those it cannot (permission).
 pub fn devices() -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -247,7 +307,8 @@ pub fn devices() -> (Vec<PathBuf>, Vec<PathBuf>) {
         .collect();
     paths.sort();
     for path in paths {
-        if device_name(&path).as_deref() == Some(VIRTUAL_KEYBOARD_NAME) || !is_keyboard(&path) {
+        let name = device_name(&path);
+        if should_ignore_device_name(name.as_deref()) || !is_keyboard(&path) {
             continue;
         }
         match File::open(&path) {
@@ -300,8 +361,10 @@ fn parse_event(buf: &[u8; 24]) -> (u16, u16, i32) {
     (kind, code, value)
 }
 
+static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Start one reader thread per keyboard, and a watcher that picks up keyboards
-/// plugged in later. Fails only when no keyboard is readable at all.
+/// plugged in or recreated later (e.g. `keyd` restarts or wireless sleep). Fails only when no keyboard is readable at all.
 pub fn install(watched: u32, sender: Sender<Action>) -> Result<()> {
     if STATE
         .set(Mutex::new(State {
@@ -324,47 +387,88 @@ pub fn install(watched: u32, sender: Sender<Action>) -> Result<()> {
     }
     WATCHED.store(watched, Ordering::SeqCst);
     let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+    let wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut names = Vec::with_capacity(readable.len());
     for path in readable {
-        spawn_reader(path, open.clone());
+        if let Some(name) = device_name(&path) {
+            names.push(name);
+        }
+        spawn_reader(path, open.clone(), wake.clone());
+    }
+    if !names.is_empty() {
+        eprintln!("phonon: watching keyboards: {}", names.join(", "));
     }
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(3));
+        {
+            let (lock, cvar) = &*wake;
+            if let Ok(flag) = lock.lock() {
+                if let Ok((mut flag, _)) = cvar.wait_timeout(flag, Duration::from_secs(2)) {
+                    *flag = false;
+                }
+            }
+        }
         for path in devices().0 {
-            spawn_reader(path, open.clone());
+            spawn_reader(path, open.clone(), wake.clone());
         }
     });
     Ok(())
 }
 
-fn spawn_reader(path: PathBuf, open: Arc<Mutex<HashSet<PathBuf>>>) {
+fn spawn_reader(
+    path: PathBuf,
+    open: Arc<Mutex<HashSet<PathBuf>>>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+) {
     if !open.lock().unwrap().insert(path.clone()) {
         return;
     }
+    let device_id = NEXT_DEVICE_ID.fetch_add(1, Ordering::Relaxed);
     std::thread::spawn(move || {
         if let Ok(mut file) = File::open(&path) {
             let mut buf = [0u8; 24];
             while file.read_exact(&mut buf).is_ok() {
                 let (kind, code, value) = parse_event(&buf);
                 if kind == EV_KEY && !BUTTONS.contains(&code) {
-                    key(code, value);
+                    key(device_id, code, value);
                 }
             }
         }
-        // unplugged or lost access: let the watcher reopen it
+        disconnect_device(device_id);
+        // unplugged or `keyd` recreated event node: wake watcher right away
         open.lock().unwrap().remove(&path);
+        let (lock, cvar) = &*wake;
+        if let Ok(mut flag) = lock.lock() {
+            *flag = true;
+            cvar.notify_one();
+        }
     });
 }
 
+fn disconnect_device(device_id: u64) {
+    let Some(state) = STATE.get() else { return };
+    let Ok(mut s) = state.lock() else { return };
+    let now = s.started.elapsed().as_nanos() as u64;
+    if s.keys.disconnect_device(device_id) == Step::Up {
+        let action = s.latch.key_up(now);
+        if action != Action::None {
+            let _ = s.sender.send(action);
+        }
+    }
+}
+
 /// One key event from any keyboard. Auto-repeat is dropped, as on Windows.
-fn key(code: u16, value: i32) {
+fn key(device_id: u64, code: u16, value: i32) {
     let Some(state) = STATE.get() else { return };
     let Ok(mut s) = state.lock() else { return };
     let now = s.started.elapsed().as_nanos() as u64;
     let latched = s.latch.latched();
-    let action = match s
-        .keys
-        .step(WATCHED.load(Ordering::Relaxed), code, value, latched)
-    {
+    let action = match s.keys.step(
+        WATCHED.load(Ordering::Relaxed),
+        device_id,
+        code,
+        value,
+        latched,
+    ) {
         Step::Down => s.latch.key_down(now),
         Step::Up => s.latch.key_up(now),
         Step::Nothing => Action::None,
@@ -500,9 +604,45 @@ mod tests {
         let mut keys = Keys::default();
         events
             .iter()
-            .map(|&(code, value)| keys.step(watched, code, value, false))
+            .map(|&(code, value)| keys.step(watched, 1, code, value, false))
             .filter(|step| *step != Step::Nothing)
             .collect()
+    }
+
+    #[test]
+    fn ignores_injector_keyboards_but_keeps_keyd() {
+        assert!(should_ignore_device_name(Some(VIRTUAL_KEYBOARD_NAME)));
+        assert!(should_ignore_device_name(Some(
+            "vicinae-snippet-virtual-keyboard"
+        )));
+        assert!(should_ignore_device_name(Some("ydotoold virtual device")));
+        assert!(!should_ignore_device_name(Some("keyd virtual keyboard")));
+        assert!(!should_ignore_device_name(Some("SteelSeries Apex Pro TKL")));
+    }
+
+    #[test]
+    fn duplicate_devices_and_spurious_releases_do_not_stutter() {
+        let watched = key_code("rightctrl").unwrap();
+        let mut keys = Keys::default();
+        // Unmatched release from another device does nothing
+        assert_eq!(
+            keys.step(watched, 2, KEY_RIGHTCTRL, 0, false),
+            Step::Nothing
+        );
+        // Simultaneous press on device 1 and device 2 fires Down once and Up only when both release
+        assert_eq!(keys.step(watched, 1, KEY_RIGHTCTRL, 1, false), Step::Down);
+        assert_eq!(
+            keys.step(watched, 2, KEY_RIGHTCTRL, 1, false),
+            Step::Nothing
+        );
+        assert_eq!(
+            keys.step(watched, 1, KEY_RIGHTCTRL, 0, false),
+            Step::Nothing
+        );
+        assert_eq!(keys.step(watched, 2, KEY_RIGHTCTRL, 0, false), Step::Up);
+        // Device disconnect while holding triggers Up
+        assert_eq!(keys.step(watched, 1, KEY_RIGHTCTRL, 1, false), Step::Down);
+        assert_eq!(keys.disconnect_device(1), Step::Up);
     }
 
     #[test]

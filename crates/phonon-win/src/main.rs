@@ -22,6 +22,7 @@ mod history;
 mod http;
 mod indicator;
 mod manifest;
+mod meetings;
 mod mode;
 mod paths;
 mod pipeline;
@@ -192,13 +193,14 @@ fn run() -> Result<()> {
 
 #[cfg(any(windows, target_os = "linux"))]
 fn settings_window(page: Option<&str>) -> Result<()> {
-    let page =
-        match page {
-            None => None,
-            Some(text) => Some(window::Page::parse(text).ok_or_else(|| {
-                anyhow::anyhow!("no settings page {text:?}; use general or history")
-            })?),
-        };
+    let page = match page {
+        None => None,
+        Some(text) => Some(window::Page::parse(text).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no settings page {text:?}; use home, notes, history, dictionary, or settings"
+            )
+        })?),
+    };
     window::run(page)
 }
 

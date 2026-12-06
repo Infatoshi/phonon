@@ -33,12 +33,16 @@ pub const FILE: &str = "settings.json";
 pub const CORRUPT_FILE: &str = "settings.json.corrupt";
 
 pub const SHORTCUT_MODE: &str = "shortcut_mode";
-#[cfg(test)]
 pub const WRITING_STYLE: &str = "writing_style";
+pub const WRITING_MODES_BY_APP: &str = "writing_modes_by_app";
 pub const LOCAL_HISTORY: &str = "local_history";
 pub const HISTORY_RETENTION_DAYS: &str = "history_retention_days";
 pub const CLIPBOARD_AFTER_PASTE: &str = "clipboard_after_paste";
 pub const LAUNCH_AT_LOGIN: &str = "launch_at_login";
+pub const SOUND_FEEDBACK: &str = "sound_feedback";
+pub const SHOW_IDLE_CAPSULE: &str = "show_idle_capsule";
+pub const LIVE_TEXT: &str = "live_text";
+pub const TARGET_SNAP: &str = "target_snap";
 /// Which compute paths correction may use: "auto" (the default: tuned CUDA,
 /// Vulkan, CPU), "cpu", "vulkan" or "cuda" (`polish::Compute`). Read at start.
 pub const COMPUTE: &str = "compute";
@@ -185,13 +189,70 @@ impl Settings {
             .or_else(|| self.legacy_shortcut.clone())
     }
 
-    /// Legacy setting reader (writing mode now follows the focused app).
+    /// Legacy setting reader (writing mode now follows the focused app when set to "app").
     #[cfg(test)]
     pub fn writing_style(&self) -> &'static str {
         match self.string(WRITING_STYLE) {
             Some(text) => crate::mode::parse(text).unwrap_or(DEFAULT_MODE),
             None => self.legacy_mode.unwrap_or(DEFAULT_MODE),
         }
+    }
+
+    /// Selected writing style: `"app"` (auto-route by focused app, default) or one
+    /// of the fixed modes (`"minimal"`, `"casual"`, `"formal"`, `"prompt"`).
+    pub fn writing_style_choice(&self) -> &'static str {
+        match self.string(WRITING_STYLE) {
+            Some(text) => {
+                let norm = text.trim().to_ascii_lowercase();
+                if norm == "app" {
+                    "app"
+                } else {
+                    crate::mode::parse(&norm).unwrap_or("app")
+                }
+            }
+            None => self.legacy_mode.unwrap_or("app"),
+        }
+    }
+
+    /// Per-app writing mode overrides (`writing_modes_by_app`), mapping normalized
+    /// app/window class to one of `"minimal"`, `"casual"`, `"formal"`, `"prompt"`.
+    pub fn writing_modes_by_app(&self) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let Some(Value::Object(obj)) = self.map.get(WRITING_MODES_BY_APP) else {
+            return out;
+        };
+        for (app, mode_val) in obj {
+            let Some(raw_mode) = mode_val.as_str() else {
+                continue;
+            };
+            if let Some(parsed) = crate::mode::parse(raw_mode) {
+                let key = app.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    out.insert(key, parsed.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Keep the small floating capsule visible on screen between dictations; true by default on desktop.
+    pub fn show_idle_capsule(&self) -> bool {
+        self.get_bool(SHOW_IDLE_CAPSULE).unwrap_or(true)
+    }
+
+    /// Stream interim recognized words in a card above the floating capsule while holding the key.
+    pub fn live_text(&self) -> bool {
+        self.get_bool(LIVE_TEXT).unwrap_or(true)
+    }
+
+    /// Subtle rising/falling chime on dictation start and stop.
+    pub fn sound_feedback(&self) -> bool {
+        self.get_bool(SOUND_FEEDBACK).unwrap_or(true)
+    }
+
+    /// Snap focus back to the remembered text field when scrolling in a browser view.
+    pub fn target_snap(&self) -> bool {
+        self.get_bool(TARGET_SNAP).unwrap_or(true)
     }
 
     /// Local history; on by default, matching the Mac.

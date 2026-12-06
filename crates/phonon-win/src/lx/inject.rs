@@ -33,13 +33,26 @@ pub const VIRTUAL_KEYBOARD_NAME: &str = "Phonon virtual keyboard";
 const KEY_V: u16 = 47;
 const KEY_LEFTSHIFT: u16 = 42;
 const KEY_INSERT: u16 = 110;
-/// The paste chord, as (key, value) events: Shift down, Insert down, Insert up, Shift up.
+/// The paste chords:
+/// - `Shift+Insert` fallback when focus type is unknown
+/// - `Ctrl+Shift+V` for known terminals (`ptyxis`, `ghostty`, `kitty`, etc.)
+/// - `Ctrl+V` for known GUI/browser/chat apps
 const PASTE_CHORD: [(u16, i32); 4] = [
     (KEY_LEFTSHIFT, 1),
     (KEY_INSERT, 1),
     (KEY_INSERT, 0),
     (KEY_LEFTSHIFT, 0),
 ];
+const PASTE_CTRL_SHIFT_V: [(u16, i32); 6] = [
+    (KEY_LEFTCTRL, 1),
+    (KEY_LEFTSHIFT, 1),
+    (KEY_V, 1),
+    (KEY_V, 0),
+    (KEY_LEFTSHIFT, 0),
+    (KEY_LEFTCTRL, 0),
+];
+const PASTE_CTRL_V: [(u16, i32); 4] =
+    [(KEY_LEFTCTRL, 1), (KEY_V, 1), (KEY_V, 0), (KEY_LEFTCTRL, 0)];
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const SYN_REPORT: u16 = 0;
@@ -114,14 +127,59 @@ fn emit(file: &mut File, kind: u16, code: u16, value: i32) -> std::io::Result<()
     file.write_all(&event)
 }
 
-fn press_paste() -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteStyle {
+    Terminal,
+    Gui,
+    Universal,
+}
+
+pub fn paste_style_for_app(app_name: Option<&str>) -> PasteStyle {
+    let Some(app) = app_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PasteStyle::Universal;
+    };
+    let norm = crate::snap::normalize_app_name(app);
+    if matches!(
+        norm.as_str(),
+        "ptyxis"
+            | "ptyxis-agent"
+            | "gnome-terminal"
+            | "gnome-terminal-server"
+            | "terminal"
+            | "blackbox"
+            | "ghostty"
+            | "kitty"
+            | "alacritty"
+            | "wezterm"
+            | "wezterm-gui"
+            | "foot"
+            | "konsole"
+            | "xterm"
+            | "terminator"
+            | "tilix"
+            | "hyper"
+            | "tabby"
+            | "warp"
+    ) {
+        PasteStyle::Terminal
+    } else {
+        PasteStyle::Gui
+    }
+}
+
+fn press_paste(style: PasteStyle) -> Result<()> {
     let keyboard = KEYBOARD
         .get()
         .ok_or_else(|| anyhow!("no virtual keyboard"))?;
     let mut file = keyboard
         .lock()
         .map_err(|_| anyhow!("keyboard lock poisoned"))?;
-    for (code, value) in PASTE_CHORD {
+    let seq: &[(u16, i32)] = match style {
+        PasteStyle::Terminal => &PASTE_CTRL_SHIFT_V,
+        PasteStyle::Gui => &PASTE_CTRL_V,
+        PasteStyle::Universal => &PASTE_CHORD,
+    };
+    for &(code, value) in seq {
         emit(&mut file, EV_KEY, code, value)?;
         emit(&mut file, EV_SYN, SYN_REPORT, 0)?;
         std::thread::sleep(Duration::from_millis(8));
@@ -172,7 +230,9 @@ pub fn insert(text: &str, after: ClipboardAfterPaste) -> Result<&'static str> {
     };
     // the clipboard owner change has to reach the compositor before the paste
     std::thread::sleep(Duration::from_millis(40));
-    press_paste()?;
+    let (focused_app, _) = crate::mode::current_focused_app();
+    let style = paste_style_for_app(focused_app.as_deref());
+    press_paste(style)?;
     // apps fetch the pasted data asynchronously; restore only after they had time
     let previous = after.to_restore(previous);
     let previous_primary = after.to_restore(previous_primary);

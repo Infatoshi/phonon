@@ -86,17 +86,34 @@ pub fn output_budget(raw_tokens: u32) -> u32 {
     (1.5 * raw_tokens as f64) as u32 + 32
 }
 
-/// The length guard: an empty answer, or one with more than 1.2 x the
-/// transcript's words + 20, is a runaway; the raw transcript is kept instead.
+/// Strip accidental wrapper quotes or prompt prefixes and apply the runaway length guard.
 pub fn guarded(raw: &str, answer: &str) -> (String, bool) {
-    let answer = answer.trim();
-    let raw_words = raw.split_whitespace().count() as f64;
+    let raw_trimmed = raw.trim();
+    let mut cleaned = answer.trim();
+    for prefix in [
+        "Corrected:",
+        "Corrected transcript:",
+        "Output:",
+        "Transcript:",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim();
+        }
+    }
+    if !(raw_trimmed.starts_with('"') && raw_trimmed.ends_with('"'))
+        && cleaned.len() >= 2
+        && cleaned.starts_with('"')
+        && cleaned.ends_with('"')
+    {
+        cleaned = cleaned[1..cleaned.len() - 1].trim();
+    }
+    let raw_words = raw_trimmed.split_whitespace().count() as f64;
     let fired =
-        answer.is_empty() || answer.split_whitespace().count() as f64 > 1.2 * raw_words + 20.0;
+        cleaned.is_empty() || cleaned.split_whitespace().count() as f64 > 1.2 * raw_words + 20.0;
     if fired {
-        (raw.trim().to_string(), true)
+        (raw_trimmed.to_string(), true)
     } else {
-        (answer.to_string(), false)
+        (cleaned.to_string(), false)
     }
 }
 
@@ -1066,15 +1083,12 @@ fn sentence_groups(raw: &str, max_words: usize) -> Vec<String> {
 
 /// One correction request, with the length guard (true when it kept the raw
 /// text); no layout. The completion request is bounded by `timeout`.
-fn correct_one_within(
+fn complete_tokens(
     base: &str,
-    raw: &str,
-    mode: &str,
-    vocabulary: &[String],
+    tokens: &[serde_json::Value],
+    budget: u32,
     timeout: Duration,
-) -> Result<(String, bool)> {
-    let tokens = tokenize(base, &prompt_with(raw, mode, vocabulary))?;
-    let budget = output_budget(tokenize(base, raw.trim())?.len() as u32);
+) -> Result<String> {
     let value: serde_json::Value = http::agent()
         .post(&format!("{base}/completion"))
         .timeout(timeout)
@@ -1092,7 +1106,20 @@ fn correct_one_within(
         .context("correction request failed")?
         .into_json()
         .context("read correction reply")?;
-    let (text, fired) = guarded(raw, &parse_reply(&value)?);
+    parse_reply(&value)
+}
+
+fn correct_one_within(
+    base: &str,
+    raw: &str,
+    mode: &str,
+    vocabulary: &[String],
+    timeout: Duration,
+) -> Result<(String, bool)> {
+    let tokens = tokenize(base, &prompt_with(raw, mode, vocabulary))?;
+    let budget = output_budget(tokenize(base, raw.trim())?.len() as u32);
+    let reply = complete_tokens(base, &tokens, budget, timeout)?;
+    let (text, fired) = guarded(raw, &reply);
     if fired {
         eprintln!("phonon: length guard kept the raw transcript");
     }
@@ -1483,6 +1510,20 @@ impl Corrector {
             }
         }
         lock(&self.main).base.clone()
+    }
+
+    /// Complete a raw prompt using the resident server without length-guard clamping
+    /// (used for offline Meeting Notes summarization).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn complete_prompt(&self, prompt: &str, max_tokens: u32) -> Result<String> {
+        let base = self.base();
+        let tokens = tokenize(&base, prompt)?;
+        let timeout = if !self.lean() && self.on_gpu() {
+            self.gpu_timeout
+        } else {
+            CORRECTION_TIMEOUT
+        };
+        complete_tokens(&base, &tokens, max_tokens, timeout)
     }
 
     /// Correct one transcript in the default writing mode.

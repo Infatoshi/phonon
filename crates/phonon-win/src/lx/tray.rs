@@ -12,6 +12,7 @@ use ksni::blocking::{Handle, TrayMethods};
 #[derive(Debug, Clone)]
 pub enum Command {
     Toggle,
+    ToggleMeeting,
     OpenFolder,
     Quit,
     /// Turn local history on or off.
@@ -26,6 +27,7 @@ pub enum Command {
 struct PhononTray {
     status: String,
     recording: bool,
+    meeting_recording: bool,
     commands: Sender<Command>,
     /// Local history as the menu shows it; the worker owns the files (`set_history`).
     history: bool,
@@ -176,6 +178,14 @@ impl ksni::Tray for PhononTray {
             }
             .into(),
             ksni::MenuItem::Separator,
+            StandardItem {
+                label: "Open Phonon\u{2026}".into(),
+                activate: Box::new(|_: &mut Self| {
+                    crate::window::open_page(crate::window::Page::Home)
+                }),
+                ..Default::default()
+            }
+            .into(),
             item(
                 if self.recording {
                     "Stop dictation"
@@ -184,7 +194,23 @@ impl ksni::Tray for PhononTray {
                 },
                 Command::Toggle,
             ),
+            item(
+                if self.meeting_recording {
+                    "Stop meeting recording"
+                } else {
+                    "Start meeting recording"
+                },
+                Command::ToggleMeeting,
+            ),
             self.copy_last_item(),
+            StandardItem {
+                label: "Meeting Notes\u{2026}".into(),
+                activate: Box::new(|_: &mut Self| {
+                    crate::window::open_page(crate::window::Page::Notes)
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "Settings\u{2026}".into(),
                 activate: Box::new(|_: &mut Self| crate::window::open()),
@@ -243,6 +269,7 @@ pub fn create(commands: Sender<Command>) {
     let tray = PhononTray {
         status: "starting".into(),
         recording: false,
+        meeting_recording: false,
         commands,
         history: false,
         recent: Vec::new(),
@@ -332,6 +359,14 @@ pub fn set_status(text: &str) {
                 t.status = text;
                 t.recording = recording;
             });
+        }
+    }
+}
+
+pub fn set_meeting_recording(on: bool) {
+    if let Some(Ok(guard)) = HANDLE.get().map(|h| h.lock()) {
+        if let Some(handle) = guard.as_ref() {
+            handle.update(move |t| t.meeting_recording = on);
         }
     }
 }

@@ -82,73 +82,52 @@ fn send_msg(msg: Msg) {
     }
 }
 
-struct OverlayChild {
-    child: std::process::Child,
-    state_path: std::path::PathBuf,
+struct OverlayHandle {
     target_id: isize,
+    rect: ScreenRect,
 }
 
-impl OverlayChild {
-    fn show(rect: ScreenRect, window_id: isize, pulse: bool) -> Option<Self> {
-        let exe = std::env::current_exe().ok()?;
-        let state_path =
-            std::env::temp_dir().join(format!("phonon-snap-{}.json", std::process::id()));
-        write_overlay_state(&state_path, rect, pulse, false);
-        let child = Command::new(exe)
-            .args(["snap-ring", "--state-file", &state_path.to_string_lossy()])
-            .spawn()
-            .ok()?;
+impl OverlayHandle {
+    fn show(rect: ScreenRect, window_id: isize) -> Option<Self> {
+        super::overlay::show_snap_ring(rect);
         Some(Self {
-            child,
-            state_path,
             target_id: window_id,
+            rect,
         })
     }
 
-    fn update(&mut self, rect: ScreenRect, pulse: bool) {
-        write_overlay_state(&self.state_path, rect, pulse, false);
+    fn update(&mut self, rect: ScreenRect) {
+        self.rect = rect;
+        super::overlay::show_snap_ring(rect);
     }
 
-    fn hide(mut self) {
-        write_overlay_state(
-            &self.state_path,
-            ScreenRect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            },
-            false,
-            true,
-        );
-        std::thread::sleep(Duration::from_millis(40));
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.state_path);
+    fn hide(self) {
+        super::overlay::hide_snap_ring();
     }
-}
-
-fn write_overlay_state(path: &std::path::Path, rect: ScreenRect, pulse: bool, close: bool) {
-    let payload = serde_json::json!({
-        "x": rect.x,
-        "y": rect.y,
-        "width": rect.width,
-        "height": rect.height,
-        "pulse": pulse,
-        "close": close,
-    });
-    let _ = std::fs::write(path, payload.to_string());
 }
 
 fn worker_loop(rx: Receiver<Msg>) {
     let mut tracker = TargetSnapTracker::new();
     let mut recording = false;
     let mut active_snap: Option<RememberedTarget> = None;
-    let mut overlay: Option<OverlayChild> = None;
+    let mut overlay: Option<OverlayHandle> = None;
     let mut preview_deadline: Option<Instant> = None;
     let mut paste_pulse_deadline: Option<Instant> = None;
+    let mut last_settings_check = Instant::now();
+    let mut snap_enabled = crate::settings::Settings::load().target_snap();
 
     loop {
+        if last_settings_check.elapsed() >= Duration::from_secs(1) {
+            last_settings_check = Instant::now();
+            snap_enabled = crate::settings::Settings::load().target_snap();
+            if !snap_enabled {
+                active_snap = None;
+                preview_deadline = None;
+                if let Some(ov) = overlay.take() {
+                    ov.hide();
+                }
+            }
+        }
         let timeout = if recording || active_snap.is_some() || overlay.is_some() {
             Duration::from_millis(120)
         } else {
@@ -168,11 +147,15 @@ fn worker_loop(rx: Receiver<Msg>) {
                 }
             }
             Ok(Msg::ResolveForDictationStart(reply)) => {
-                let snapped = step_probe(&mut tracker);
+                let snapped = if snap_enabled {
+                    step_probe(&mut tracker)
+                } else {
+                    None
+                };
                 active_snap = snapped.clone();
                 if let Some(ref target) = snapped {
                     preview_deadline = None;
-                    show_or_update(&mut overlay, target.rect, target.window_id, false);
+                    show_or_update(&mut overlay, target.rect, target.window_id);
                 }
                 let _ = reply.send(snapped);
             }
@@ -191,7 +174,7 @@ fn worker_loop(rx: Receiver<Msg>) {
                             width: 200,
                             height: 60,
                         });
-                        ov.update(rect, true);
+                        ov.update(rect);
                         paste_pulse_deadline = Some(Instant::now() + Duration::from_millis(450));
                         continue;
                     }
@@ -230,14 +213,18 @@ fn worker_loop(rx: Receiver<Msg>) {
             }
         }
 
+        if !snap_enabled {
+            continue;
+        }
+
         if let Some(snapped) = step_probe(&mut tracker) {
             if recording {
                 active_snap = Some(snapped.clone());
                 preview_deadline = None;
-                show_or_update(&mut overlay, snapped.rect, snapped.window_id, false);
+                show_or_update(&mut overlay, snapped.rect, snapped.window_id);
             } else if active_snap.is_none() && overlay.is_none() {
                 preview_deadline = Some(Instant::now() + Duration::from_millis(3500));
-                show_or_update(&mut overlay, snapped.rect, snapped.window_id, false);
+                show_or_update(&mut overlay, snapped.rect, snapped.window_id);
             }
         } else if !recording && active_snap.is_none() && preview_deadline.is_none() {
             if let Some(ov) = overlay.take() {
@@ -247,17 +234,17 @@ fn worker_loop(rx: Receiver<Msg>) {
     }
 }
 
-fn show_or_update(overlay: &mut Option<OverlayChild>, rect: ScreenRect, wid: isize, pulse: bool) {
+fn show_or_update(overlay: &mut Option<OverlayHandle>, rect: ScreenRect, wid: isize) {
     if let Some(existing) = overlay.as_mut() {
         if existing.target_id == wid {
-            existing.update(rect, pulse);
+            existing.update(rect);
             return;
         }
     }
     if let Some(old) = overlay.take() {
         old.hide();
     }
-    *overlay = OverlayChild::show(rect, wid, pulse);
+    *overlay = OverlayHandle::show(rect, wid);
 }
 
 fn step_probe(tracker: &mut TargetSnapTracker) -> Option<RememberedTarget> {
@@ -269,8 +256,20 @@ fn step_probe(tracker: &mut TargetSnapTracker) -> Option<RememberedTarget> {
     }
 }
 
-/// Probe active window & geometry on Hyprland or X11. Returns `None` when headless/unavailable.
+/// Probe active window & geometry on GNOME Shell (`ShellBridge`), Hyprland, or X11.
+/// Returns `None` when headless/unavailable.
 pub fn probe_active_window() -> Option<FocusObservation> {
+    if super::gnome_ext::is_gnome_wayland() {
+        let scale = super::overlay::probe_primary_monitor().scale;
+        if let Some(mut obs) = super::gnome_ext::query_focused_window(scale, |app, _title| {
+            let browser = is_browser_app(app);
+            (browser, classify_linux_focus(app, browser))
+        }) {
+            obs.observed_at_ms = now_ms();
+            obs.token = Some(format!("gnome:{}", obs.window_id));
+            return Some(obs);
+        }
+    }
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         if let Some(obs) = probe_hyprland() {
             return Some(obs);
@@ -501,6 +500,13 @@ pub fn is_target_alive(target: &RememberedTarget) -> bool {
         }
     }
     if let Some(tok) = target.token.as_deref() {
+        if let Some(id_str) = tok.strip_prefix("gnome:") {
+            if let Ok(id) = id_str.parse::<u32>() {
+                if let Some(alive) = super::gnome_ext::is_window_alive(id) {
+                    return alive;
+                }
+            }
+        }
         if std::env::var_os("DISPLAY").is_some() && tok.starts_with("0x") {
             let out = Command::new("xprop")
                 .args(["-id", tok, "WM_CLASS"])
@@ -514,6 +520,16 @@ pub fn is_target_alive(target: &RememberedTarget) -> bool {
 pub fn restore_focus(target: &RememberedTarget) -> bool {
     if !is_target_alive(target) {
         return false;
+    }
+    if let Some(tok) = target.token.as_deref() {
+        if let Some(id_str) = tok.strip_prefix("gnome:") {
+            if let Ok(id) = id_str.parse::<u32>() {
+                if super::gnome_ext::activate_window(id) {
+                    std::thread::sleep(Duration::from_millis(60));
+                    return true;
+                }
+            }
+        }
     }
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         if let Some(tok) = target.token.as_deref() {

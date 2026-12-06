@@ -7,6 +7,7 @@
 //! change is written to settings.json at once (settings.rs); the running app
 //! reads it at the next dictation, and picks up a new key on its next tick.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,13 +15,19 @@ use anyhow::{anyhow, Result};
 use eframe::egui;
 
 use crate::history::{self, Entry};
+use crate::meetings::{self, MeetingCommand, MeetingNote, MeetingStatus};
 use crate::settings::{self, ClipboardAfterPaste, Settings};
-use crate::{autostart, dictionary, manifest, paths, shortcut, single};
+use crate::{autostart, dictionary, manifest, mode, paths, polish, shortcut, single};
 
-pub const TITLE: &str = "Phonon settings";
+pub const TITLE: &str = "Phonon";
 
 /// Start the settings window as its own process. Called from the tray.
 pub fn open() {
+    open_page(Page::General);
+}
+
+/// Open a specific page of the Phonon desktop window in its own process.
+pub fn open_page(page: Page) {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -29,7 +36,7 @@ pub fn open() {
         }
     };
     let mut command = std::process::Command::new(exe);
-    command.arg("settings");
+    command.args(["settings", "--page", page.arg()]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -43,20 +50,34 @@ pub fn open() {
                 let _ = child.wait();
             });
         }
-        Err(error) => eprintln!("phonon: could not open settings: {error}"),
+        Err(error) => eprintln!("phonon: could not open window: {error}"),
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    General,
+    Home,
+    Notes,
     History,
     Dictionary,
+    General,
 }
 
 impl Page {
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Notes => "notes",
+            Self::History => "history",
+            Self::Dictionary => "dictionary",
+            Self::General => "general",
+        }
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
+            "home" => Some(Self::Home),
+            "notes" | "meetings" => Some(Self::Notes),
             "general" | "settings" => Some(Self::General),
             "history" => Some(Self::History),
             "dictionary" => Some(Self::Dictionary),
@@ -271,7 +292,7 @@ mod theme {
         selected: Color32,
         selected_ink: Color32,
         error: Color32,
-        warn: Color32,
+        pub warn: Color32,
         shadow: u8,
     }
 
@@ -638,11 +659,27 @@ struct App {
     history_on: bool,
     retention: u32,
     login: bool,
+    show_idle_capsule: bool,
+    live_text: bool,
+    sound_feedback: bool,
+    target_snap: bool,
+    writing_style: String,
+    writing_modes_by_app: BTreeMap<String, String>,
+    new_app_override: String,
+    new_app_mode: String,
+    compute: polish::Compute,
     engine: Option<String>,
     /// Newest first.
     history: Vec<Entry>,
+    all_history_count: usize,
+    all_words_count: usize,
+    all_duration_s: f64,
+    meetings: Vec<MeetingNote>,
+    meeting_status: MeetingStatus,
+    selected_meeting: Option<String>,
     history_watch: settings::Watch,
     settings_watch: settings::Watch,
+    meeting_status_watch: settings::Watch,
     last_poll: Instant,
     confirm_clear: bool,
     /// The last message for the user, and whether it is an error.
@@ -702,10 +739,26 @@ impl App {
             history_on: true,
             retention: 0,
             login: false,
+            show_idle_capsule: true,
+            live_text: true,
+            sound_feedback: true,
+            target_snap: true,
+            writing_style: "app".into(),
+            writing_modes_by_app: BTreeMap::new(),
+            new_app_override: String::new(),
+            new_app_mode: "prompt".into(),
+            compute: polish::Compute::Auto,
             engine: None,
             history: Vec::new(),
+            all_history_count: 0,
+            all_words_count: 0,
+            all_duration_s: 0.0,
+            meetings: Vec::new(),
+            meeting_status: MeetingStatus::default(),
+            selected_meeting: None,
             history_watch: settings::Watch::of(history::LOG_FILE),
             settings_watch: settings::Watch::of(settings::FILE),
+            meeting_status_watch: settings::Watch::of(meetings::STATUS_FILE),
             last_poll: Instant::now(),
             confirm_clear: false,
             message: None,
@@ -922,6 +975,7 @@ impl App {
         app.reload_settings();
         app.reload_history();
         app.reload_dictionary();
+        app.reload_meetings();
         app
     }
 
@@ -1060,20 +1114,46 @@ impl App {
         self.clipboard = s.clipboard_after_paste();
         self.history_on = s.local_history();
         self.retention = s.history_retention_days();
+        self.show_idle_capsule = s.show_idle_capsule();
+        self.live_text = s.live_text();
+        self.sound_feedback = s.sound_feedback();
+        self.target_snap = s.target_snap();
+        self.writing_style = s.writing_style_choice().into();
+        self.writing_modes_by_app = s.writing_modes_by_app();
+        self.compute = s.compute();
         self.engine = settings::engine_status_in(&self.root);
     }
 
     fn reload_history(&mut self) {
         let mut entries = history::read_in(&self.root);
-        entries.reverse();
         entries.retain(|entry| !entry.final_text.trim().is_empty());
+        self.all_history_count = entries.len();
+        self.all_words_count = entries
+            .iter()
+            .map(|e| e.final_text.split_whitespace().count())
+            .sum();
+        self.all_duration_s = entries.iter().map(|e| e.duration_s).sum();
+        entries.reverse();
         entries.truncate(HISTORY_SHOWN);
         self.history = entries;
     }
 
+    fn reload_meetings(&mut self) {
+        self.meetings = meetings::list_in(&self.root);
+        self.meeting_status = meetings::read_status_in(&self.root);
+        if self.selected_meeting.is_none() {
+            self.selected_meeting = self.meetings.first().map(|m| m.meta.id.clone());
+        }
+    }
+
     /// Pick up changes made elsewhere (the tray menu, a new dictation) every second.
     fn poll(&mut self) {
-        if self.last_poll.elapsed() < Duration::from_secs(1) {
+        let interval = if self.meeting_status.recording || self.meeting_status.busy.is_some() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(1)
+        };
+        if self.last_poll.elapsed() < interval {
             return;
         }
         self.last_poll = Instant::now();
@@ -1086,6 +1166,9 @@ impl App {
         if self.dictionary_watch.changed_in(&self.root) {
             self.reload_dictionary();
         }
+        if self.meeting_status_watch.changed_in(&self.root) || self.page == Page::Notes {
+            self.reload_meetings();
+        }
     }
 
     fn save(&mut self, key: &str, value: serde_json::Value) {
@@ -1095,6 +1178,17 @@ impl App {
             }
             Err(error) => self.message = Some((format!("Could not save: {error:#}"), true)),
         }
+    }
+
+    fn save_app_overrides(&mut self) {
+        let mut obj = serde_json::Map::new();
+        for (app, m) in &self.writing_modes_by_app {
+            obj.insert(app.clone(), serde_json::Value::String(m.clone()));
+        }
+        self.save(
+            settings::WRITING_MODES_BY_APP,
+            serde_json::Value::Object(obj),
+        );
     }
 
     fn general(&mut self, ui: &mut egui::Ui) {
@@ -1171,6 +1265,144 @@ impl App {
             self,
         );
 
+        heading(ui, "Floating Bar & Feedback");
+        row(
+            ui,
+            "Show floating capsule at rest",
+            "Keep the compact bottom-center ember pill visible between dictations.",
+            |ui, app: &mut Self| {
+                let mut on = app.show_idle_capsule;
+                if ui.checkbox(&mut on, "").changed() {
+                    app.show_idle_capsule = on;
+                    app.save(settings::SHOW_IDLE_CAPSULE, on.into());
+                }
+            },
+            self,
+        );
+        row(
+            ui,
+            "Live streaming text card",
+            "Show interim recognized words above the capsule while holding your key.",
+            |ui, app: &mut Self| {
+                let mut on = app.live_text;
+                if ui.checkbox(&mut on, "").changed() {
+                    app.live_text = on;
+                    app.save(settings::LIVE_TEXT, on.into());
+                }
+            },
+            self,
+        );
+        row(
+            ui,
+            "Sound cues on start and stop",
+            "Play the subtle rising and falling chimes when dictation starts and ends.",
+            |ui, app: &mut Self| {
+                let mut on = app.sound_feedback;
+                if ui.checkbox(&mut on, "").changed() {
+                    app.sound_feedback = on;
+                    app.save(settings::SOUND_FEEDBACK, on.into());
+                }
+            },
+            self,
+        );
+        row(
+            ui,
+            "TargetSnap ring",
+            "Keep focus snapped to your editor when scrolling a browser view.",
+            |ui, app: &mut Self| {
+                let mut on = app.target_snap;
+                if ui.checkbox(&mut on, "").changed() {
+                    app.target_snap = on;
+                    app.save(settings::TARGET_SNAP, on.into());
+                }
+            },
+            self,
+        );
+
+        heading(ui, "Writing Style");
+        row(
+            ui,
+            "Default mode",
+            "Follow focused app category automatically, or force one writing style everywhere.",
+            |ui, app: &mut Self| {
+                let label = |m: &str| -> &'static str {
+                    match m {
+                        "app" => "Follow focused app",
+                        "minimal" => "Minimal",
+                        "casual" => "Casual",
+                        "formal" => "Formal",
+                        "prompt" => "Prompt",
+                        _ => "Follow focused app",
+                    }
+                };
+                let mut picked = app.writing_style.clone();
+                egui::ComboBox::from_id_salt("writing_style")
+                    .selected_text(label(&app.writing_style))
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for choice in ["app", "minimal", "casual", "formal", "prompt"] {
+                            ui.selectable_value(&mut picked, choice.to_string(), label(choice));
+                        }
+                    });
+                if picked != app.writing_style {
+                    app.writing_style = picked.clone();
+                    app.save(settings::WRITING_STYLE, picked.into());
+                }
+            },
+            self,
+        );
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Per-app writing modes").strong());
+        ui.label(
+            egui::RichText::new(
+                "Override the writing mode for specific apps (matches WM_CLASS or executable).",
+            )
+            .weak()
+            .small(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_app_override)
+                    .hint_text("ptyxis, discord, code, thunderbird...")
+                    .desired_width(220.0),
+            );
+            egui::ComboBox::from_id_salt("new_app_mode")
+                .selected_text(&self.new_app_mode)
+                .width(100.0)
+                .show_ui(ui, |ui| {
+                    for m in mode::names() {
+                        ui.selectable_value(&mut self.new_app_mode, m.to_string(), m);
+                    }
+                });
+            if ui.button("Set override").clicked() {
+                let key = mode::normalize_app_key(&self.new_app_override);
+                if !key.is_empty() {
+                    self.writing_modes_by_app
+                        .insert(key, self.new_app_mode.clone());
+                    self.new_app_override.clear();
+                    self.save_app_overrides();
+                }
+            }
+        });
+        let mut remove_app: Option<String> = None;
+        for (app_key, app_mode) in &self.writing_modes_by_app {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(app_key).strong());
+                ui.label(egui::RichText::new("->").weak());
+                ui.label(app_mode);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Remove").clicked() {
+                        remove_app = Some(app_key.clone());
+                    }
+                });
+            });
+        }
+        if let Some(k) = remove_app {
+            self.writing_modes_by_app.remove(&k);
+            self.save_app_overrides();
+        }
+
         heading(ui, "History");
         row(
             ui,
@@ -1221,6 +1453,32 @@ impl App {
         heading(ui, "System");
         row(
             ui,
+            "Correction compute",
+            "Applies when Phonon restarts.",
+            |ui, app: &mut Self| {
+                let mut picked = app.compute;
+                egui::ComboBox::from_id_salt("compute")
+                    .selected_text(picked.name())
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for c in [
+                            polish::Compute::Auto,
+                            polish::Compute::Vulkan,
+                            polish::Compute::Cuda,
+                            polish::Compute::Cpu,
+                        ] {
+                            ui.selectable_value(&mut picked, c, c.name());
+                        }
+                    });
+                if picked != app.compute {
+                    app.compute = picked;
+                    app.save(settings::COMPUTE, picked.name().into());
+                }
+            },
+            self,
+        );
+        row(
+            ui,
             "Launch at login",
             "Start Phonon when you sign in.",
             |ui, app: &mut Self| {
@@ -1266,6 +1524,307 @@ impl App {
         ui.label(
             egui::RichText::new(format!("Data folder: {}", self.root.display())).color(detail),
         );
+    }
+
+    fn home_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::of(ui.visuals().dark_mode);
+        let card = egui::Frame::new()
+            .fill(palette.card)
+            .stroke(egui::Stroke::new(1.0, palette.line))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(14, 12));
+
+        ui.horizontal(|ui| {
+            ui.heading("Home");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Hotkey: {}",
+                        settings::shortcut_label(&self.shortcut)
+                    ))
+                    .color(palette.ember)
+                    .strong(),
+                );
+            });
+        });
+        ui.add_space(6.0);
+
+        let mins = self.all_duration_s / 60.0;
+        let avg_wpm = if mins > 0.05 {
+            (self.all_words_count as f64 / mins).round() as usize
+        } else {
+            0
+        };
+        // Rough typing savings vs ~45 wpm baseline
+        let saved_mins = ((self.all_words_count as f64 / 45.0) - mins).max(0.0);
+
+        ui.columns(4, |cols| {
+            for (col, (label, val)) in cols.iter_mut().zip([
+                ("Words dictated", format!("{}", self.all_words_count)),
+                ("Dictations", format!("{}", self.all_history_count)),
+                (
+                    "Speed",
+                    if avg_wpm > 0 {
+                        format!("{avg_wpm} wpm")
+                    } else {
+                        "—".into()
+                    },
+                ),
+                ("Time saved", format!("{saved_mins:.1} min")),
+            ]) {
+                card.show(col, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(val)
+                            .heading()
+                            .strong()
+                            .color(palette.ember),
+                    );
+                    ui.label(egui::RichText::new(label).weak().small());
+                });
+            }
+        });
+        ui.add_space(10.0);
+
+        card.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Engine & Desktop Integration").strong());
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    self.engine
+                        .as_deref()
+                        .unwrap_or("Phonon daemon is starting up or not running."),
+                )
+                .color(palette.detail),
+            );
+            #[cfg(target_os = "linux")]
+            if crate::lx::gnome_ext::is_gnome_wayland() {
+                if crate::lx::gnome_ext::bridge_active() {
+                    ui.label(
+                        egui::RichText::new(
+                            "GNOME Wayland bridge is active (per-app writing modes and TargetSnap enabled).",
+                        )
+                        .color(theme::DARK.ember)
+                        .small(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "GNOME Wayland extension (phonon@phonon.sh) is installed; sign out and back in once to activate per-app Wayland window detection.",
+                        )
+                        .color(palette.warn)
+                        .small(),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Recent Dictations").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("View all").clicked() {
+                    self.page = Page::History;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if self.history.is_empty() {
+            ui.label(
+                egui::RichText::new("Hold Right Ctrl (or tap to toggle) to start dictating.")
+                    .weak(),
+            );
+        } else {
+            let now = history::now_ms();
+            for entry in self.history.iter().take(5) {
+                card.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  ·  {:.0} s",
+                            ago(entry.time_unix_ms, now),
+                            entry.duration_s.max(1.0)
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                    ui.add(egui::Label::new(entry.final_text.trim()).wrap());
+                });
+                ui.add_space(4.0);
+            }
+        }
+    }
+
+    fn notes_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::of(ui.visuals().dark_mode);
+        let card = egui::Frame::new()
+            .fill(palette.card)
+            .stroke(egui::Stroke::new(1.0, palette.line))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(12, 10));
+
+        ui.horizontal(|ui| {
+            ui.heading("Meeting Notes");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.meeting_status.recording {
+                    if ui
+                        .button(
+                            egui::RichText::new("Stop Recording")
+                                .color(ui.visuals().error_fg_color),
+                        )
+                        .clicked()
+                    {
+                        match meetings::send_command_in(&self.root, &MeetingCommand::Stop) {
+                            Ok(()) => {
+                                self.message = Some(("Stopping meeting recording…".into(), false));
+                            }
+                            Err(e) => {
+                                self.message = Some((format!("Could not stop: {e:#}"), true));
+                            }
+                        }
+                    }
+                } else if ui.button("Start Meeting Recording").clicked() {
+                    match meetings::send_command_in(&self.root, &MeetingCommand::Start) {
+                        Ok(()) => {
+                            self.message =
+                                Some(("Starting meeting recording on default mic…".into(), false));
+                        }
+                        Err(e) => {
+                            self.message = Some((format!("Could not start: {e:#}"), true));
+                        }
+                    }
+                }
+            });
+        });
+
+        if self.meeting_status.recording {
+            let elapsed_s =
+                history::now_ms().saturating_sub(self.meeting_status.started_unix_ms) / 1000;
+            ui.label(
+                egui::RichText::new(format!("Recording active ({} s)…", elapsed_s))
+                    .color(palette.ember)
+                    .strong(),
+            );
+        } else if let Some(busy) = &self.meeting_status.busy {
+            ui.label(egui::RichText::new(format!("{busy}…")).color(palette.ember));
+        }
+        if let Some(err) = &self.meeting_status.last_error {
+            ui.label(
+                egui::RichText::new(err)
+                    .color(ui.visuals().error_fg_color)
+                    .small(),
+            );
+        }
+        ui.add_space(6.0);
+
+        if self.meetings.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "No recorded meetings yet. Click Start Meeting Recording to capture offline audio, transcribe with Parakeet, and summarize locally.",
+                )
+                .weak(),
+            );
+            return;
+        }
+
+        let mut copy_text: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let now = history::now_ms();
+                for note in &self.meetings {
+                    let is_selected =
+                        self.selected_meeting.as_deref() == Some(note.meta.id.as_str());
+                    card.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    is_selected,
+                                    egui::RichText::new(&note.meta.title).strong(),
+                                )
+                                .clicked()
+                            {
+                                self.selected_meeting = Some(note.meta.id.clone());
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {:.0} s · {}",
+                                    ago(note.meta.created_unix_ms, now),
+                                    note.meta.duration_s,
+                                    note.meta.status
+                                ))
+                                .weak()
+                                .small(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Delete").clicked() {
+                                        delete_id = Some(note.meta.id.clone());
+                                    }
+                                    if note.summary.is_some()
+                                        && ui.small_button("Copy Notes").clicked()
+                                    {
+                                        copy_text = note.summary.clone();
+                                    }
+                                    if note.transcript.is_some()
+                                        && ui.small_button("Summarize").clicked()
+                                    {
+                                        let _ = meetings::send_command_in(
+                                            &self.root,
+                                            &MeetingCommand::Summarize {
+                                                id: note.meta.id.clone(),
+                                            },
+                                        );
+                                    }
+                                    if note.has_audio && ui.small_button("Transcribe").clicked() {
+                                        let _ = meetings::send_command_in(
+                                            &self.root,
+                                            &MeetingCommand::Transcribe {
+                                                id: note.meta.id.clone(),
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                        if is_selected {
+                            if let Some(summary) = &note.summary {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new("Notes").strong().color(palette.ember),
+                                );
+                                ui.add(egui::Label::new(summary.trim()).wrap());
+                            }
+                            if let Some(transcript) = &note.transcript {
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Transcript").strong());
+                                ui.add(egui::Label::new(transcript.trim()).wrap());
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some(text) = copy_text {
+            self.message = Some(match copy(ui.ctx(), text) {
+                Ok(()) => ("Copied meeting notes to the clipboard.".into(), false),
+                Err(error) => (format!("Could not copy: {error:#}"), true),
+            });
+        }
+        if let Some(id) = delete_id {
+            if let Err(e) = meetings::delete_in(&self.root, &id) {
+                self.message = Some((format!("Could not delete: {e:#}"), true));
+            } else {
+                if self.selected_meeting.as_deref() == Some(id.as_str()) {
+                    self.selected_meeting = None;
+                }
+                self.reload_meetings();
+            }
+        }
     }
 
     fn history_page(&mut self, ui: &mut egui::Ui) {
@@ -1469,9 +2028,11 @@ impl eframe::App for App {
                 widgets.hovered.bg_stroke = egui::Stroke::NONE;
                 widgets.active.bg_stroke = egui::Stroke::NONE;
                 for (page, label) in [
-                    (Page::General, "Settings"),
+                    (Page::Home, "Home"),
+                    (Page::Notes, "Notes"),
                     (Page::History, "History"),
                     (Page::Dictionary, "Dictionary"),
+                    (Page::General, "Settings"),
                 ] {
                     // the whole row is the target, text on the left, as the Mac's sidebar
                     let item =
@@ -1519,6 +2080,12 @@ impl eframe::App for App {
                     }),
             )
             .show(ui, |ui| match self.page {
+                Page::Home => {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.home_page(ui));
+                }
+                Page::Notes => self.notes_page(ui),
                 Page::General => {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])

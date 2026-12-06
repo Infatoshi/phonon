@@ -189,7 +189,8 @@ impl TargetSnapTracker {
 
 pub fn normalize_app_name(app: &str) -> String {
     let trimmed = app.trim().to_ascii_lowercase();
-    trimmed.strip_suffix(".exe").unwrap_or(&trimmed).to_string()
+    let no_exe = trimmed.strip_suffix(".exe").unwrap_or(&trimmed);
+    no_exe.rsplit('.').next().unwrap_or(no_exe).to_string()
 }
 
 pub fn is_browser_app(app_name: &str) -> bool {
@@ -201,6 +202,8 @@ pub fn is_browser_app(app_name: &str) -> bool {
             | "msedge"
             | "microsoft-edge"
             | "firefox"
+            | "firefox_firefox"
+            | "navigator"
             | "brave"
             | "brave-browser"
             | "opera"
@@ -208,6 +211,7 @@ pub fn is_browser_app(app_name: &str) -> bool {
             | "arc"
             | "chromium"
             | "zen"
+            | "zen-browser"
             | "iexplore"
             | "epiphany"
             | "falkon"
@@ -228,10 +232,15 @@ pub fn is_terminal_or_editor_app(app_name: &str) -> bool {
             | "wezterm-gui"
             | "kitty"
             | "ghostty"
+            | "ptyxis"
+            | "ptyxis-agent"
+            | "blackbox"
+            | "warp"
             | "foot"
             | "konsole"
             | "gnome-terminal"
             | "gnome-terminal-server"
+            | "terminal"
             | "xterm"
             | "terminator"
             | "tilix"
@@ -241,6 +250,7 @@ pub fn is_terminal_or_editor_app(app_name: &str) -> bool {
             | "cursor"
             | "windsurf"
             | "zed"
+            | "neovide"
             | "idea64"
             | "pycharm64"
             | "clion64"

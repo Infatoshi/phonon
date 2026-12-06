@@ -6,13 +6,17 @@
 //! kernel (evdev and uinput), not through the display server.
 
 pub mod capture;
+pub mod cue;
+pub mod gnome_ext;
 pub mod hook;
 pub mod inject;
+pub mod overlay;
 pub mod snap;
 pub mod tray;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -22,6 +26,7 @@ use phonon_hotkey::Action;
 use crate::fetch;
 use crate::history;
 use crate::manifest;
+use crate::meetings::{self, MeetingCommand, MeetingMeta, MeetingStatus};
 use crate::paths;
 use crate::pipeline::Engine;
 
@@ -120,7 +125,38 @@ pub fn run() -> Result<()> {
     result
 }
 
+/// Live partial ASR cadence while dictating with `live_text` enabled.
+const LIVE_ASR_INTERVAL: Duration = Duration::from_millis(550);
+
+struct LivePartialState {
+    in_flight: Arc<AtomicBool>,
+    last_attempt: Instant,
+    last_sample_len: usize,
+    pass_id: u64,
+}
+
+impl Default for LivePartialState {
+    fn default() -> Self {
+        Self {
+            in_flight: Arc::new(AtomicBool::new(false)),
+            last_attempt: Instant::now(),
+            last_sample_len: 0,
+            pass_id: 0,
+        }
+    }
+}
+
+struct ActiveMeeting {
+    meta: MeetingMeta,
+    dir: std::path::PathBuf,
+    recording: capture::Recording,
+}
+
 fn app() -> Result<()> {
+    cue::prepare();
+    gnome_ext::ensure_installed();
+    overlay::ensure_started();
+
     let (events, inbox) = channel::<Event>();
     let (menu_tx, menu_rx) = channel::<tray::Command>();
     tray::create(menu_tx);
@@ -206,6 +242,7 @@ fn app() -> Result<()> {
     let check = crate::startup_check_with_fallback(&mut engine, &wav, false)?;
     eprintln!("phonon: startup check passed: {}", check.polished);
     crate::settings::record_engine(&engine.route());
+    let engine = Arc::new(engine);
 
     let mut idle = format!("ready. Hold {name} to dictate");
     tray::set_status(&idle);
@@ -228,6 +265,13 @@ fn app() -> Result<()> {
     });
 
     let mut recording: Option<capture::Recording> = None;
+    let mut active_meeting: Option<ActiveMeeting> = None;
+    let meeting_busy = Arc::new(AtomicBool::new(false));
+    let mut live_state = LivePartialState::default();
+    let mut live_enabled = crate::settings::Settings::load().live_text();
+    let mut last_meeting_poll = Instant::now();
+    meetings::write_status_in(&paths::data_root(), &MeetingStatus::default());
+
     // The indicator's number for the dictation `recording` belongs to: every indicator call for it
     // names it, so a dictation that finishes after the next key press leaves that one's light alone.
     let mut lit: u64 = 0;
@@ -257,7 +301,11 @@ fn app() -> Result<()> {
                 if beat {
                     last_beat = Instant::now();
                 }
-                if recording.is_none() && last_active.elapsed() >= crate::asr::SHRINK_AFTER_IDLE {
+                if recording.is_none()
+                    && active_meeting.is_none()
+                    && !meeting_busy.load(Ordering::Relaxed)
+                    && last_active.elapsed() >= crate::asr::SHRINK_AFTER_IDLE
+                {
                     engine.shrink_speech_model();
                 }
                 // The settings window writes settings.json; a new key applies here,
@@ -271,13 +319,47 @@ fn app() -> Result<()> {
                             idle = format!("ready. Hold {label} to dictate");
                             tray::set_status(&idle);
                         }
+                        cue::follow_settings();
+                        overlay::follow_settings();
+                        live_enabled = crate::settings::Settings::load().live_text();
                     }
                     if history_watch.changed_in(&root) || settings_changed {
                         refresh_history();
                     }
                 }
+                if recording.is_none() && last_meeting_poll.elapsed() >= IDLE_POLL {
+                    last_meeting_poll = Instant::now();
+                    if let Some(cmd) = meetings::take_command_in(&paths::data_root()) {
+                        handle_meeting_cmd(cmd, &engine, &mut active_meeting, &meeting_busy);
+                    }
+                }
                 if let Some(r) = &mut recording {
                     last_active = Instant::now();
+                    if live_enabled
+                        && r.seconds() >= 0.45
+                        && live_state.last_attempt.elapsed() >= LIVE_ASR_INTERVAL
+                        && !live_state.in_flight.load(Ordering::Acquire)
+                    {
+                        if let Some(samples) = r.snapshot_samples() {
+                            if samples.len() >= live_state.last_sample_len + 4_800 {
+                                live_state.last_sample_len = samples.len();
+                                live_state.last_attempt = Instant::now();
+                                let pass = lit;
+                                let flag = Arc::clone(&live_state.in_flight);
+                                flag.store(true, Ordering::Release);
+                                let rec_handle = engine.recognizer_handle();
+                                live_state.pass_id = pass;
+                                std::thread::spawn(move || {
+                                    if let Some(partial) =
+                                        Engine::transcribe_live_samples(&rec_handle, &samples)
+                                    {
+                                        overlay::set_live_text(&partial);
+                                    }
+                                    flag.store(false, Ordering::Release);
+                                });
+                            }
+                        }
+                    }
                     // every LEVEL_POLL: also feeds the indicator's voice level (capture.rs)
                     match r.auto_stop(hook::latched()) {
                         Decision::KeepRecording => {
@@ -304,6 +386,7 @@ fn app() -> Result<()> {
                             if let Some(r) = recording.take() {
                                 r.discard();
                             }
+                            overlay::clear_live_text();
                             crate::indicator::dropped(lit);
                             tray::set_status(&idle);
                         }
@@ -315,6 +398,9 @@ fn app() -> Result<()> {
         };
         match event {
             Event::Menu(tray::Command::Quit) => {
+                if let Some(m) = active_meeting.take() {
+                    stop_meeting(m);
+                }
                 snap::stop();
                 tray::set_last(None);
                 break;
@@ -330,8 +416,17 @@ fn app() -> Result<()> {
                     finish(&engine, recording.take(), lit, &idle);
                 } else {
                     lit = crate::indicator::press();
+                    live_state = LivePartialState::default();
                     recording = begin(lit);
                 }
+            }
+            Event::Menu(tray::Command::ToggleMeeting) => {
+                let cmd = if active_meeting.is_some() {
+                    MeetingCommand::Stop
+                } else {
+                    MeetingCommand::Start
+                };
+                handle_meeting_cmd(cmd, &engine, &mut active_meeting, &meeting_busy);
             }
             // The key thread lit this dictation at the press; the worker never lights it again, so
             // a Start that waited here behind a slow dictation, its key long up, stays processing.
@@ -339,6 +434,8 @@ fn app() -> Result<()> {
                 // a press during a recording (a menu start, then the key) takes its light over
                 lit = dictation;
                 if recording.is_none() {
+                    live_state = LivePartialState::default();
+                    overlay::clear_live_text();
                     recording = begin(lit);
                 }
             }
@@ -434,19 +531,23 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
             eprintln!("phonon: {}", result.summary());
             if result.polished.trim().is_empty() {
                 snap::cancel_pass();
+                overlay::clear_live_text();
                 crate::indicator::dropped(lit);
                 tray::set_status("nothing was said");
             } else {
                 // Before the paste, so the tray has it whatever happens next,
                 // including a screen that locked while recording.
-                tray::set_last(Some(result.polished.trim().to_string()));
+                let polished = result.polished.trim().to_string();
+                tray::set_last(Some(polished.clone()));
                 if session_locked() {
                     snap::cancel_pass();
+                    overlay::clear_live_text();
                     eprintln!("phonon: screen locked while recording; text not inserted");
                     crate::indicator::dropped(lit);
                 } else {
+                    overlay::finish_live_text(Some(&polished));
                     let _snapped = snap::prepare_for_paste();
-                    let text = format!("{} ", result.polished.trim());
+                    let text = format!("{polished} ");
                     let after = crate::settings::Settings::load().clipboard_after_paste();
                     match inject::insert(&text, after) {
                         Ok(path) => {
@@ -462,7 +563,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
                             snap::did_finish_paste(false);
                             // the error names the step that failed, never the text
                             eprintln!("phonon: could not insert the text: {error:#}");
-                            keep_unpasted(result.polished.trim(), lit);
+                            keep_unpasted(&polished, lit);
                         }
                     }
                 }
@@ -470,6 +571,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
         }
         Err(error) => {
             snap::cancel_pass();
+            overlay::clear_live_text();
             crate::indicator::dropped(lit);
             tray::notify(
                 "Phonon could not transcribe that",
@@ -555,6 +657,182 @@ fn keep_unpasted(text: &str, lit: u64) {
             &format!("{error:#}. It is in the tray: Copy last dictation."),
             true,
         ),
+    }
+}
+
+fn stop_meeting(mut active: ActiveMeeting) {
+    let root = paths::data_root();
+    let secs = active.recording.seconds();
+    overlay::set_meeting_recording(false);
+    tray::set_meeting_recording(false);
+    match active.recording.finish() {
+        Ok(_) => {
+            active.meta.duration_s = (secs * 100.0).round() / 100.0;
+            active.meta.status = "Recorded".into();
+            let _ = meetings::save_meta(&active.dir, &active.meta);
+            eprintln!("phonon: meeting recorded ({:.1} s)", secs);
+        }
+        Err(e) => {
+            active.meta.status = format!("Error: {e:#}");
+            let _ = meetings::save_meta(&active.dir, &active.meta);
+        }
+    }
+    meetings::write_status_in(&root, &MeetingStatus::default());
+}
+
+fn handle_meeting_cmd(
+    cmd: MeetingCommand,
+    engine: &Arc<Engine>,
+    active_meeting: &mut Option<ActiveMeeting>,
+    meeting_busy: &Arc<AtomicBool>,
+) {
+    let root = paths::data_root();
+    match cmd {
+        MeetingCommand::Start => {
+            if active_meeting.is_some() {
+                return;
+            }
+            let now = history::now_ms();
+            let title = "Meeting Note".to_string();
+            match meetings::create_folder_in(&root, now, &title) {
+                Ok(meta) => {
+                    let dir = meetings::dir_in(&root).join(&meta.id);
+                    let wav = dir.join("audio.wav");
+                    match capture::start(&wav) {
+                        Ok(rec) => {
+                            overlay::set_meeting_recording(true);
+                            tray::set_meeting_recording(true);
+                            meetings::write_status_in(
+                                &root,
+                                &MeetingStatus {
+                                    recording: true,
+                                    active_id: Some(meta.id.clone()),
+                                    started_unix_ms: now,
+                                    busy: None,
+                                    last_error: None,
+                                },
+                            );
+                            *active_meeting = Some(ActiveMeeting {
+                                meta,
+                                dir,
+                                recording: rec,
+                            });
+                            eprintln!("phonon: started meeting recording");
+                        }
+                        Err(e) => {
+                            let _ = meetings::delete_in(&root, &meta.id);
+                            meetings::write_status_in(
+                                &root,
+                                &MeetingStatus {
+                                    last_error: Some(format!("Mic error: {e:#}")),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    meetings::write_status_in(
+                        &root,
+                        &MeetingStatus {
+                            last_error: Some(format!("{e:#}")),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        MeetingCommand::Stop => {
+            if let Some(m) = active_meeting.take() {
+                stop_meeting(m);
+            }
+        }
+        MeetingCommand::Transcribe { id } => {
+            if meeting_busy.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let engine = Arc::clone(engine);
+            let busy = Arc::clone(meeting_busy);
+            meetings::write_status_in(
+                &root,
+                &MeetingStatus {
+                    busy: Some(format!("Transcribing {id}")),
+                    ..Default::default()
+                },
+            );
+            std::thread::spawn(move || {
+                let dir = meetings::dir_in(&root).join(&id);
+                let wav = dir.join("audio.wav");
+                let err = match engine.transcribe_file(&wav) {
+                    Ok(text) => {
+                        let _ = std::fs::write(
+                            dir.join("transcript.txt"),
+                            format!("{}\n", text.trim()),
+                        );
+                        if let Ok(raw_m) = std::fs::read_to_string(dir.join("meta.json")) {
+                            if let Ok(mut meta) = serde_json::from_str::<MeetingMeta>(&raw_m) {
+                                meta.status = "Transcribed".into();
+                                let _ = meetings::save_meta(&dir, &meta);
+                            }
+                        }
+                        None
+                    }
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                busy.store(false, Ordering::Release);
+                meetings::write_status_in(
+                    &root,
+                    &MeetingStatus {
+                        last_error: err,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
+        MeetingCommand::Summarize { id } => {
+            if meeting_busy.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let engine = Arc::clone(engine);
+            let busy = Arc::clone(meeting_busy);
+            meetings::write_status_in(
+                &root,
+                &MeetingStatus {
+                    busy: Some(format!("Summarizing {id}")),
+                    ..Default::default()
+                },
+            );
+            std::thread::spawn(move || {
+                let dir = meetings::dir_in(&root).join(&id);
+                let err = match std::fs::read_to_string(dir.join("transcript.txt")) {
+                    Ok(transcript) => match engine.summarize_meeting(&transcript) {
+                        Ok(summary) => {
+                            let _ = std::fs::write(
+                                dir.join("summary.md"),
+                                format!("{}\n", summary.trim()),
+                            );
+                            if let Ok(raw_m) = std::fs::read_to_string(dir.join("meta.json")) {
+                                if let Ok(mut meta) = serde_json::from_str::<MeetingMeta>(&raw_m) {
+                                    meta.status = "Summarized".into();
+                                    let _ = meetings::save_meta(&dir, &meta);
+                                }
+                            }
+                            None
+                        }
+                        Err(e) => Some(format!("{e:#}")),
+                    },
+                    Err(e) => Some(format!("Read transcript: {e}")),
+                };
+                busy.store(false, Ordering::Release);
+                meetings::write_status_in(
+                    &root,
+                    &MeetingStatus {
+                        last_error: err,
+                        ..Default::default()
+                    },
+                );
+            });
+        }
     }
 }
 
