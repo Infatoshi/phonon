@@ -16,7 +16,9 @@ use eframe::egui;
 
 use crate::history::{self, Entry};
 use crate::meetings::{self, MeetingCommand, MeetingNote, MeetingStatus};
-use crate::settings::{self, BackgroundAudio, ClipboardAfterPaste, Settings};
+use crate::settings::{
+    self, BackgroundAudio, ClipboardAfterPaste, MeetingMode, MeetingRule, Settings,
+};
 use crate::{autostart, dictionary, manifest, mode, paths, polish, shortcut, single};
 
 pub const TITLE: &str = "Phonon";
@@ -664,6 +666,8 @@ struct App {
     sound_feedback: bool,
     target_snap: bool,
     background_audio: BackgroundAudio,
+    meeting_mode: MeetingMode,
+    meeting_rules: BTreeMap<String, MeetingRule>,
     writing_style: String,
     writing_modes_by_app: BTreeMap<String, String>,
     new_app_override: String,
@@ -745,6 +749,8 @@ impl App {
             sound_feedback: false,
             target_snap: true,
             background_audio: BackgroundAudio::Lower,
+            meeting_mode: MeetingMode::Rules,
+            meeting_rules: BTreeMap::new(),
             writing_style: "app".into(),
             writing_modes_by_app: BTreeMap::new(),
             new_app_override: String::new(),
@@ -1121,6 +1127,8 @@ impl App {
         self.sound_feedback = s.sound_feedback();
         self.target_snap = s.target_snap();
         self.background_audio = s.background_audio();
+        self.meeting_mode = s.meeting_mode();
+        self.meeting_rules = s.meeting_rules();
         self.writing_style = s.writing_style_choice().into();
         self.writing_modes_by_app = s.writing_modes_by_app();
         self.compute = s.compute();
@@ -1347,6 +1355,31 @@ impl App {
                 if picked != app.background_audio {
                     app.background_audio = picked;
                     app.save(settings::BACKGROUND_AUDIO, picked.name().into());
+                }
+            },
+            self,
+        );
+        row(
+            ui,
+            "Meeting detection",
+            "Automatically offer to record calls (Zoom, Meet, Teams, Slack, Discord) with mic + system audio.",
+            |ui, app: &mut Self| {
+                let mut picked = app.meeting_mode;
+                egui::ComboBox::from_id_salt("meeting_mode")
+                    .selected_text(app.meeting_mode.label())
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            MeetingMode::Rules,
+                            MeetingMode::EveryCall,
+                            MeetingMode::Off,
+                        ] {
+                            ui.selectable_value(&mut picked, m, m.label());
+                        }
+                    });
+                if picked != app.meeting_mode {
+                    app.meeting_mode = picked;
+                    app.save(settings::MEETING_MODE, picked.name().into());
                 }
             },
             self,
@@ -1720,8 +1753,10 @@ impl App {
                 } else if ui.button("Start Meeting Recording").clicked() {
                     match meetings::send_command_in(&self.root, &MeetingCommand::Start) {
                         Ok(()) => {
-                            self.message =
-                                Some(("Starting meeting recording on default mic…".into(), false));
+                            self.message = Some((
+                                "Starting meeting recording (mic + system audio)…".into(),
+                                false,
+                            ));
                         }
                         Err(e) => {
                             self.message = Some((format!("Could not start: {e:#}"), true));
@@ -1748,6 +1783,30 @@ impl App {
                     .color(ui.visuals().error_fg_color)
                     .small(),
             );
+        }
+        if !self.meeting_rules.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("App rules:").small().weak());
+                let rules: Vec<(String, MeetingRule)> = self
+                    .meeting_rules
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for (key, rule) in rules {
+                    let badge = match rule {
+                        MeetingRule::Always => "always",
+                        MeetingRule::Never => "never",
+                    };
+                    if ui
+                        .small_button(format!("{key}: {badge} ×"))
+                        .on_hover_text("Remove rule")
+                        .clicked()
+                    {
+                        let _ = settings::set_meeting_rule_in(&self.root, &key, None);
+                        self.reload_settings();
+                    }
+                }
+            });
         }
         ui.add_space(6.0);
 

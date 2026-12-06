@@ -357,6 +357,148 @@ impl Settings {
             .and_then(Value::as_str)
             .map(str::to_string)
     }
+
+    /// How incoming calls are handled on Linux/macOS parity (`rules`, `every_call`, `off`).
+    #[allow(dead_code)]
+    pub fn meeting_mode(&self) -> MeetingMode {
+        self.string(MEETING_MODE)
+            .and_then(MeetingMode::parse)
+            .unwrap_or(MeetingMode::Rules)
+    }
+
+    /// Per-app or per-site auto-record choices (`always` / `never`), keyed lowercased.
+    #[allow(dead_code)]
+    pub fn meeting_rules(&self) -> std::collections::BTreeMap<String, MeetingRule> {
+        let Some(obj) = self.map.get(MEETING_RULES).and_then(Value::as_object) else {
+            return std::collections::BTreeMap::new();
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for (raw_key, value) in obj {
+            let Some(rule) = value.as_str().and_then(MeetingRule::parse) else {
+                continue;
+            };
+            let key = raw_key.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                out.insert(key, rule);
+            }
+        }
+        out
+    }
+
+    /// Look up the saved rule for `key`, matching exact id or domain suffix (`sub.meet.google.com` -> `meet.google.com`).
+    #[allow(dead_code)]
+    pub fn meeting_rule_for(&self, key: &str) -> Option<MeetingRule> {
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        let rules = self.meeting_rules();
+        if let Some(exact) = rules.get(&key) {
+            return Some(*exact);
+        }
+        rules
+            .iter()
+            .filter(|(suffix, _)| suffix.contains('.') && key.ends_with(&format!(".{suffix}")))
+            .max_by_key(|(suffix, _)| suffix.len())
+            .map(|(_, rule)| *rule)
+    }
+}
+
+pub const MEETING_MODE: &str = "meeting_mode";
+pub const MEETING_RULES: &str = "meeting_rules";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum MeetingMode {
+    Rules,
+    EveryCall,
+    Off,
+}
+
+impl MeetingMode {
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rules => "rules",
+            Self::EveryCall => "every_call",
+            Self::Off => "off",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "Remember per app",
+            Self::EveryCall => "Ask every time",
+            Self::Off => "Don't detect calls",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "rules" | "remember" | "per_app" | "per-app" => Some(Self::Rules),
+            "every_call" | "every-call" | "ask" => Some(Self::EveryCall),
+            "off" | "disabled" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum MeetingRule {
+    Always,
+    Never,
+}
+
+impl MeetingRule {
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+/// Persist or remove a single per-app/per-site meeting rule in `settings.json`.
+#[allow(dead_code)]
+pub fn set_meeting_rule_in(root: &Path, key: &str, rule: Option<MeetingRule>) -> Result<()> {
+    let key = key.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Ok(());
+    }
+    let mut map = read_map(root);
+    let mut rules = map
+        .get(MEETING_RULES)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    match rule {
+        Some(r) => {
+            rules.insert(key, Value::String(r.name().to_string()));
+        }
+        None => {
+            rules.remove(&key);
+        }
+    }
+    map.insert(MEETING_RULES.to_string(), Value::Object(rules));
+    write_map(root, &map)
+}
+
+#[allow(dead_code)]
+pub fn set_meeting_rule(key: &str, rule: Option<MeetingRule>) -> Result<()> {
+    set_meeting_rule_in(&paths::data_root(), key, rule)
 }
 
 /// Change one key in the settings file at `root`, keeping every other key.
@@ -657,5 +799,35 @@ mod tests {
         }
         assert_eq!(shortcut_label("ctrl+shift+d"), "Ctrl+Shift+D");
         assert_eq!(shortcut_label("rihgtctrl"), "Right Ctrl");
+    }
+
+    #[test]
+    fn meeting_mode_and_rules_round_trip() {
+        let root = scratch("meeting-rules");
+        let s = Settings::load_in(&root);
+        assert_eq!(s.meeting_mode(), MeetingMode::Rules);
+        assert!(s.meeting_rules().is_empty());
+
+        set_in(&root, MEETING_MODE, MeetingMode::EveryCall.name().into()).unwrap();
+        assert_eq!(
+            Settings::load_in(&root).meeting_mode(),
+            MeetingMode::EveryCall
+        );
+        set_in(&root, MEETING_MODE, MeetingMode::Off.name().into()).unwrap();
+        assert_eq!(Settings::load_in(&root).meeting_mode(), MeetingMode::Off);
+
+        set_meeting_rule_in(&root, "Zoom", Some(MeetingRule::Always)).unwrap();
+        set_meeting_rule_in(&root, "meet.google.com", Some(MeetingRule::Never)).unwrap();
+        let s = Settings::load_in(&root);
+        assert_eq!(s.meeting_rule_for("zoom"), Some(MeetingRule::Always));
+        assert_eq!(
+            s.meeting_rule_for("app.meet.google.com"),
+            Some(MeetingRule::Never)
+        );
+        assert_eq!(s.meeting_rule_for("discord"), None);
+
+        set_meeting_rule_in(&root, "Zoom", None).unwrap();
+        assert_eq!(Settings::load_in(&root).meeting_rule_for("zoom"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

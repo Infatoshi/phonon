@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 use libloading::Library;
 
 use crate::indicator::{self, Look, Stage, BASE};
+use crate::lx::meeting_popup::{
+    self, MeetingPopupKind, MeetingUiAction, PopupButtonKind, PopupCardLayout,
+};
 use crate::settings::Settings;
 use crate::snap::{self, BeadFrame, RectF, ScreenRect};
 
@@ -205,7 +208,18 @@ pub fn clear_live_text() {
 }
 
 pub fn set_meeting_recording(recording: bool) {
+    meeting_popup::set_recording(recording);
     wake_with(|s| s.meeting_recording = recording);
+}
+
+pub fn show_meeting_popup(popup: MeetingPopupKind, ttl: Duration) {
+    meeting_popup::show_popup(popup, ttl);
+    wake_with(|_| {});
+}
+
+pub fn hide_meeting_popup() {
+    meeting_popup::hide_popup();
+    wake_with(|_| {});
 }
 
 pub fn show_snap_ring(rect: ScreenRect) {
@@ -262,6 +276,19 @@ pub fn live_card_window_rect(mon: PrimaryMonitor, card_h_px: i32) -> (i32, i32, 
     let x = mon.x + (mon.width - w) / 2;
     let y = (cap_y - gap - card_h_px).max(mon.y + 8);
     (x, y, w as u32, card_h_px.max(24) as u32)
+}
+
+/// Compute X11 window rectangle for the floating meeting card centered above the capsule.
+pub fn meeting_popup_window_rect(
+    mon: PrimaryMonitor,
+    card_w_px: i32,
+    card_h_px: i32,
+) -> (i32, i32, u32, u32) {
+    let (_, cap_y, _, _) = capsule_window_rect(mon);
+    let gap = (12.0 * mon.scale).round() as i32;
+    let x = mon.x + (mon.width - card_w_px) / 2;
+    let y = (cap_y - gap - card_h_px).max(mon.y + 8);
+    (x, y, card_w_px.max(24) as u32, card_h_px.max(24) as u32)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,11 +569,50 @@ struct X11Api {
         *mut c_int,
         *mut c_uint,
     ) -> c_int,
+    select_input: unsafe extern "C" fn(*mut c_void, c_ulong, c_long) -> c_int,
+    check_typed_window_event:
+        unsafe extern "C" fn(*mut c_void, c_ulong, c_int, *mut XEvent) -> c_int,
     xfixes_create_region:
-        Option<unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_ulong>,
+        Option<unsafe extern "C" fn(*mut c_void, *const XRectangle, c_int) -> c_ulong>,
     xfixes_set_window_shape_region:
         Option<unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_int, c_ulong)>,
     xfixes_destroy_region: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct XRectangle {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XButtonEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut c_void,
+    window: c_ulong,
+    root: c_ulong,
+    subwindow: c_ulong,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    button: c_uint,
+    same_screen: c_int,
+}
+
+#[repr(C)]
+union XEvent {
+    type_: c_int,
+    button: XButtonEvent,
+    _pad: [c_long; 24],
 }
 
 impl X11Api {
@@ -593,6 +659,8 @@ impl X11Api {
             change_property: sym!(x11, b"XChangeProperty\0", _),
             set_wm_hints: sym!(x11, b"XSetWMHints\0", _),
             query_pointer: sym!(x11, b"XQueryPointer\0", _),
+            select_input: sym!(x11, b"XSelectInput\0", _),
+            check_typed_window_event: sym!(x11, b"XCheckTypedWindowEvent\0", _),
             _x11: x11,
             _xfixes: xfixes,
             xfixes_create_region,
@@ -712,6 +780,7 @@ struct OverlaySurface {
     gc: *mut c_void,
     mapped: bool,
     rect: (i32, i32, u32, u32),
+    input_sig: Option<Vec<XRectangle>>,
 }
 
 impl OverlaySurface {
@@ -790,7 +859,46 @@ impl OverlaySurface {
             gc,
             mapped: false,
             rect,
+            input_sig: Some(Vec::new()),
         }
+    }
+
+    unsafe fn enable_clicks(&self, x11: &X11Api, dpy: *mut c_void) {
+        // ButtonPressMask = 1 << 2
+        (x11.select_input)(dpy, self.win, 1 << 2);
+    }
+
+    unsafe fn set_input_rects(&mut self, x11: &X11Api, dpy: *mut c_void, rects: &[XRectangle]) {
+        if self.input_sig.as_deref() == Some(rects) {
+            return;
+        }
+        if let (Some(cr), Some(set_sh), Some(des)) = (
+            x11.xfixes_create_region,
+            x11.xfixes_set_window_shape_region,
+            x11.xfixes_destroy_region,
+        ) {
+            let reg = if rects.is_empty() {
+                cr(dpy, ptr::null(), 0)
+            } else {
+                cr(dpy, rects.as_ptr(), rects.len() as c_int)
+            };
+            // ShapeInput = 2
+            set_sh(dpy, self.win, 2, 0, 0, reg);
+            des(dpy, reg);
+        }
+        self.input_sig = Some(rects.to_vec());
+    }
+
+    unsafe fn poll_left_clicks(&self, x11: &X11Api, dpy: *mut c_void) -> Vec<(i32, i32)> {
+        let mut clicks = Vec::new();
+        let mut ev: XEvent = std::mem::zeroed();
+        // ButtonPress = 4
+        while (x11.check_typed_window_event)(dpy, self.win, 4, &mut ev) != 0 {
+            if ev.type_ == 4 && ev.button.button == 1 {
+                clicks.push((ev.button.x, ev.button.y));
+            }
+        }
+        clicks
     }
 
     unsafe fn show(&mut self, x11: &X11Api, dpy: *mut c_void, rect: (i32, i32, u32, u32)) {
@@ -932,7 +1040,7 @@ fn draw_capsule_argb(
     let shadow_y = 1.0 * scale;
     let aa = 0.85 * scale.max(1.0);
 
-    let dot_r = 2.8 * scale;
+    let dot_r = 2.5 * scale;
     let dot_cx = if dictating {
         cx - w * 0.5 + 4.0 * scale + dot_r
     } else {
@@ -940,7 +1048,7 @@ fn draw_capsule_argb(
     };
     let dot_cy = cy;
     let dot_alpha = if meeting_recording {
-        (0.55 + 0.45 * (now_secs * std::f64::consts::TAU / 1.4).sin()) as f32
+        meeting_popup::record_light_opacity(now_secs) as f32
     } else {
         0.0
     };
@@ -1019,6 +1127,270 @@ fn draw_capsule_argb(
             }
         }
     }
+}
+
+/// Draw centered 22 pt macOS-matching `CapsuleStartButton` (`▶`) or `CapsuleStopButton` (`■`).
+fn draw_capsule_hover_button_argb(
+    buf: &mut [u8],
+    bw: u32,
+    bh: u32,
+    scale: f32,
+    meeting_recording: bool,
+) {
+    buf.fill(0);
+    let r = 11.0 * scale;
+    let cx = bw as f32 * 0.5;
+    let shadow_pad = CAPSULE_SHADOW_PAD_LOGICAL * scale;
+    let cy = bh as f32 - shadow_pad - r;
+    let aa = 0.85 * scale.max(1.0);
+
+    let (fill_r, fill_g, fill_b, fill_a) = if meeting_recording {
+        (0.784, 0.196, 0.122, 0.98) // #c8321f
+    } else {
+        (0.102, 0.071, 0.051, 0.96) // #1a120d
+    };
+
+    for py_i in 0..bh {
+        let py = py_i as f32 + 0.5;
+        for px_i in 0..bw {
+            let px = px_i as f32 + 0.5;
+            let dx = px - cx;
+            let dy = py - cy;
+            let dist = dx.hypot(dy) - r;
+            let cov = (0.5 - dist / aa).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+
+            let mut out_r = fill_r;
+            let mut out_g = fill_g;
+            let mut out_b = fill_b;
+            let out_a = fill_a * cov;
+
+            // Thin warm ring when hovering in idle start mode.
+            if !meeting_recording && dist > -1.3 * scale && dist < 0.0 {
+                let rim = ((dist + 1.3 * scale) / (1.3 * scale)).clamp(0.0, 1.0) * 0.75;
+                out_r = out_r * (1.0 - rim) + 0.35 * rim;
+                out_g = out_g * (1.0 - rim) + 0.20 * rim;
+                out_b = out_b * (1.0 - rim) + 0.12 * rim;
+            }
+
+            // Inner symbol: white rounded square when recording, right-pointing triangle when idle.
+            let icon_cov = if meeting_recording {
+                let hs = 3.5 * scale;
+                let corner = 1.2 * scale;
+                let idx = dx.abs() - (hs - corner);
+                let idy = dy.abs() - (hs - corner);
+                let sd = idx.max(0.0).hypot(idy.max(0.0)) + idx.max(idy).min(0.0) - corner;
+                (0.5 - sd / aa).clamp(0.0, 1.0)
+            } else {
+                // Play triangle shifted slightly right so optical center matches circle.
+                let tx = (dx - 0.8 * scale) / scale;
+                let ty = dy / scale;
+                if (-3.0..=4.2).contains(&tx) {
+                    let frac = (tx + 3.0) / 7.2;
+                    let half_h = (1.0 - frac) * 4.2;
+                    let d_edge = ty.abs() - half_h;
+                    let d_left = -tx - 3.0;
+                    let d_tri = d_edge.max(d_left);
+                    (0.5 - d_tri * scale / aa).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+
+            if icon_cov > 0.0 {
+                out_r = out_r * (1.0 - icon_cov) + 1.0 * icon_cov;
+                out_g = out_g * (1.0 - icon_cov) + 1.0 * icon_cov;
+                out_b = out_b * (1.0 - icon_cov) + 1.0 * icon_cov;
+            }
+
+            let idx = ((py_i * bw + px_i) * 4) as usize;
+            write_premul_bgra(buf, idx, out_r, out_g, out_b, out_a);
+        }
+    }
+}
+
+unsafe fn draw_pango_centered(
+    pc: &PangoCairoApi,
+    cr: *mut c_void,
+    text: &str,
+    font: &str,
+    rect: [f64; 4],
+    rgba: [f64; 4],
+) {
+    let Ok(c_text) = CString::new(text) else {
+        return;
+    };
+    let Ok(c_font) = CString::new(font) else {
+        return;
+    };
+    let layout = (pc.create_layout)(cr);
+    let fdesc = (pc.font_desc_from_string)(c_font.as_ptr());
+    (pc.layout_set_font_desc)(layout, fdesc);
+    (pc.font_desc_free)(fdesc);
+    (pc.layout_set_text)(layout, c_text.as_ptr(), -1);
+    let mut tw = 0;
+    let mut th = 0;
+    (pc.layout_get_pixel_size)(layout, &mut tw, &mut th);
+    let tx = rect[0] + (rect[2] - tw as f64) * 0.5;
+    let ty = rect[1] + (rect[3] - th as f64) * 0.5;
+    (pc.cairo_move_to)(cr, tx, ty);
+    (pc.cairo_set_source_rgba)(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
+    (pc.show_layout)(cr, layout);
+    (pc.object_unref)(layout);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_pango_line(
+    pc: &PangoCairoApi,
+    cr: *mut c_void,
+    text: &str,
+    font: &str,
+    x: f64,
+    y: f64,
+    max_w: f64,
+    rgba: [f64; 4],
+) {
+    let Ok(c_text) = CString::new(text) else {
+        return;
+    };
+    let Ok(c_font) = CString::new(font) else {
+        return;
+    };
+    let layout = (pc.create_layout)(cr);
+    let fdesc = (pc.font_desc_from_string)(c_font.as_ptr());
+    (pc.layout_set_font_desc)(layout, fdesc);
+    (pc.font_desc_free)(fdesc);
+    if max_w > 0.0 {
+        (pc.layout_set_width)(layout, (max_w * 1024.0) as c_int);
+        (pc.layout_set_wrap)(layout, 2);
+    }
+    (pc.layout_set_text)(layout, c_text.as_ptr(), -1);
+    (pc.cairo_move_to)(cr, x, y);
+    (pc.cairo_set_source_rgba)(cr, rgba[0], rgba[1], rgba[2], rgba[3]);
+    (pc.show_layout)(cr, layout);
+    (pc.object_unref)(layout);
+}
+
+fn draw_meeting_popup_argb(
+    pc: &PangoCairoApi,
+    layout: &PopupCardLayout,
+    scale: f32,
+    hover_btn: Option<u8>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let s = scale.max(1.0) as f64;
+    let w = (layout.width * s).round() as i32;
+    let h = (layout.height * s).round() as i32;
+    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    unsafe {
+        let surf = (pc.surface_create_for_data)(buf.as_mut_ptr(), 0, w, h, w * 4);
+        if surf.is_null() {
+            return None;
+        }
+        let cr = (pc.cairo_create)(surf);
+
+        let bg = meeting_popup::SURFACE_RGBA;
+        let border = if layout.saved_toast {
+            meeting_popup::SAVED_BORDER_RGBA
+        } else {
+            meeting_popup::BORDER_RGBA
+        };
+        draw_rounded_rect_cairo(
+            pc,
+            cr,
+            1.0,
+            1.0,
+            (w - 2) as f64,
+            (h - 2) as f64,
+            layout.corner_radius * s,
+        );
+        (pc.cairo_set_source_rgba)(cr, bg[0], bg[1], bg[2], bg[3]);
+        (pc.cairo_fill_preserve)(cr);
+        (pc.cairo_set_line_width)(cr, s.max(1.0));
+        (pc.cairo_set_source_rgba)(cr, border[0], border[1], border[2], border[3]);
+        (pc.cairo_stroke)(cr);
+
+        if layout.saved_toast {
+            let font = format!("Sans Medium {}px", (13.0 * s).round());
+            draw_pango_centered(
+                pc,
+                cr,
+                &layout.title,
+                &font,
+                [0.0, 0.0, w as f64, h as f64],
+                meeting_popup::SAVED_TEXT_RGBA,
+            );
+        } else {
+            let title_font = format!("Sans Medium {}px", (13.5 * s).round());
+            let sub_font = format!("Sans {}px", (11.5 * s).round());
+            let title_y = if layout.buttons.len() == 1 && layout.subtitle.is_none() {
+                15.0 * s
+            } else {
+                12.0 * s
+            };
+            let title_max_w = if layout.buttons.len() == 1 && layout.subtitle.is_none() {
+                (layout.width - 110.0).max(80.0) * s
+            } else {
+                (layout.width - 28.0) * s
+            };
+            draw_pango_line(
+                pc,
+                cr,
+                &layout.title,
+                &title_font,
+                14.0 * s,
+                title_y,
+                title_max_w,
+                [0.95, 0.92, 0.89, 1.0],
+            );
+            if let Some(sub) = &layout.subtitle {
+                draw_pango_line(
+                    pc,
+                    cr,
+                    sub,
+                    &sub_font,
+                    14.0 * s,
+                    30.0 * s,
+                    (layout.width - 28.0) * s,
+                    [0.64, 0.59, 0.55, 1.0],
+                );
+            }
+
+            let btn_font = format!("Sans Medium {}px", (12.5 * s).round());
+            for btn in &layout.buttons {
+                let hovered = hover_btn == Some(btn.id);
+                let fill = match (btn.kind, hovered) {
+                    (PopupButtonKind::PrimaryRecord, false) => meeting_popup::RECORD_RGBA,
+                    (PopupButtonKind::PrimaryRecord, true) => meeting_popup::RECORD_HOVER_RGBA,
+                    (PopupButtonKind::Ghost, false) => meeting_popup::GHOST_RGBA,
+                    (PopupButtonKind::Ghost, true) => meeting_popup::GHOST_HOVER_RGBA,
+                };
+                let fg = match btn.kind {
+                    PopupButtonKind::PrimaryRecord => [1.0, 1.0, 1.0, 1.0],
+                    PopupButtonKind::Ghost => meeting_popup::GHOST_TEXT_RGBA,
+                };
+                let [bx, by, bw_l, bh_l] = btn.rect;
+                draw_rounded_rect_cairo(pc, cr, bx * s, by * s, bw_l * s, bh_l * s, 9.0 * s);
+                (pc.cairo_set_source_rgba)(cr, fill[0], fill[1], fill[2], fill[3]);
+                (pc.cairo_fill)(cr);
+
+                draw_pango_centered(
+                    pc,
+                    cr,
+                    &btn.label,
+                    &btn_font,
+                    [bx * s, by * s, bw_l * s, bh_l * s],
+                    fg,
+                );
+            }
+        }
+
+        (pc.surface_flush)(surf);
+        (pc.cairo_destroy)(cr);
+        (pc.surface_destroy)(surf);
+    }
+    Some((w as u32, h as u32, buf))
 }
 
 unsafe fn draw_rounded_rect_cairo(
@@ -1429,6 +1801,12 @@ fn run_loop(hub: Arc<OverlayHub>) {
         unsafe { OverlaySurface::new(&x11, dpy, root, vinfo.visual, cmap, (0, 0, 120, 40)) };
     let mut snap_win =
         unsafe { OverlaySurface::new(&x11, dpy, root, vinfo.visual, cmap, (0, 0, 64, 64)) };
+    let mut popup_win =
+        unsafe { OverlaySurface::new(&x11, dpy, root, vinfo.visual, cmap, (0, 0, 160, 40)) };
+    unsafe {
+        capsule_win.enable_clicks(&x11, dpy);
+        popup_win.enable_clicks(&x11, dpy);
+    }
 
     let mut cap_buf = vec![0u8; (cap_rect.2 as usize) * (cap_rect.3 as usize) * 4];
     let mut spring = SizeSpring::new(40.0, 8.0);
@@ -1436,8 +1814,9 @@ fn run_loop(hub: Arc<OverlayHub>) {
     let mut smoother = indicator::Smoother::new();
     let mut was_listening = false;
     let mut last_tick = Instant::now();
-    let mut last_static_sig: Option<(bool, bool, i32, i32, i32)> = None;
+    let mut last_static_sig: Option<(bool, bool, bool, i32, i32, i32)> = None;
     let mut last_live_sig: Option<(String, bool, u8, i32)> = None;
+    let mut last_popup_sig: Option<(MeetingPopupKind, Option<u8>, i32)> = None;
     let started = Instant::now();
 
     loop {
@@ -1466,15 +1845,24 @@ fn run_loop(hub: Arc<OverlayHub>) {
         };
 
         let listening_now = snapshot.stage == Some(Stage::Listening);
+        let dictating_now = matches!(snapshot.stage, Some(Stage::Listening | Stage::Processing));
         let became_listening = listening_now && !was_listening;
         if became_listening {
             smoother = indicator::Smoother::new();
         }
         was_listening = listening_now;
 
+        let popup_state = meeting_popup::snapshot_state();
+        let popup_visible_now = !matches!(popup_state.popup, MeetingPopupKind::Hidden);
+        let ptr_now = if became_listening || last_mon_probe.elapsed() >= Duration::from_millis(120)
+        {
+            unsafe { query_pointer_pos(&x11, dpy, root) }
+        } else {
+            None
+        };
+
         if became_listening || last_mon_probe.elapsed() >= Duration::from_secs(3) {
-            let ptr_pos = unsafe { query_pointer_pos(&x11, dpy, root) };
-            mon = probe_monitor_at(ptr_pos);
+            mon = probe_monitor_at(ptr_now);
             last_mon_probe = now;
             let want_len = {
                 let r = capsule_window_rect(mon);
@@ -1484,6 +1872,30 @@ fn run_loop(hub: Arc<OverlayHub>) {
                 cap_buf.resize(want_len, 0);
             }
             last_static_sig = None;
+            last_popup_sig = None;
+        }
+
+        let cap_rect_now = capsule_window_rect(mon);
+        let shadow_pad = CAPSULE_SHADOW_PAD_LOGICAL * mon.scale;
+        let cap_center_x = cap_rect_now.0 as f32 + cap_rect_now.2 as f32 * 0.5;
+        let cap_center_y =
+            cap_rect_now.1 as f32 + cap_rect_now.3 as f32 - shadow_pad - 11.0 * mon.scale;
+        let hover_capsule = !dictating_now
+            && (snapshot.show_idle || snapshot.meeting_recording)
+            && ptr_now.is_some_and(|(px, py)| {
+                let dx = (px as f32 - cap_center_x).abs();
+                let dy = (py as f32 - cap_center_y).abs();
+                dx <= 26.0 * mon.scale && dy <= 16.0 * mon.scale
+            });
+
+        // Handle clicks on hovered capsule Start/Stop button.
+        let cap_clicks = unsafe { capsule_win.poll_left_clicks(&x11, dpy) };
+        if !cap_clicks.is_empty() && !dictating_now {
+            if snapshot.meeting_recording {
+                meeting_popup::push_action(MeetingUiAction::StopManual);
+            } else {
+                meeting_popup::push_action(MeetingUiAction::StartManual);
+            }
         }
 
         let smoothed_level = if listening_now {
@@ -1558,6 +1970,7 @@ fn run_loop(hub: Arc<OverlayHub>) {
             let rect = capsule_window_rect(mon);
             let static_sig = (
                 snapshot.meeting_recording,
+                hover_capsule,
                 snapshot.stage.is_none(),
                 (spring.w * 20.0) as i32,
                 rect.0,
@@ -1570,21 +1983,48 @@ fn run_loop(hub: Arc<OverlayHub>) {
             if need_redraw {
                 let dictating =
                     matches!(snapshot.stage, Some(Stage::Listening | Stage::Processing));
-                draw_capsule_argb(
-                    &mut cap_buf,
-                    rect.2,
-                    rect.3,
-                    mon.scale,
-                    spring.w,
-                    spring.h,
-                    look,
-                    glow_opacity,
-                    snapshot.meeting_recording,
-                    dictating,
-                    started.elapsed().as_secs_f64(),
-                );
+                if hover_capsule && !dictating {
+                    draw_capsule_hover_button_argb(
+                        &mut cap_buf,
+                        rect.2,
+                        rect.3,
+                        mon.scale,
+                        snapshot.meeting_recording,
+                    );
+                } else {
+                    draw_capsule_argb(
+                        &mut cap_buf,
+                        rect.2,
+                        rect.3,
+                        mon.scale,
+                        spring.w,
+                        spring.h,
+                        look,
+                        glow_opacity,
+                        snapshot.meeting_recording,
+                        dictating,
+                        started.elapsed().as_secs_f64(),
+                    );
+                }
                 apply_opacity(&mut cap_buf, opacity);
+                let input_rects = if hover_capsule && !dictating && opacity > 0.25 {
+                    let bw = rect.2 as f32;
+                    let bh = rect.3 as f32;
+                    let r = 13.0 * mon.scale;
+                    let sp = CAPSULE_SHADOW_PAD_LOGICAL * mon.scale;
+                    let cx = bw * 0.5;
+                    let cy = bh - sp - 11.0 * mon.scale;
+                    vec![XRectangle {
+                        x: (cx - r).round() as i16,
+                        y: (cy - r).round().max(0.0) as i16,
+                        width: (r * 2.0).round() as u16,
+                        height: (r * 2.0).round() as u16,
+                    }]
+                } else {
+                    Vec::new()
+                };
                 unsafe {
+                    capsule_win.set_input_rects(&x11, dpy, &input_rects);
                     capsule_win.show(&x11, dpy, rect);
                     capsule_win.blit_argb(&x11, dpy, vinfo.visual, rect.2, rect.3, &cap_buf);
                 }
@@ -1600,11 +2040,77 @@ fn run_loop(hub: Arc<OverlayHub>) {
             }
         } else {
             last_static_sig = None;
-            unsafe { capsule_win.hide(&x11, dpy) };
+            unsafe {
+                capsule_win.set_input_rects(&x11, dpy, &[]);
+                capsule_win.hide(&x11, dpy);
+            }
+        }
+
+        // Update Floating Meeting Popup Card
+        let live_visible = snapshot.live_enabled && !snapshot.live_text.is_empty();
+        if let Some(layout) = (!live_visible)
+            .then(|| meeting_popup::card_layout(&popup_state.popup))
+            .flatten()
+        {
+            let prect = meeting_popup_window_rect(
+                mon,
+                (layout.width * mon.scale as f64).round() as i32,
+                (layout.height * mon.scale as f64).round() as i32,
+            );
+            let clicks = unsafe { popup_win.poll_left_clicks(&x11, dpy) };
+            for (cx, cy) in clicks {
+                let lx = cx as f64 / mon.scale.max(1.0) as f64;
+                let ly = cy as f64 / mon.scale.max(1.0) as f64;
+                if let Some(hit_id) = meeting_popup::hit_test_button(&layout, lx, ly) {
+                    if let Some(action) = meeting_popup::action_for_hit(&popup_state.popup, hit_id)
+                    {
+                        meeting_popup::push_action(action);
+                        meeting_popup::hide_popup();
+                    }
+                }
+            }
+
+            let hover_btn = ptr_now.and_then(|(px, py)| {
+                let lx = (px - prect.0) as f64 / mon.scale.max(1.0) as f64;
+                let ly = (py - prect.1) as f64 / mon.scale.max(1.0) as f64;
+                meeting_popup::hit_test_button(&layout, lx, ly)
+            });
+
+            if let Some(pc) = pango_cairo.as_ref() {
+                let sig = (popup_state.popup.clone(), hover_btn, mon.width);
+                if last_popup_sig.as_ref() != Some(&sig) {
+                    if let Some((pw, ph, buf)) =
+                        draw_meeting_popup_argb(pc, &layout, mon.scale, hover_btn)
+                    {
+                        let btn_rects: Vec<XRectangle> = layout
+                            .buttons
+                            .iter()
+                            .map(|b| XRectangle {
+                                x: (b.rect[0] * mon.scale as f64).round() as i16,
+                                y: (b.rect[1] * mon.scale as f64).round() as i16,
+                                width: (b.rect[2] * mon.scale as f64).round() as u16,
+                                height: (b.rect[3] * mon.scale as f64).round() as u16,
+                            })
+                            .collect();
+                        unsafe {
+                            popup_win.set_input_rects(&x11, dpy, &btn_rects);
+                            popup_win.show(&x11, dpy, (prect.0, prect.1, pw, ph));
+                            popup_win.blit_argb(&x11, dpy, vinfo.visual, pw, ph, &buf);
+                        }
+                        last_popup_sig = Some(sig);
+                    }
+                }
+            }
+        } else {
+            let _ = unsafe { popup_win.poll_left_clicks(&x11, dpy) };
+            last_popup_sig = None;
+            unsafe {
+                popup_win.set_input_rects(&x11, dpy, &[]);
+                popup_win.hide(&x11, dpy);
+            }
         }
 
         // Update Live Streaming Card
-        let live_visible = snapshot.live_enabled && !snapshot.live_text.is_empty();
         if live_visible {
             if let Some(pc) = pango_cairo.as_ref() {
                 let dot_bucket = (smoothed_level * 12.0) as u8;
@@ -1664,14 +2170,17 @@ fn run_loop(hub: Arc<OverlayHub>) {
 
         unsafe { (x11.flush)(dpy) };
 
-        // Determine sleep duration: 60Hz while animating or settling spring, 5s parked at rest.
+        // Determine sleep duration: 60Hz while animating/hovering, 120ms for pointer hover watch.
         let active_anim = animating_capsule
+            || hover_capsule
             || fading
             || snapshot.snap_rect.is_some()
             || snapshot.live_clear_at.is_some()
             || !spring.settled(tw, th);
         let wait_dur = if active_anim {
             Duration::from_millis(16)
+        } else if snapshot.show_idle || popup_visible_now {
+            Duration::from_millis(120)
         } else {
             Duration::from_secs(5)
         };
@@ -1687,6 +2196,7 @@ fn run_loop(hub: Arc<OverlayHub>) {
         capsule_win.destroy(&x11, dpy);
         live_win.destroy(&x11, dpy);
         snap_win.destroy(&x11, dpy);
+        popup_win.destroy(&x11, dpy);
         (x11.free_colormap)(dpy, cmap);
         (x11.close_display)(dpy);
     }
@@ -1841,5 +2351,79 @@ DP-3 connected 3456x6144+0+0 left (normal left) 700mm x 400mm
         assert_eq!(tail_words_for_card(text, 100), text);
         let tailed = tail_words_for_card("alpha beta gamma delta epsilon", 15);
         assert!(tailed.starts_with("… "));
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_meeting_visuals_ppm() {
+        let out_dir = std::path::Path::new("/tmp/phonon_meeting_visuals");
+        let _ = std::fs::create_dir_all(out_dir);
+        let dump = |name: &str, w: u32, h: u32, bgra: &[u8]| {
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            for i in 0..(bgra.len() / 4) {
+                let b = bgra[i * 4] as f32 / 255.0;
+                let g = bgra[i * 4 + 1] as f32 / 255.0;
+                let r = bgra[i * 4 + 2] as f32 / 255.0;
+                let a = bgra[i * 4 + 3] as f32 / 255.0;
+                // Dark desktop wallpaper backdrop (#1a1c20)
+                let dr = ((r + 0.102 * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                let dg = ((g + 0.110 * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                let db = ((b + 0.125 * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                ppm.extend_from_slice(&[dr, dg, db]);
+            }
+            std::fs::write(out_dir.join(format!("{name}.ppm")), ppm).unwrap();
+        };
+
+        let mut buf = vec![0u8; 196 * 60 * 4];
+        draw_capsule_hover_button_argb(&mut buf, 196, 60, 2.0, false);
+        dump("hover_start", 196, 60, &buf);
+
+        draw_capsule_hover_button_argb(&mut buf, 196, 60, 2.0, true);
+        dump("hover_stop", 196, 60, &buf);
+
+        let look = Look {
+            half_width: 0.5,
+            heat: 0.0,
+            strength: 0.35,
+        };
+        draw_capsule_argb(
+            &mut buf, 196, 60, 2.0, 46.0, 12.0, look, 0.18, true, false, 0.0,
+        );
+        dump("capsule_recording", 196, 60, &buf);
+
+        let pc = unsafe { PangoCairoApi::load() }.expect("pango cairo available");
+        let cand = crate::lx::meeting_detect::MeetingCandidate {
+            meeting: "Google Meet".into(),
+            rule_key: "meet.google.com".into(),
+            app_id: "chrome".into(),
+            note_title: "Google Meet".into(),
+        };
+        for (name, kind, hover) in [
+            (
+                "ask_rule",
+                MeetingPopupKind::AskRule {
+                    candidate: cand.clone(),
+                },
+                Some(0),
+            ),
+            (
+                "ask_once",
+                MeetingPopupKind::AskOnce { candidate: cand },
+                Some(1),
+            ),
+            (
+                "undo",
+                MeetingPopupKind::Undo {
+                    text: "Will always record Google Meet calls".into(),
+                    rule_key: "meet.google.com".into(),
+                },
+                None,
+            ),
+            ("saved", MeetingPopupKind::Saved, None),
+        ] {
+            let layout = meeting_popup::card_layout(&kind).unwrap();
+            let (w, h, pixels) = draw_meeting_popup_argb(&pc, &layout, 2.0, hover).unwrap();
+            dump(name, w, h, &pixels);
+        }
     }
 }

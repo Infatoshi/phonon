@@ -12,13 +12,16 @@ pub mod gnome_ext;
 pub mod hook;
 pub mod inject;
 pub mod live;
+pub mod meeting_audio;
+pub mod meeting_detect;
+pub mod meeting_popup;
 pub mod overlay;
 pub mod snap;
 pub mod tray;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -36,6 +39,7 @@ use crate::pipeline::Engine;
 enum Event {
     Key(Action, u64),
     Menu(tray::Command),
+    Wake,
 }
 
 /// Set once the startup check passes; the key thread drops presses until then (as on Windows), so a
@@ -149,7 +153,12 @@ impl Dictation {
 struct ActiveMeeting {
     meta: MeetingMeta,
     dir: std::path::PathBuf,
-    recording: capture::Recording,
+    capture: meeting_audio::DualMeetingCapture,
+    auto_candidate: Option<meeting_detect::MeetingCandidate>,
+    entries: Arc<Mutex<Vec<meeting_audio::TranscriptEntry>>>,
+    pending_spans: Arc<Mutex<Vec<meeting_audio::AudioSpan>>>,
+    live_stop: Arc<AtomicBool>,
+    live_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 fn app() -> Result<()> {
@@ -161,6 +170,12 @@ fn app() -> Result<()> {
     let (events, inbox) = channel::<Event>();
     let (menu_tx, menu_rx) = channel::<tray::Command>();
     tray::create(menu_tx);
+    {
+        let events = events.clone();
+        meeting_popup::set_action_waker(move || {
+            let _ = events.send(Event::Wake);
+        });
+    }
     refresh_history();
     {
         let events = events.clone();
@@ -268,8 +283,13 @@ fn app() -> Result<()> {
     let mut recording: Option<Dictation> = None;
     let mut active_meeting: Option<ActiveMeeting> = None;
     let meeting_busy = Arc::new(AtomicBool::new(false));
+    let dictating_now = Arc::new(AtomicBool::new(false));
+    let mut detect_policy = meeting_detect::MeetingPromptPolicy::new();
     let mut live_enabled = crate::settings::Settings::load().live_text();
     let mut last_meeting_poll = Instant::now();
+    let mut last_detect_poll = Instant::now() - Duration::from_secs(3);
+    let mut last_span_poll = Instant::now();
+    let mut last_prompted_call: Option<String> = None;
     meetings::write_status_in(&paths::data_root(), &MeetingStatus::default());
 
     // The indicator's number for the dictation `recording` belongs to: every indicator call for it
@@ -331,7 +351,94 @@ fn app() -> Result<()> {
                 if recording.is_none() && last_meeting_poll.elapsed() >= IDLE_POLL {
                     last_meeting_poll = Instant::now();
                     if let Some(cmd) = meetings::take_command_in(&paths::data_root()) {
-                        handle_meeting_cmd(cmd, &engine, &mut active_meeting, &meeting_busy);
+                        handle_meeting_cmd(
+                            cmd,
+                            &engine,
+                            &mut active_meeting,
+                            &meeting_busy,
+                            &dictating_now,
+                            &mut detect_policy,
+                        );
+                    }
+                }
+                drain_meeting_ui_actions(
+                    &engine,
+                    &mut active_meeting,
+                    &meeting_busy,
+                    &dictating_now,
+                    &mut detect_policy,
+                    &mut last_prompted_call,
+                );
+                if recording.is_none() && last_detect_poll.elapsed() >= Duration::from_secs(3) {
+                    last_detect_poll = Instant::now();
+                    let snap = meeting_detect::live_audio_snapshot();
+                    let now_i = Instant::now();
+                    let stopped_auto = active_meeting
+                        .as_ref()
+                        .and_then(|m| m.auto_candidate.as_ref())
+                        .is_some_and(|cand| !detect_policy.still_in_call(cand, &snap, now_i));
+                    if stopped_auto {
+                        if let Some(done) = active_meeting.take() {
+                            stop_meeting(done, &engine, &meeting_busy, false);
+                        }
+                    } else if active_meeting.is_none() {
+                        let focused = meeting_detect::live_focused_context();
+                        if let Some(cand) = meeting_detect::detect_meeting(&snap, focused.as_ref())
+                        {
+                            let settings = crate::settings::Settings::load();
+                            let decision = detect_policy.decide(&cand, &settings, false, now_i);
+                            match decision {
+                                meeting_detect::MeetingDecision::RecordNow(c) => {
+                                    detect_policy.mark_accepted(&c, now_i);
+                                    start_meeting_recording(
+                                        &engine,
+                                        &mut active_meeting,
+                                        &dictating_now,
+                                        Some(c.note_title.clone()),
+                                        Some(c),
+                                    );
+                                    last_prompted_call = None;
+                                }
+                                meeting_detect::MeetingDecision::AskOnce(c) => {
+                                    let ck = meeting_detect::MeetingPromptPolicy::call_key(&c);
+                                    if last_prompted_call.as_deref() != Some(ck.as_str()) {
+                                        last_prompted_call = Some(ck);
+                                        overlay::show_meeting_popup(
+                                            meeting_popup::MeetingPopupKind::AskOnce {
+                                                candidate: c,
+                                            },
+                                            meeting_popup::QUESTION_TTL,
+                                        );
+                                    }
+                                }
+                                meeting_detect::MeetingDecision::AskRule(c) => {
+                                    let ck = meeting_detect::MeetingPromptPolicy::call_key(&c);
+                                    if last_prompted_call.as_deref() != Some(ck.as_str()) {
+                                        last_prompted_call = Some(ck);
+                                        overlay::show_meeting_popup(
+                                            meeting_popup::MeetingPopupKind::AskRule {
+                                                candidate: c,
+                                            },
+                                            meeting_popup::QUESTION_TTL,
+                                        );
+                                    }
+                                }
+                                meeting_detect::MeetingDecision::Ignore => {}
+                            }
+                        } else {
+                            last_prompted_call = None;
+                        }
+                    }
+                }
+                if recording.is_none() && last_span_poll.elapsed() >= Duration::from_secs(2) {
+                    if let Some(m) = active_meeting.as_mut() {
+                        last_span_poll = Instant::now();
+                        let ready = m.capture.take_ready_spans(false);
+                        if !ready.is_empty() {
+                            if let Ok(mut q) = m.pending_spans.lock() {
+                                q.extend(ready);
+                            }
+                        }
                     }
                 }
                 if let Some(d) = &mut recording {
@@ -357,6 +464,7 @@ fn app() -> Result<()> {
                                 autostop::SILENCE_AFTER_SPEECH_SECONDS
                             );
                             hook::reset_latch();
+                            dictating_now.store(false, Ordering::Release);
                             finish(&engine, recording.take(), lit, &idle);
                         }
                         Decision::Discard => {
@@ -365,6 +473,7 @@ fn app() -> Result<()> {
                                 autostop::NO_SPEECH_SECONDS
                             );
                             hook::reset_latch();
+                            dictating_now.store(false, Ordering::Release);
                             duck::set_active(false);
                             if let Some(r) = recording.take() {
                                 r.discard();
@@ -380,9 +489,19 @@ fn app() -> Result<()> {
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match event {
+            Event::Wake => {
+                drain_meeting_ui_actions(
+                    &engine,
+                    &mut active_meeting,
+                    &meeting_busy,
+                    &dictating_now,
+                    &mut detect_policy,
+                    &mut last_prompted_call,
+                );
+            }
             Event::Menu(tray::Command::Quit) => {
                 if let Some(m) = active_meeting.take() {
-                    stop_meeting(m);
+                    stop_meeting(m, &engine, &meeting_busy, false);
                 }
                 duck::restore_now();
                 snap::stop();
@@ -397,11 +516,13 @@ fn app() -> Result<()> {
             Event::Menu(tray::Command::Toggle) => {
                 hook::reset_latch();
                 if recording.is_some() {
+                    dictating_now.store(false, Ordering::Release);
                     finish(&engine, recording.take(), lit, &idle);
                 } else {
                     lit = crate::indicator::press();
                     overlay::clear_live_text();
                     recording = begin(&engine, lit, live_enabled);
+                    dictating_now.store(recording.is_some(), Ordering::Release);
                 }
             }
             Event::Menu(tray::Command::ToggleMeeting) => {
@@ -410,7 +531,14 @@ fn app() -> Result<()> {
                 } else {
                     MeetingCommand::Start
                 };
-                handle_meeting_cmd(cmd, &engine, &mut active_meeting, &meeting_busy);
+                handle_meeting_cmd(
+                    cmd,
+                    &engine,
+                    &mut active_meeting,
+                    &meeting_busy,
+                    &dictating_now,
+                    &mut detect_policy,
+                );
             }
             // The key thread lit this dictation at the press; the worker never lights it again, so
             // a Start that waited here behind a slow dictation, its key long up, stays processing.
@@ -420,11 +548,13 @@ fn app() -> Result<()> {
                 if recording.is_none() {
                     overlay::clear_live_text();
                     recording = begin(&engine, lit, live_enabled);
+                    dictating_now.store(recording.is_some(), Ordering::Release);
                 }
             }
             Event::Key(Action::Stop, dictation) => {
                 // with no recording (the microphone failed to open), the key's own dictation
                 let dictation = if recording.is_some() { lit } else { dictation };
+                dictating_now.store(false, Ordering::Release);
                 finish(&engine, recording.take(), dictation, &idle)
             }
             Event::Key(Action::None, _) => {}
@@ -702,24 +832,353 @@ fn keep_unpasted(text: &str, lit: u64) {
     }
 }
 
-fn stop_meeting(mut active: ActiveMeeting) {
+fn transcribe_meeting_span(
+    engine: &Engine,
+    span: &meeting_audio::AudioSpan,
+) -> Option<meeting_audio::TranscriptEntry> {
+    if !engine.resident() {
+        engine.prepare(None);
+    }
+    let rec = engine.recognizer_handle();
+    let res = rec.transcribe_samples(meeting_audio::SAMPLE_RATE as u32, &span.samples)?;
+    let text = match res {
+        Ok(t) => t.text.trim().to_string(),
+        Err(e) => {
+            eprintln!("phonon meeting span asr: {e:#}");
+            return None;
+        }
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(meeting_audio::TranscriptEntry {
+        offset_ms: span.start_ms(),
+        track: span.track,
+        text,
+    })
+}
+
+fn write_meeting_transcript(
+    dir: &std::path::Path,
+    root: &std::path::Path,
+    entries: &[meeting_audio::TranscriptEntry],
+) {
+    let text = meeting_audio::format_transcript(entries);
+    if text.is_empty() {
+        return;
+    }
+    let body = format!("{text}\n");
+    let _ = std::fs::write(dir.join("transcript.txt"), &body);
+    let _ = std::fs::write(meetings::dir_in(root).join("latest.txt"), &body);
+}
+
+fn start_meeting_recording(
+    engine: &Arc<Engine>,
+    active_meeting: &mut Option<ActiveMeeting>,
+    dictating_now: &Arc<AtomicBool>,
+    title: Option<String>,
+    auto_candidate: Option<meeting_detect::MeetingCandidate>,
+) {
+    if active_meeting.is_some() {
+        return;
+    }
     let root = paths::data_root();
-    let secs = active.recording.seconds();
-    overlay::set_meeting_recording(false);
-    tray::set_meeting_recording(false);
-    match active.recording.finish() {
-        Ok(_) => {
-            active.meta.duration_s = (secs * 100.0).round() / 100.0;
-            active.meta.status = "Recorded".into();
-            let _ = meetings::save_meta(&active.dir, &active.meta);
-            eprintln!("phonon: meeting recorded ({:.1} s)", secs);
+    let now = history::now_ms();
+    let title = title.unwrap_or_else(|| "Meeting Note".to_string());
+    let meta = match meetings::create_folder_in(&root, now, &title) {
+        Ok(m) => m,
+        Err(e) => {
+            meetings::write_status_in(
+                &root,
+                &MeetingStatus {
+                    last_error: Some(format!("{e:#}")),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+    };
+    let dir = meetings::dir_in(&root).join(&meta.id);
+    match meeting_audio::DualMeetingCapture::start(&dir) {
+        Ok(capture) => {
+            overlay::set_meeting_recording(true);
+            tray::set_meeting_recording(true);
+            meetings::write_status_in(
+                &root,
+                &MeetingStatus {
+                    recording: true,
+                    active_id: Some(meta.id.clone()),
+                    started_unix_ms: now,
+                    busy: None,
+                    last_error: None,
+                },
+            );
+
+            let pending_spans = Arc::new(Mutex::new(Vec::<meeting_audio::AudioSpan>::new()));
+            let entries = Arc::new(Mutex::new(Vec::<meeting_audio::TranscriptEntry>::new()));
+            let live_stop = Arc::new(AtomicBool::new(false));
+
+            let worker_engine = Arc::clone(engine);
+            let worker_dict = Arc::clone(dictating_now);
+            let worker_pending = Arc::clone(&pending_spans);
+            let worker_entries = Arc::clone(&entries);
+            let worker_stop = Arc::clone(&live_stop);
+            let worker_dir = dir.clone();
+            let worker_root = root.clone();
+            let live_worker = std::thread::spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    if worker_dict.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(80));
+                        continue;
+                    }
+                    let next_span = worker_pending
+                        .lock()
+                        .ok()
+                        .and_then(|mut q| (!q.is_empty()).then(|| q.remove(0)));
+                    if let Some(span) = next_span {
+                        if let Some(entry) = transcribe_meeting_span(&worker_engine, &span) {
+                            if let Ok(mut list) = worker_entries.lock() {
+                                list.push(entry);
+                                write_meeting_transcript(&worker_dir, &worker_root, &list);
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
+            });
+
+            *active_meeting = Some(ActiveMeeting {
+                meta,
+                dir,
+                capture,
+                auto_candidate,
+                entries,
+                pending_spans,
+                live_stop,
+                live_worker: Some(live_worker),
+            });
+            eprintln!("phonon: started dual-stream meeting recording");
         }
         Err(e) => {
-            active.meta.status = format!("Error: {e:#}");
-            let _ = meetings::save_meta(&active.dir, &active.meta);
+            let _ = meetings::delete_in(&root, &meta.id);
+            meetings::write_status_in(
+                &root,
+                &MeetingStatus {
+                    last_error: Some(format!("Mic/system capture error: {e:#}")),
+                    ..Default::default()
+                },
+            );
         }
     }
-    meetings::write_status_in(&root, &MeetingStatus::default());
+}
+
+fn stop_meeting(
+    mut active: ActiveMeeting,
+    engine: &Arc<Engine>,
+    meeting_busy: &Arc<AtomicBool>,
+    by_user: bool,
+) {
+    let root = paths::data_root();
+    overlay::set_meeting_recording(false);
+    tray::set_meeting_recording(false);
+    if by_user {
+        overlay::show_meeting_popup(
+            meeting_popup::MeetingPopupKind::Saved,
+            meeting_popup::SAVED_TTL,
+        );
+    } else {
+        overlay::hide_meeting_popup();
+    }
+
+    let engine = Arc::clone(engine);
+    let busy = Arc::clone(meeting_busy);
+    busy.store(true, Ordering::Release);
+    meetings::write_status_in(
+        &root,
+        &MeetingStatus {
+            recording: false,
+            active_id: Some(active.meta.id.clone()),
+            started_unix_ms: active.meta.created_unix_ms,
+            busy: Some("Finalizing transcript".into()),
+            last_error: None,
+        },
+    );
+
+    std::thread::spawn(move || {
+        active.live_stop.store(true, Ordering::Release);
+        if let Some(h) = active.live_worker.take() {
+            let _ = h.join();
+        }
+        let leftover: Vec<meeting_audio::AudioSpan> = active
+            .pending_spans
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+
+        let (final_spans, secs) = match active.capture.stop_and_mix() {
+            Ok((spans, mixed_wav)) => {
+                let pcm_len = meeting_audio::read_wav_pcm_slice(&mixed_wav, 0, None).len();
+                let secs = pcm_len as f64 / meeting_audio::SAMPLE_RATE as f64;
+                (spans, secs)
+            }
+            Err(e) => {
+                active.meta.status = format!("Error: {e:#}");
+                let _ = meetings::save_meta(&active.dir, &active.meta);
+                busy.store(false, Ordering::Release);
+                meetings::write_status_in(
+                    &root,
+                    &MeetingStatus {
+                        last_error: Some(format!("{e:#}")),
+                        ..Default::default()
+                    },
+                );
+                return;
+            }
+        };
+
+        let mut all_entries = active.entries.lock().map(|g| g.clone()).unwrap_or_default();
+        for span in leftover.into_iter().chain(final_spans) {
+            if let Some(entry) = transcribe_meeting_span(&engine, &span) {
+                all_entries.push(entry);
+            }
+        }
+        write_meeting_transcript(&active.dir, &root, &all_entries);
+        let full_transcript = meeting_audio::format_transcript(&all_entries);
+
+        active.meta.duration_s = (secs * 100.0).round() / 100.0;
+        active.meta.status = if full_transcript.trim().is_empty() {
+            "Recorded".into()
+        } else {
+            "Transcribed".into()
+        };
+        if !full_transcript.trim().is_empty() {
+            if let Ok(summary) = engine.summarize_meeting(&full_transcript) {
+                if !summary.trim().is_empty() {
+                    let _ = std::fs::write(
+                        active.dir.join("summary.md"),
+                        format!("{}\n", summary.trim()),
+                    );
+                    active.meta.status = "Summarized".into();
+                }
+            }
+        }
+        let _ = meetings::save_meta(&active.dir, &active.meta);
+        eprintln!(
+            "phonon: meeting finished ({:.1} s, {})",
+            secs, active.meta.status
+        );
+        busy.store(false, Ordering::Release);
+        meetings::write_status_in(&root, &MeetingStatus::default());
+    });
+}
+
+fn drain_meeting_ui_actions(
+    engine: &Arc<Engine>,
+    active_meeting: &mut Option<ActiveMeeting>,
+    meeting_busy: &Arc<AtomicBool>,
+    dictating_now: &Arc<AtomicBool>,
+    detect_policy: &mut meeting_detect::MeetingPromptPolicy,
+    last_prompted_call: &mut Option<String>,
+) {
+    let now = Instant::now();
+    for action in meeting_popup::drain_actions() {
+        match action {
+            meeting_popup::MeetingUiAction::StartManual => {
+                overlay::hide_meeting_popup();
+                start_meeting_recording(engine, active_meeting, dictating_now, None, None);
+            }
+            meeting_popup::MeetingUiAction::StopManual => {
+                if let Some(m) = active_meeting.take() {
+                    if let Some(cand) = m.auto_candidate.as_ref() {
+                        detect_policy.hold_off(cand, now);
+                    }
+                    stop_meeting(m, engine, meeting_busy, true);
+                }
+            }
+            meeting_popup::MeetingUiAction::AskOnceRecord(c) => {
+                detect_policy.mark_accepted(&c, now);
+                *last_prompted_call = None;
+                start_meeting_recording(
+                    engine,
+                    active_meeting,
+                    dictating_now,
+                    Some(c.note_title.clone()),
+                    Some(c),
+                );
+            }
+            meeting_popup::MeetingUiAction::AskOnceNotNow(c) => {
+                detect_policy.declined(&c.meeting, now);
+                *last_prompted_call = None;
+            }
+            meeting_popup::MeetingUiAction::AskRuleAlways(c) => {
+                let _ = crate::settings::set_meeting_rule(
+                    &c.rule_key,
+                    Some(crate::settings::MeetingRule::Always),
+                );
+                detect_policy.mark_accepted(&c, now);
+                *last_prompted_call = None;
+                start_meeting_recording(
+                    engine,
+                    active_meeting,
+                    dictating_now,
+                    Some(c.note_title.clone()),
+                    Some(c.clone()),
+                );
+                overlay::show_meeting_popup(
+                    meeting_popup::MeetingPopupKind::Undo {
+                        text: format!("Will always record {} calls", c.meeting),
+                        rule_key: c.rule_key,
+                    },
+                    meeting_popup::UNDO_TTL,
+                );
+            }
+            meeting_popup::MeetingUiAction::AskRuleOnce(c) => {
+                detect_policy.mark_accepted(&c, now);
+                *last_prompted_call = None;
+                start_meeting_recording(
+                    engine,
+                    active_meeting,
+                    dictating_now,
+                    Some(c.note_title.clone()),
+                    Some(c),
+                );
+            }
+            meeting_popup::MeetingUiAction::AskRuleNotNow(c) => {
+                detect_policy.declined(&c.meeting, now);
+                *last_prompted_call = None;
+            }
+            meeting_popup::MeetingUiAction::AskRuleNever(c) => {
+                let _ = crate::settings::set_meeting_rule(
+                    &c.rule_key,
+                    Some(crate::settings::MeetingRule::Never),
+                );
+                *last_prompted_call = None;
+                overlay::show_meeting_popup(
+                    meeting_popup::MeetingPopupKind::Undo {
+                        text: format!("Won't offer on {} calls", c.meeting),
+                        rule_key: c.rule_key,
+                    },
+                    meeting_popup::UNDO_TTL,
+                );
+            }
+            meeting_popup::MeetingUiAction::UndoRule(rule_key) => {
+                let _ = crate::settings::set_meeting_rule(&rule_key, None);
+                let matching = active_meeting
+                    .as_ref()
+                    .and_then(|m| m.auto_candidate.as_ref())
+                    .is_some_and(|c| c.rule_key == rule_key);
+                if matching {
+                    if let Some(done) = active_meeting.take() {
+                        if let Some(c) = done.auto_candidate.as_ref() {
+                            detect_policy.hold_off(c, now);
+                        }
+                        stop_meeting(done, engine, meeting_busy, false);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn handle_meeting_cmd(
@@ -727,66 +1186,20 @@ fn handle_meeting_cmd(
     engine: &Arc<Engine>,
     active_meeting: &mut Option<ActiveMeeting>,
     meeting_busy: &Arc<AtomicBool>,
+    dictating_now: &Arc<AtomicBool>,
+    detect_policy: &mut meeting_detect::MeetingPromptPolicy,
 ) {
     let root = paths::data_root();
     match cmd {
         MeetingCommand::Start => {
-            if active_meeting.is_some() {
-                return;
-            }
-            let now = history::now_ms();
-            let title = "Meeting Note".to_string();
-            match meetings::create_folder_in(&root, now, &title) {
-                Ok(meta) => {
-                    let dir = meetings::dir_in(&root).join(&meta.id);
-                    let wav = dir.join("audio.wav");
-                    match capture::start(&wav) {
-                        Ok(rec) => {
-                            overlay::set_meeting_recording(true);
-                            tray::set_meeting_recording(true);
-                            meetings::write_status_in(
-                                &root,
-                                &MeetingStatus {
-                                    recording: true,
-                                    active_id: Some(meta.id.clone()),
-                                    started_unix_ms: now,
-                                    busy: None,
-                                    last_error: None,
-                                },
-                            );
-                            *active_meeting = Some(ActiveMeeting {
-                                meta,
-                                dir,
-                                recording: rec,
-                            });
-                            eprintln!("phonon: started meeting recording");
-                        }
-                        Err(e) => {
-                            let _ = meetings::delete_in(&root, &meta.id);
-                            meetings::write_status_in(
-                                &root,
-                                &MeetingStatus {
-                                    last_error: Some(format!("Mic error: {e:#}")),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    meetings::write_status_in(
-                        &root,
-                        &MeetingStatus {
-                            last_error: Some(format!("{e:#}")),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
+            start_meeting_recording(engine, active_meeting, dictating_now, None, None);
         }
         MeetingCommand::Stop => {
             if let Some(m) = active_meeting.take() {
-                stop_meeting(m);
+                if let Some(cand) = m.auto_candidate.as_ref() {
+                    detect_policy.hold_off(cand, Instant::now());
+                }
+                stop_meeting(m, engine, meeting_busy, true);
             }
         }
         MeetingCommand::Transcribe { id } => {
