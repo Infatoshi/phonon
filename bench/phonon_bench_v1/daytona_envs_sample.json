@@ -1,0 +1,3540 @@
+{
+  "version": "phonon_bench_v1.daytona_envs.v1",
+  "generated_at": "2026-12-04T08:09:08+00:00",
+  "generator": "daytona_sessions.py",
+  "daytona": {
+    "sandbox_id": "sbx_Fk6VCSd89Gg7UioxS8sS37-us-east-ash-1",
+    "image": "daytona-base",
+    "region": "us-east-ash-1",
+    "toolchain": {
+      "git": "git version 2.45.2",
+      "python": "Python 3.12.16",
+      "pytest": "pytest 9.2.0",
+      "node": "v20.19.2",
+      "rustc": "rustc 1.85.1 (4eb161250 2025-03-15) (built from a source tarball)",
+      "os": "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\""
+    },
+    "exec_calls": 288,
+    "sdk": "daytona v2",
+    "cleanup": {
+      "ours_leftover": 0,
+      "total_before": 0,
+      "total_after": 0
+    }
+  },
+  "build_seconds": 43.5,
+  "templates": [
+    {
+      "env_id": "code_py_ratelimiter_pytest",
+      "domain": "code",
+      "app_category": "ide",
+      "app_name": "VS Code",
+      "window_title": "limiter.py - throttlekit - Visual Studio Code",
+      "on_screen_template": "$ git status\nOn branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n\tmodified:   throttlekit/limiter.py\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n\n$ git diff --stat\n throttlekit/limiter.py | 1 +\n 1 file changed, 1 insertion(+)\n\n{{INJECT}}\n$ python3 -m pytest -q -p no:cacheprovider 2>&1 | tail -n 32\nF.                                                                       [100%]\n=================================== FAILURES ===================================\n__________________________ test_burst_up_to_capacity ___________________________\n\n    def test_burst_up_to_capacity():\n        clock = FakeClock()\n        bucket = TokenBucket(capacity=5, refill_per_sec=1.0, clock=clock)\n        for _ in range(5):\n>           bucket.acquire()\n\ntests/test_limiter.py:17: \n_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ \n\nself = <throttlekit.limiter.TokenBucket object at 0x7ff24a17d370>, cost = 1\n\n    def acquire(self, cost: int = 1) -> None:\n        \"\"\"Take cost tokens or raise RateLimitExceeded.\"\"\"\n        self._refill()\n        if self._tokens < cost:\n>           raise RateLimitExceeded(f\"need {cost}, have {self._tokens:.2f}\")\nE           throttlekit.limiter.RateLimitExceeded: need 1, have 0.00\n\nthrottlekit/limiter.py:27: RateLimitExceeded\n=========================== short test summary info ============================\nFAILED tests/test_limiter.py::test_burst_up_to_capacity - throttlekit.limiter...\n1 failed, 1 passed in 0.01s",
+      "repo_files": [
+        "pyproject.toml",
+        "tests/test_limiter.py",
+        "throttlekit/__init__.py",
+        "throttlekit/limiter.py"
+      ],
+      "variable_names": [
+        "name",
+        "version",
+        "test_burst_up_to_capacity",
+        "test_refill_is_capped_at_capacity",
+        "FakeClock",
+        "clock",
+        "bucket",
+        "_refill",
+        "acquire",
+        "RateLimitExceeded",
+        "TokenBucket",
+        "now",
+        "elapsed"
+      ],
+      "distractor_pool": [
+        "Backpressure",
+        "bucket.acquire",
+        "burst_allowance",
+        "FakeClock",
+        "GCRA",
+        "LeakyBucket",
+        "limiter.py",
+        "monotonic_ns",
+        "python3",
+        "RateLimitExceeded",
+        "redis-cell",
+        "refill_per_sec",
+        "retry_after_ms",
+        "self._refill",
+        "self._tokens",
+        "SlidingWindowLog",
+        "test_burst_up_to_capacity",
+        "test_limiter.py",
+        "test_refill_is_capped_at_capacity",
+        "throttlekit.limiter",
+        "throttlekit.limiter.RateLimitExceeded",
+        "throttlekit.limiter.TokenBucket",
+        "token_refill_rate",
+        "TokenBucket",
+        "x-ratelimit-remaining"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Add token bucket limiter for the ingest gateway."
+        },
+        {
+          "kind": "end",
+          "text": "Token-bucket rate limiter used by the ingest gateway."
+        },
+        {
+          "kind": "end",
+          "text": "Take cost tokens or raise RateLimitExceeded."
+        },
+        {
+          "kind": "mid",
+          "text": "Add token bucket limiter"
+        },
+        {
+          "kind": "mid",
+          "text": "Token-bucket rate limiter used by the"
+        },
+        {
+          "kind": "mid",
+          "text": "Take cost tokens or raise"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/code_py_ratelimiter_pytest",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Add token bucket limiter for the ingest gateway.\"",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "python3 - <<'EOF'\nimport re,io\np='throttlekit/limiter.py'\ns=open(p).read()\ns=s.replace('    def acquire(self, cost: int = 1) -> None:','    def acquire(self, co",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.12
+          },
+          {
+            "cmd": "git status",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git diff --stat",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 -m pytest -q -p no:cacheprovider 2>&1 | tail -n 32",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.41
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -h '\"\"\"' -r throttlekit | tr -d '\"'",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/code_py_ratelimiter_pytest",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/code_py_ratelimiter_pytest",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.12
+          }
+        ],
+        "capture_sha256": "dd39fb81b0b11e19ce3fa2ec40c5ef4d42df464792365c3470c0cc02beb902ec"
+      }
+    },
+    {
+      "env_id": "code_rust_borrowck_router",
+      "domain": "code",
+      "app_category": "terminal",
+      "app_name": "Alacritty",
+      "window_title": "shard-router: rustc src/main.rs",
+      "on_screen_template": "$ rustc --edition 2021 -o /tmp/shard_router src/main.rs 2>&1 | head -n 30\nerror[E0499]: cannot borrow `router` as mutable more than once at a time\n  --> src/main.rs:24:18\n   |\n23 |     let first = router.route(42);\n   |                 ------ first mutable borrow occurs here\n24 |     let second = router.route(7);\n   |                  ^^^^^^ second mutable borrow occurs here\n25 |     println!(\"{first} {second}\");\n   |               ------- first borrow later used here\n\n{{INJECT}}\nerror: aborting due to 1 previous error\n\nFor more information about this error, try `rustc --explain E0499`.\n\n$ git status --short",
+      "repo_files": [
+        "Cargo.toml",
+        "NOTES.md",
+        "src/main.rs"
+      ],
+      "variable_names": [
+        "name",
+        "version",
+        "edition",
+        "route",
+        "main",
+        "ShardRouter",
+        "idx",
+        "router",
+        "first",
+        "second",
+        "shards",
+        "placement_cache"
+      ],
+      "distractor_pool": [
+        "Arc<Mutex",
+        "borrow_mut",
+        "consistent_hashing",
+        "DashMap",
+        "jump_consistent_hash",
+        "main.rs",
+        "NonLexicalLifetimes",
+        "PhantomData",
+        "placement_cache",
+        "RefCell",
+        "rendezvous_hash",
+        "router.route",
+        "shard_router",
+        "ShardRouter",
+        "tokio::sync"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Introduce ShardRouter with a memoized placement cache."
+        },
+        {
+          "kind": "end",
+          "text": "Placement must stay stable across restarts."
+        },
+        {
+          "kind": "end",
+          "text": "The cache is a stopgap until we persist placements in the control plane."
+        },
+        {
+          "kind": "end",
+          "text": "Do not clone the shard names on the hot path."
+        },
+        {
+          "kind": "mid",
+          "text": "Introduce ShardRouter with a memoized"
+        },
+        {
+          "kind": "mid",
+          "text": "Placement must stay stable"
+        },
+        {
+          "kind": "mid",
+          "text": "The cache is a stopgap"
+        },
+        {
+          "kind": "mid",
+          "text": "Do not clone"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/code_rust_borrowck_router",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Introduce ShardRouter with a memoized placement cache.\"",
+            "cwd": "/work/code_rust_borrowck_router",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "rustc --edition 2021 -o /tmp/shard_router src/main.rs 2>&1 | head -n 30",
+            "cwd": "/work/code_rust_borrowck_router",
+            "exit": 0,
+            "s": 0.09
+          },
+          {
+            "cmd": "git status --short",
+            "cwd": "/work/code_rust_borrowck_router",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/code_rust_borrowck_router",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat NOTES.md",
+            "cwd": "/work/code_rust_borrowck_router",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/code_rust_borrowck_router",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/code_rust_borrowck_router",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "74ee5c0c232d13b103961505a2faa15bea422475a440ca121348276e150ed483"
+      }
+    },
+    {
+      "env_id": "code_node_invoice_typeerror",
+      "domain": "code",
+      "app_category": "terminal",
+      "app_name": "iTerm2",
+      "window_title": "billing-svc — node --test",
+      "on_screen_template": "$ node --test 2>&1 | grep -v '^#' | head -n 34\nTAP version 13\nok 1 - applies percentage coupon to subtotal\n  ---\n  duration_ms: 0.855564\n  ...\nnot ok 2 - invoices without a coupon keep the full subtotal\n  ---\n  duration_ms: 0.19312\n  location: '/work/code_node_invoice_typeerror/test/invoice.test.js:12:1'\n  failureType: 'testCodeFailure'\n  error: \"Cannot read properties of undefined (reading 'percentOff')\"\n  code: 'ERR_TEST_FAILURE'\n  name: 'TypeError'\n  stack: |-\n    applyDiscount (/work/code_node_invoice_typeerror/src/invoice.js:10:44)\n    TestContext.<anonymous> (/work/code_node_invoice_typeerror/test/invoice.test.js:13:16)\n    Test.runInAsyncScope (node:async_hooks:206:9)\n    Test.run (node:internal/test_runner/test:796:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:526:18)\n    Test.postRun (node:internal/test_runner/test:889:19)\n    Test.run (node:internal/test_runner/test:835:12)\n    async Test.processPendingSubtests (node:internal/test_runner/test:526:7)\n  ...\nok 3 - formats cents as currency\n  ---\n  duration_ms: 8.128719\n  ...\n1..3\n{{INJECT}}",
+      "repo_files": [
+        "package.json",
+        "src/invoice.js",
+        "test/invoice.test.js"
+      ],
+      "variable_names": [
+        "name",
+        "version",
+        "scripts",
+        "test",
+        "subtotalCents",
+        "applyDiscount",
+        "formatCurrency",
+        "subtotal",
+        "assert",
+        "invoice"
+      ],
+      "distractor_pool": [
+        "applyDiscount",
+        "async_hooks",
+        "BigInt",
+        "code_node_invoice_typeerror",
+        "duration_ms",
+        "ERR_TEST_FAILURE",
+        "failureType",
+        "formatCurrency",
+        "idempotencyKey",
+        "Intl.PluralRules",
+        "invoice.js",
+        "invoice.test.js",
+        "jest.mock",
+        "lineItemId",
+        "percentOff",
+        "prorationBehavior",
+        "StripeCheckout",
+        "subtotalCents",
+        "TAP",
+        "taxRateId",
+        "Test.postRun",
+        "Test.processPendingSubtests",
+        "Test.run",
+        "Test.runInAsyncScope",
+        "test_runner",
+        "testCodeFailure",
+        "TestContext",
+        "TypeError",
+        "vitest",
+        "webhookSecret"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Add coupon support to invoice totals."
+        },
+        {
+          "kind": "end",
+          "text": "Applies a percentage coupon to the subtotal and rounds half-up to whole cents."
+        },
+        {
+          "kind": "mid",
+          "text": "Add coupon support to invoice"
+        },
+        {
+          "kind": "mid",
+          "text": "Applies a percentage coupon to the subtotal and rounds"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/code_node_invoice_typeerror",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Add coupon support to invoice totals.\"",
+            "cwd": "/work/code_node_invoice_typeerror",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "node --test 2>&1 | grep -v '^#' | head -n 34",
+            "cwd": "/work/code_node_invoice_typeerror",
+            "exit": 0,
+            "s": 0.22
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/code_node_invoice_typeerror",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -h '//' src/invoice.js | sed 's|// ||'",
+            "cwd": "/work/code_node_invoice_typeerror",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/code_node_invoice_typeerror",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/code_node_invoice_typeerror",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.12
+          }
+        ],
+        "capture_sha256": "533f40e1b7abc2798a07cb036fb038de28cf98691414c315803a1b94ba636ee2"
+      }
+    },
+    {
+      "env_id": "code_git_merge_conflict",
+      "domain": "code",
+      "app_category": "terminal",
+      "app_name": "Ghostty",
+      "window_title": "ingest-worker (main|MERGING)",
+      "on_screen_template": "$ cat /tmp/merge.log\nAuto-merging ingest/config.py\nCONFLICT (content): Merge conflict in ingest/config.py\nAutomatic merge failed; fix conflicts and then commit the result.\n\n$ git status\nOn branch main\nYou have unmerged paths.\n  (fix conflicts and run \"git commit\")\n  (use \"git merge --abort\" to abort the merge)\n\n{{INJECT}}\nUnmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n\tboth modified:   ingest/config.py\n\nno changes added to commit (use \"git add\" and/or \"git commit -a\")\n\n$ cat ingest/config.py\nRETRY_POLICY = {\n<<<<<<< HEAD\n    \"max_attempts\": 3,\n    \"jitter\": \"full\",\n=======\n    \"max_attempts\": 6,\n    \"retry_budget_ratio\": 0.1,\n>>>>>>> feature/retry-budget\n    \"base_delay_ms\": 250,\n}\nBATCH_SIZE = 500",
+      "repo_files": [
+        "README.md",
+        "ingest/config.py"
+      ],
+      "variable_names": [
+        "RETRY_POLICY",
+        "BATCH_SIZE",
+        "max_attempts",
+        "jitter",
+        "retry_budget_ratio",
+        "base_delay_ms"
+      ],
+      "distractor_pool": [
+        "Auto-merging",
+        "base_delay_ms",
+        "BATCH_SIZE",
+        "cherry-pick",
+        "circuit_breaker",
+        "config.py",
+        "CONFLICT",
+        "dead_letter_queue",
+        "DLQ",
+        "exponential_backoff",
+        "git rerere",
+        "max_attempts",
+        "max_inflight",
+        "merge.log",
+        "ours/theirs",
+        "rebase --onto",
+        "retry-budget",
+        "retry_budget_ratio",
+        "RETRY_POLICY",
+        "Unmerged",
+        "visibility_timeout"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Add a retry budget so retries cannot exceed ten percent of traffic."
+        },
+        {
+          "kind": "end",
+          "text": "Use full jitter and fewer attempts after the queue backlog incident."
+        },
+        {
+          "kind": "end",
+          "text": "Initial ingest worker config."
+        },
+        {
+          "kind": "end",
+          "text": "Ingest worker that drains the events queue into the warehouse."
+        },
+        {
+          "kind": "end",
+          "text": "Retries are bounded so a poison message cannot stall the partition."
+        },
+        {
+          "kind": "mid",
+          "text": "Add a retry budget so retries cannot exceed ten percent of"
+        },
+        {
+          "kind": "mid",
+          "text": "Use full jitter and fewer attempts after"
+        },
+        {
+          "kind": "mid",
+          "text": "Ingest worker that drains the events"
+        },
+        {
+          "kind": "mid",
+          "text": "Retries are bounded so a poison"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/code_git_merge_conflict",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Initial ingest worker config.\"",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git checkout -qb feature/retry-budget\npython3 - <<'EOF'\np = 'ingest/config.py'\ns = open(p).read().replace('\"max_attempts\": 4,', '\"max_attempts\": 6,\\n    \"retry_",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "git checkout -q main\npython3 - <<'EOF'\np = 'ingest/config.py'\ns = open(p).read().replace('\"max_attempts\": 4,', '\"max_attempts\": 3,\\n    \"jitter\": \"full\",')\nopen",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git merge feature/retry-budget >/tmp/merge.log 2>&1 || true",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat /tmp/merge.log",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git status",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat ingest/config.py",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --all --format=%B",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat README.md",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/code_git_merge_conflict",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/code_git_merge_conflict",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "d1a26467e7b686e8bb5c51fe3065089ca84f37260e519e8de50970f8cd23078e"
+      }
+    },
+    {
+      "env_id": "code_pr_review_diff",
+      "domain": "code",
+      "app_category": "browser",
+      "app_name": "GitHub",
+      "window_title": "Pull request #482: Cache feature flags per request · flagd-proxy",
+      "on_screen_template": "$ git log --oneline --all\n5a804e3 Initial flag evaluation.\n041152d Cache parsed flags and add a default for unknown flags.\n\n$ git diff main...perf/request-scoped-flags\ndiff --git a/flagd_proxy/flags.py b/flagd_proxy/flags.py\nindex 2dd5e93..5870203 100644\n--- a/flagd_proxy/flags.py\n+++ b/flagd_proxy/flags.py\n@@ -1,11 +1,15 @@\n import json\n+from functools import lru_cache\n \n \n{{INJECT}}\n+@lru_cache(maxsize=1)\n def load_flags(path):\n     with open(path) as f:\n         return json.load(f)\n \n \n-def is_enabled(flags, name, tenant_id):\n-    flag = flags.get(name, {})\n-    return tenant_id in flag.get(\"tenants\", [])\n+def is_enabled(flags, name, tenant_id, default=False):\n+    flag = flags.get(name)\n+    if flag is None:\n+        return default\n+    return tenant_id in set(flag.get(\"tenants\", ()))\n\n$ cat REVIEW.md\nlru_cache on load_flags means a flag flip never reaches a running pod, which breaks the kill switch.\nCan we key the cache on the file mtime instead, or scope it to the request?\nBuilding a set on every call is slower than the list scan for the typical three tenants.\nThe default argument is a nice touch, but please document it in the README.",
+      "repo_files": [
+        "REVIEW.md",
+        "flagd_proxy/flags.py"
+      ],
+      "variable_names": [
+        "load_flags",
+        "is_enabled",
+        "flag"
+      ],
+      "distractor_pool": [
+        "cachetools.TTLCache",
+        "CODEOWNERS",
+        "etag",
+        "flag.get",
+        "flagd_proxy",
+        "flags.get",
+        "flags.py",
+        "inotify",
+        "is_enabled",
+        "json.load",
+        "kill_switch",
+        "LaunchDarkly",
+        "load_flags",
+        "lru_cache",
+        "nit:",
+        "OpenFeature",
+        "request-scoped-flags",
+        "REVIEW.md",
+        "squash-merge",
+        "stale_while_revalidate",
+        "tenant_id"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "lru_cache on load_flags means a flag flip never reaches a running pod, which breaks the kill switch."
+        },
+        {
+          "kind": "end",
+          "text": "Can we key the cache on the file mtime instead, or scope it to the request?"
+        },
+        {
+          "kind": "end",
+          "text": "Building a set on every call is slower than the list scan for the typical three tenants."
+        },
+        {
+          "kind": "end",
+          "text": "The default argument is a nice touch, but please document it in the README."
+        },
+        {
+          "kind": "end",
+          "text": "Cache parsed flags and add a default for unknown flags."
+        },
+        {
+          "kind": "mid",
+          "text": "lru_cache on load_flags means a flag flip never reaches a running pod,"
+        },
+        {
+          "kind": "mid",
+          "text": "Can we key the cache on the file"
+        },
+        {
+          "kind": "mid",
+          "text": "Building a set on every call is slower than the list scan for the"
+        },
+        {
+          "kind": "mid",
+          "text": "The default argument is"
+        },
+        {
+          "kind": "mid",
+          "text": "Cache parsed flags and"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/code_pr_review_diff",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Initial flag evaluation.\"",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git checkout -qb perf/request-scoped-flags && cat > flagd_proxy/flags.py <<'EOF'\nimport json\nfrom functools import lru_cache\n\n\n@lru_cache(maxsize=1)\ndef load_fl",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat > REVIEW.md <<'EOF'\nlru_cache on load_flags means a flag flip never reaches a running pod, which breaks the kill switch.\nCan we key the cache on the file mt",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --oneline --all",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git diff main...perf/request-scoped-flags",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat REVIEW.md",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "cat REVIEW.md",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --all --format=%B",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/code_pr_review_diff",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/code_pr_review_diff",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "ed5e9546f5c766e91b5c31fab60c4b15dd55901809423835382ede5d73d38cee"
+      }
+    },
+    {
+      "env_id": "code_py_asyncio_traceback",
+      "domain": "code",
+      "app_category": "terminal",
+      "app_name": "WezTerm",
+      "window_title": "python sync_worker.py — catalog-sync",
+      "on_screen_template": "$ python3 sync_worker.py 2>&1 | tail -n 30\n\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/work/code_py_asyncio_traceback/sync_worker.py\", line 15, in sync_catalog\n    await asyncio.wait_for(fetch_page(\"c_000193\", latency_s=0.5), timeout=deadline_s)\n  File \"/usr/local/lib/python3.12/asyncio/tasks.py\", line 519, in wait_for\n    async with timeouts.timeout(timeout):\n               ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/timeouts.py\", line 115, in __aexit__\n    raise TimeoutError from exc_val\nTimeoutError\n\n{{INJECT}}\nThe above exception was the direct cause of the following exception:\n\nTraceback (most recent call last):\n  File \"/work/code_py_asyncio_traceback/sync_worker.py\", line 21, in <module>\n    asyncio.run(sync_catalog())\n  File \"/usr/local/lib/python3.12/asyncio/runners.py\", line 195, in run\n    return runner.run(main)\n           ^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.12/asyncio/base_events.py\", line 691, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/work/code_py_asyncio_traceback/sync_worker.py\", line 17, in sync_catalog\n    raise UpstreamUnavailable(\"catalog upstream exceeded 50ms deadline at cursor c_000193\") from exc\nUpstreamUnavailable: catalog upstream exceeded 50ms deadline at cursor c_000193",
+      "repo_files": [
+        "sync_worker.py"
+      ],
+      "variable_names": [
+        "fetch_page",
+        "sync_catalog",
+        "UpstreamUnavailable",
+        "try",
+        "cursor",
+        "items"
+      ],
+      "distractor_pool": [
+        "aiohttp.ClientSession",
+        "anyio",
+        "asyncio.run",
+        "asyncio.timeout",
+        "asyncio.wait_for",
+        "backoff.on_exception",
+        "base_events.py",
+        "c_000193",
+        "cancel_scope",
+        "code_py_asyncio_traceback",
+        "contextvars",
+        "deadline_s",
+        "exc_val",
+        "ExceptionGroup",
+        "fetch_page",
+        "future.result",
+        "latency_s",
+        "python3",
+        "python3.12",
+        "run_in_executor",
+        "run_until_complete",
+        "runner.run",
+        "runners.py",
+        "self._loop.run_until_complete",
+        "sync_catalog",
+        "sync_worker.py",
+        "TaskGroup",
+        "tasks.py",
+        "TimeoutError",
+        "timeouts.py",
+        "timeouts.timeout",
+        "UpstreamUnavailable",
+        "uvloop",
+        "wait_for"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Add catalog sync worker with a hard upstream deadline."
+        },
+        {
+          "kind": "end",
+          "text": "Raised when the catalog upstream does not answer within the deadline."
+        },
+        {
+          "kind": "mid",
+          "text": "Add catalog sync worker with a hard"
+        },
+        {
+          "kind": "mid",
+          "text": "Raised when the catalog upstream does not"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/code_py_asyncio_traceback",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Add catalog sync worker with a hard upstream deadline.\"",
+            "cwd": "/work/code_py_asyncio_traceback",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 sync_worker.py 2>&1 | tail -n 30",
+            "cwd": "/work/code_py_asyncio_traceback",
+            "exit": 0,
+            "s": 0.29
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/code_py_asyncio_traceback",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -h 'Raised' sync_worker.py | sed 's/^ *\"*//; s/\"*$//'",
+            "cwd": "/work/code_py_asyncio_traceback",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/code_py_asyncio_traceback",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/code_py_asyncio_traceback",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.13
+          }
+        ],
+        "capture_sha256": "808fc406722f56fda45e70c37756aaf7618964f034d2a90ef078a5ba22a830ca"
+      }
+    },
+    {
+      "env_id": "tech_ml_training_collate",
+      "domain": "technical",
+      "app_category": "terminal",
+      "app_name": "tmux",
+      "window_title": "train: python train.py --config configs/sft_small.json",
+      "on_screen_template": "$ cat configs/sft_small.json\n{\n  \"model\": \"tiny-decoder-110m\",\n  \"seq_len\": 512,\n  \"micro_batch\": 8,\n  \"grad_accum\": 4,\n  \"lr\": 0.0003,\n  \"warmup_steps\": 200,\n  \"weight_decay\": 0.1,\n  \"eval_every\": 5\n}\n\n{{INJECT}}\n$ python3 train.py --config configs/sft_small.json 2>&1 | tail -n 20\nstep    1 | loss 10.0264 | grad_norm 1.623 | lr 3.00e-06 | tok/s 41633\nstep    2 | loss 9.2794 | grad_norm 1.444 | lr 4.50e-06 | tok/s 40492\nstep    3 | loss 8.6164 | grad_norm 1.158 | lr 6.00e-06 | tok/s 41339\nstep    4 | loss 7.9847 | grad_norm 0.984 | lr 7.50e-06 | tok/s 41156\nstep    5 | loss 7.3828 | grad_norm 0.835 | lr 9.00e-06 | tok/s 41169\nstep    5 | running eval on val/shard-0007 ...\nTraceback (most recent call last):\n  File \"/work/tech_ml_training_collate/train.py\", line 28, in <module>\n    collate(batch)\n  File \"/work/tech_ml_training_collate/train.py\", line 14, in collate\n    raise ValueError(\nValueError: collate: expected input_ids of length 512, got 384 (batch 3, sample 'shard-0007:121'); was packing disabled for this shard?",
+      "repo_files": [
+        "NOTES.md",
+        "configs/sft_small.json",
+        "train.py"
+      ],
+      "variable_names": [
+        "lr_at",
+        "collate",
+        "cfg",
+        "rng",
+        "loss",
+        "grad_norm",
+        "batch",
+        "input_ids",
+        "model",
+        "seq_len",
+        "micro_batch",
+        "grad_accum",
+        "warmup_steps",
+        "weight_decay",
+        "eval_every"
+      ],
+      "distractor_pool": [
+        "AdamW",
+        "bf16",
+        "cosine_schedule",
+        "DataCollatorWithPadding",
+        "e-06",
+        "eval_every",
+        "flash_attn",
+        "FSDP",
+        "grad_accum",
+        "grad_norm",
+        "gradient_checkpointing",
+        "input_ids",
+        "loss_spike",
+        "lr_at",
+        "micro_batch",
+        "NCCL_TIMEOUT",
+        "python3",
+        "seq_len",
+        "sft_small.json",
+        "shard-0007",
+        "tech_ml_training_collate",
+        "tiny-decoder-110m",
+        "torch.compile",
+        "train.py",
+        "ValueError",
+        "wandb.log",
+        "warmup_steps",
+        "weight_decay",
+        "ZeRO-3"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "The packing flag was turned off for the eval shards last week."
+        },
+        {
+          "kind": "end",
+          "text": "Training loss looks healthy, so the bug is only in the eval path."
+        },
+        {
+          "kind": "end",
+          "text": "Next step is to re-pack shard 7 and rerun the eval."
+        },
+        {
+          "kind": "end",
+          "text": "Small SFT config with warmup and eval every five steps."
+        },
+        {
+          "kind": "mid",
+          "text": "The packing flag"
+        },
+        {
+          "kind": "mid",
+          "text": "Training loss looks healthy,"
+        },
+        {
+          "kind": "mid",
+          "text": "Next step is to"
+        },
+        {
+          "kind": "mid",
+          "text": "Small SFT config with warmup and"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/tech_ml_training_collate",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Small SFT config with warmup and eval every five steps.\"",
+            "cwd": "/work/tech_ml_training_collate",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "cat configs/sft_small.json",
+            "cwd": "/work/tech_ml_training_collate",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 train.py --config configs/sft_small.json 2>&1 | tail -n 20",
+            "cwd": "/work/tech_ml_training_collate",
+            "exit": 0,
+            "s": 0.11
+          },
+          {
+            "cmd": "cat NOTES.md",
+            "cwd": "/work/tech_ml_training_collate",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/tech_ml_training_collate",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/tech_ml_training_collate",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/tech_ml_training_collate",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "b2dca52f85a5984e1a941364f724d1353ab1b883cbef4c60841629a3a1f3d8be"
+      }
+    },
+    {
+      "env_id": "tech_sqlite_query_plan",
+      "domain": "technical",
+      "app_category": "terminal",
+      "app_name": "Warp",
+      "window_title": "analytics-db — python explain.py",
+      "on_screen_template": "$ python3 explain.py 2>&1\n-- before index\n    SCAN events\n    USE TEMP B-TREE FOR GROUP BY\n    rows=[('click', 24), ('purchase', 35), ('view', 26)]  1.56 ms\n-- after idx_events_tenant_created\n    SEARCH events USING INDEX idx_events_tenant_created (tenant_id=? AND created_at>?)\n    USE TEMP B-TREE FOR GROUP BY\n    rows=[('click', 24), ('purchase', 35), ('view', 26)]  0.04 ms\n\n{{INJECT}}\n$ git status --short",
+      "repo_files": [
+        "MIGRATION.md",
+        "explain.py"
+      ],
+      "variable_names": [
+        "show",
+        "rng",
+        "plan",
+        "events",
+        "idx_events_tenant_created"
+      ],
+      "distractor_pool": [
+        "B-TREE",
+        "BRIN",
+        "covering_index",
+        "created_at",
+        "EXPLAIN ANALYZE BUFFERS",
+        "explain.py",
+        "GROUP",
+        "HypoPG",
+        "idx_events_tenant_created",
+        "INDEX",
+        "materialized view",
+        "partial index",
+        "pg_stat_statements",
+        "python3",
+        "SCAN",
+        "SEARCH",
+        "seq_scan",
+        "TEMP",
+        "tenant_id",
+        "VACUUM ANALYZE",
+        "work_mem"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "We add a composite index on tenant and creation time."
+        },
+        {
+          "kind": "end",
+          "text": "The dashboard query scans the whole events table today."
+        },
+        {
+          "kind": "end",
+          "text": "After the index lands, the query should search the index instead of scanning."
+        },
+        {
+          "kind": "end",
+          "text": "Add explain script for the tenant dashboard query."
+        },
+        {
+          "kind": "mid",
+          "text": "We add a composite index on tenant and"
+        },
+        {
+          "kind": "mid",
+          "text": "The dashboard query scans the"
+        },
+        {
+          "kind": "mid",
+          "text": "After the index lands, the query should search"
+        },
+        {
+          "kind": "mid",
+          "text": "Add explain script for the tenant dashboard"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/tech_sqlite_query_plan",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Add explain script for the tenant dashboard query.\"",
+            "cwd": "/work/tech_sqlite_query_plan",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "python3 explain.py 2>&1",
+            "cwd": "/work/tech_sqlite_query_plan",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "git status --short",
+            "cwd": "/work/tech_sqlite_query_plan",
+            "exit": 0,
+            "s": 0.06
+          },
+          {
+            "cmd": "cat MIGRATION.md",
+            "cwd": "/work/tech_sqlite_query_plan",
+            "exit": 0,
+            "s": 0.06
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/tech_sqlite_query_plan",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/tech_sqlite_query_plan",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/tech_sqlite_query_plan",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "46a49d5db3a115dc11d0246fc84114f75f539191ef6a5ebc95cca0dba783cb10"
+      }
+    },
+    {
+      "env_id": "tech_latency_log_triage",
+      "domain": "technical",
+      "app_category": "terminal",
+      "app_name": "Kitty",
+      "window_title": "edge-gw: access.log triage",
+      "on_screen_template": "$ awk '{print $2}' access.log | sort | uniq -c | sort -rn\n   1025 /healthz\n   1000 /v1/search\n    994 /v1/checkout\n    981 /v1/cart\n\n{{INJECT}}\n$ grep -c ' 503 ' access.log\n45\n\n$ for r in /v1/checkout /v1/search; do printf '%s p99=' $r; grep \" $r \" access.log | awk '{gsub(\"ms\",\"\",$4); print $4}' | sort -n | awk '{a[NR]=$1} END {print a[int(NR*0.99)] \"ms\"}'; done\n/v1/checkout p99=432.3ms\n/v1/search p99=99.5ms\n\n$ grep ' 503 ' access.log | awk '{print $5}' | sort | uniq -c\n      9 upstream=pool-1\n      9 upstream=pool-2\n     11 upstream=pool-3\n     16 upstream=pool-4",
+      "repo_files": [
+        "TRIAGE.md",
+        "access.log",
+        "gen_log.py"
+      ],
+      "variable_names": [
+        "rng",
+        "routes",
+        "lat"
+      ],
+      "distractor_pool": [
+        "access.log",
+        "canary",
+        "connection_draining",
+        "Envoy",
+        "Grafana",
+        "HPA",
+        "keepalive_timeout",
+        "Loki",
+        "outlier_detection",
+        "p999",
+        "PagerDuty",
+        "pool-1",
+        "pool-2",
+        "pool-3",
+        "pool-4",
+        "SLO burn rate",
+        "upstream_rq_timeout"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Checkout latency jumped after the 17:25 deploy."
+        },
+        {
+          "kind": "end",
+          "text": "Errors are concentrated on a single upstream pool, so start by draining it."
+        },
+        {
+          "kind": "end",
+          "text": "Roll back if p99 stays above one second for ten minutes."
+        },
+        {
+          "kind": "mid",
+          "text": "Checkout latency jumped after"
+        },
+        {
+          "kind": "mid",
+          "text": "Errors are concentrated on a single"
+        },
+        {
+          "kind": "mid",
+          "text": "Roll back if p99 stays"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/tech_latency_log_triage",
+        "commands": [
+          {
+            "cmd": "python3 gen_log.py",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.09
+          },
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Add log generator and triage notes.\"",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "awk '{print $2}' access.log | sort | uniq -c | sort -rn",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -c ' 503 ' access.log",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "for r in /v1/checkout /v1/search; do printf '%s p99=' $r; grep \" $r \" access.log | awk '{gsub(\"ms\",\"\",$4); print $4}' | sort -n | awk '{a[NR]=$1} END {print a[i",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep ' 503 ' access.log | awk '{print $5}' | sort | uniq -c",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat TRIAGE.md",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/tech_latency_log_triage",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/tech_latency_log_triage",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "1a9a918b6f14390640ac0eb7e427e4803a31411b2ce93fd459338cc604fea36c"
+      }
+    },
+    {
+      "env_id": "tech_rust_ringbuffer_bench",
+      "domain": "technical",
+      "app_category": "terminal",
+      "app_name": "Alacritty",
+      "window_title": "ringbuf-bench: ./bench",
+      "on_screen_template": "$ rustc --version\nrustc 1.85.1 (4eb161250 2025-03-15) (built from a source tarball)\n\n{{INJECT}}\n$ ./bench\ncapacity=    1024  pushes=50000000  1485.9 Mpush/s  checksum=49998976\ncapacity=   65536  pushes=50000000  1483.4 Mpush/s  checksum=49934464\ncapacity= 1048576  pushes=50000000  1430.5 Mpush/s  checksum=48951424\n\n$ ls -la bench\n-rwxr-xr-x 1 root root 11419000 Dec  4 08:08 bench",
+      "repo_files": [
+        "PERF.md",
+        "bench",
+        "bench.rs"
+      ],
+      "variable_names": [
+        "with_capacity",
+        "push",
+        "main",
+        "RingBuffer",
+        "mask",
+        "idx"
+      ],
+      "distractor_pool": [
+        "AtomicUsize",
+        "CachePadded",
+        "criterion",
+        "crossbeam::ArrayQueue",
+        "false_sharing",
+        "hugepages",
+        "LLC-load-misses",
+        "Mpush",
+        "perf stat",
+        "prefetch",
+        "RingBuffer",
+        "rwxr-xr-x",
+        "SeqCst",
+        "SPSC",
+        "with_capacity"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Masking with a power of two keeps the hot loop branch-light."
+        },
+        {
+          "kind": "end",
+          "text": "The large capacity spills out of L2, so expect a drop there."
+        },
+        {
+          "kind": "end",
+          "text": "Compare against the crossbeam queue before we switch."
+        },
+        {
+          "kind": "mid",
+          "text": "Masking with a power of two keeps the"
+        },
+        {
+          "kind": "mid",
+          "text": "The large capacity spills out of L2,"
+        },
+        {
+          "kind": "mid",
+          "text": "Compare against the"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/tech_rust_ringbuffer_bench",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Ring buffer microbenchmark.\"",
+            "cwd": "/work/tech_rust_ringbuffer_bench",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "rustc -O -o bench bench.rs",
+            "cwd": "/work/tech_rust_ringbuffer_bench",
+            "exit": 0,
+            "s": 0.24
+          },
+          {
+            "cmd": "rustc --version",
+            "cwd": "/work/tech_rust_ringbuffer_bench",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "./bench",
+            "cwd": "/work/tech_rust_ringbuffer_bench",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "ls -la bench",
+            "cwd": "/work/tech_rust_ringbuffer_bench",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat PERF.md",
+            "cwd": "/work/tech_rust_ringbuffer_bench",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/tech_rust_ringbuffer_bench",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/tech_rust_ringbuffer_bench",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "2e343b74de4d06ce084a3636f8199d87b6c184d83be866a7cd9ca53f89372c3b"
+      }
+    },
+    {
+      "env_id": "ai_prompt_eval_harness",
+      "domain": "ai_prompt",
+      "app_category": "ide",
+      "app_name": "Cursor",
+      "window_title": "system.md — support-summarizer — Cursor",
+      "on_screen_template": "$ cat prompts/system.md\nYou are a support-ticket summarizer.\nReturn exactly three bullet points: the customer's problem, what was tried, and the next action.\nNever include the customer's email address or order number.\nIf the ticket is not in English, summarize in English and note the original language.\n\n{{INJECT}}\n$ python3 evals/run.py\nt01  FAIL  violations=['55120']\nt02  FAIL  violations=['Spanish']\nt03  FAIL  violations=['help@example.test']\nt04  PASS  \n\n1/4 passed  (prompt=prompts/system.md, model=fake_model)",
+      "repo_files": [
+        "evals/cases.jsonl",
+        "evals/run.py",
+        "prompts/system.md"
+      ],
+      "variable_names": [
+        "fake_model",
+        "out",
+        "cases",
+        "fails",
+        "bad"
+      ],
+      "distractor_pool": [
+        "chain_of_thought",
+        "English",
+        "example.test",
+        "fake_model",
+        "few-shot",
+        "golden_set",
+        "JSON mode",
+        "LLM-as-judge",
+        "max_tokens",
+        "PII_redaction",
+        "python3",
+        "rubric_grader",
+        "run.py",
+        "Spanish",
+        "stop_sequences",
+        "structured_output",
+        "support-ticket",
+        "system.md",
+        "temperature=0"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "You are a support-ticket summarizer."
+        },
+        {
+          "kind": "end",
+          "text": "Return exactly three bullet points: the customer's problem, what was tried, and the next action."
+        },
+        {
+          "kind": "end",
+          "text": "Never include the customer's email address or order number."
+        },
+        {
+          "kind": "end",
+          "text": "If the ticket is not in English, summarize in English and note the original language."
+        },
+        {
+          "kind": "mid",
+          "text": "You are a support-ticket"
+        },
+        {
+          "kind": "mid",
+          "text": "Return exactly three bullet points: the customer's problem, what was tried, and the next"
+        },
+        {
+          "kind": "mid",
+          "text": "Never include the customer's email address or"
+        },
+        {
+          "kind": "mid",
+          "text": "If the ticket is"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/ai_prompt_eval_harness",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Support summarizer prompt and eval cases.\"",
+            "cwd": "/work/ai_prompt_eval_harness",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat prompts/system.md",
+            "cwd": "/work/ai_prompt_eval_harness",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 evals/run.py",
+            "cwd": "/work/ai_prompt_eval_harness",
+            "exit": 0,
+            "s": 0.11
+          },
+          {
+            "cmd": "cat prompts/system.md",
+            "cwd": "/work/ai_prompt_eval_harness",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/ai_prompt_eval_harness",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/ai_prompt_eval_harness",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "fdc41dfc39b5ced59ac6f564215e1ddf3c75feddf06fd92f7ff4621201df9619"
+      }
+    },
+    {
+      "env_id": "ai_prompt_tool_schema",
+      "domain": "ai_prompt",
+      "app_category": "ide",
+      "app_name": "Zed",
+      "window_title": "tools.json — calendar-agent",
+      "on_screen_template": "$ python3 validate.py\nfind_free_slots          params=['attendees', 'window_days']  ok\ncreate_calendar_hold     params=['slot_start', 'title']  ERROR required but not in properties: ['duration_minutes']\n\n{{INJECT}}\n$ git status\nOn branch main\nnothing to commit, working tree clean",
+      "repo_files": [
+        "AGENT.md",
+        "tools.json",
+        "validate.py"
+      ],
+      "variable_names": [
+        "tools",
+        "name",
+        "description",
+        "parameters",
+        "type",
+        "properties",
+        "attendees",
+        "window_days",
+        "required",
+        "slot_start",
+        "title",
+        "spec",
+        "props",
+        "missing",
+        "status"
+      ],
+      "distractor_pool": [
+        "additionalProperties",
+        "create_calendar_hold",
+        "duration_minutes",
+        "enum",
+        "find_free_slots",
+        "function_calling",
+        "input_schema",
+        "jsonschema.validate",
+        "MCP server",
+        "parallel_tool_calls",
+        "pydantic.BaseModel",
+        "python3",
+        "slot_start",
+        "tool_choice",
+        "tool_use_id",
+        "validate.py",
+        "window_days"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "The agent books meetings on behalf of the team."
+        },
+        {
+          "kind": "end",
+          "text": "It should always propose slots before placing a hold."
+        },
+        {
+          "kind": "end",
+          "text": "Holds expire after one day unless someone confirms them."
+        },
+        {
+          "kind": "mid",
+          "text": "The agent books meetings on behalf"
+        },
+        {
+          "kind": "mid",
+          "text": "It should always propose slots before placing a"
+        },
+        {
+          "kind": "mid",
+          "text": "Holds expire after one day unless someone confirms"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/ai_prompt_tool_schema",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Calendar agent tool definitions.\"",
+            "cwd": "/work/ai_prompt_tool_schema",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 validate.py",
+            "cwd": "/work/ai_prompt_tool_schema",
+            "exit": 0,
+            "s": 0.11
+          },
+          {
+            "cmd": "git status",
+            "cwd": "/work/ai_prompt_tool_schema",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat AGENT.md",
+            "cwd": "/work/ai_prompt_tool_schema",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/ai_prompt_tool_schema",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/ai_prompt_tool_schema",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "00157c946a712ab205dd55f741f7a86df40accf67ca13fcd7103b2a143c0a292"
+      }
+    },
+    {
+      "env_id": "ai_prompt_prompt_iteration",
+      "domain": "ai_prompt",
+      "app_category": "terminal",
+      "app_name": "Ghostty",
+      "window_title": "prompt-lab: git diff --word-diff",
+      "on_screen_template": "$ git log --oneline\n826e680 Tighten the release notes prompt after reviewer feedback.\n72aac89 Release notes prompt v1.\n\n{{INJECT}}\n$ git diff --word-diff HEAD~1 HEAD\ndiff --git a/prompts/release_notes.md b/prompts/release_notes.md\nindex 32cf06c..5797e01 100644\n--- a/prompts/release_notes.md\n+++ b/prompts/release_notes.md\n@@ -1,3 +1,4 @@\nWrite release notes for the [-changes-]{+merged pull requests+} below.\nUse a [-friendly tone.-]{+plain, direct tone and avoid marketing language.+}\nGroup changes [-by feature.-]{+under Added, Changed, and Fixed.+}\n{+Skip internal refactors unless they change behavior.+}",
+      "repo_files": [
+        "prompts/release_notes.md"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "A/B eval",
+        "ablation",
+        "conventional commits",
+        "instruction_hierarchy",
+        "Keep a Changelog",
+        "prompt_caching",
+        "prompt_version",
+        "regression suite",
+        "release_notes.md",
+        "semver",
+        "system_prompt",
+        "word-diff"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Write release notes for the merged pull requests below."
+        },
+        {
+          "kind": "end",
+          "text": "Use a plain, direct tone and avoid marketing language."
+        },
+        {
+          "kind": "end",
+          "text": "Group changes under Added, Changed, and Fixed."
+        },
+        {
+          "kind": "end",
+          "text": "Skip internal refactors unless they change behavior."
+        },
+        {
+          "kind": "end",
+          "text": "Tighten the release notes prompt after reviewer feedback."
+        },
+        {
+          "kind": "end",
+          "text": "Release notes prompt v1."
+        },
+        {
+          "kind": "mid",
+          "text": "Write release notes for"
+        },
+        {
+          "kind": "mid",
+          "text": "Use a plain,"
+        },
+        {
+          "kind": "mid",
+          "text": "Group changes under Added,"
+        },
+        {
+          "kind": "mid",
+          "text": "Skip internal refactors unless they change"
+        },
+        {
+          "kind": "mid",
+          "text": "Tighten the release notes prompt after reviewer"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/ai_prompt_prompt_iteration",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Release notes prompt v1.\"",
+            "cwd": "/work/ai_prompt_prompt_iteration",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "cat > prompts/release_notes.md <<'EOF'\nWrite release notes for the merged pull requests below.\nUse a plain, direct tone and avoid marketing language.\nGroup chan",
+            "cwd": "/work/ai_prompt_prompt_iteration",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --oneline",
+            "cwd": "/work/ai_prompt_prompt_iteration",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git diff --word-diff HEAD~1 HEAD",
+            "cwd": "/work/ai_prompt_prompt_iteration",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat prompts/release_notes.md",
+            "cwd": "/work/ai_prompt_prompt_iteration",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/ai_prompt_prompt_iteration",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/ai_prompt_prompt_iteration",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/ai_prompt_prompt_iteration",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "ffce1189ccbd03b997cff2167476e08ad7dfa42ed7a35e273cfbb461eb8e6982"
+      }
+    },
+    {
+      "env_id": "chat_incident_channel",
+      "domain": "work_chat",
+      "app_category": "chat",
+      "app_name": "Slack",
+      "window_title": "#inc-2291-checkout-latency | Nimbus Retail",
+      "on_screen_template": "# #inc-2291-checkout-latency  |  SEV2: checkout p99 above 4s since 17:25\n\n[17:31] lena.ortiz: Declaring SEV2. Checkout p99 is above four seconds and the error rate is climbing.\n    -> [17:33] dev.kapoor: Errors are all from upstream pool 3, the other pools look fine.\n    -> [17:35] lena.ortiz: Can you drain pool 3 and watch the dashboard for five minutes?\n{{INJECT}}\n[17:41] dev.kapoor: Pool 3 drained. p99 is back under one second, but we still have retries queued.\n    :eyes: 2\n[17:44] sam.whitfield: The 17:25 deploy bumped the connection pool size, I think that is the trigger.\n[17:52] lena.ortiz: Rolling back the deploy now. I will post a summary in the postmortem doc.\n    :white_check_mark: 3",
+      "repo_files": [
+        "export.json",
+        "view.txt"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "blameless",
+        "dev.kapoor",
+        "error budget",
+        "inc-2291-checkout-latency",
+        "incident commander",
+        "lena.ortiz",
+        "mitigated",
+        "on-call handoff",
+        "Opsgenie",
+        "postmortem",
+        "runbook",
+        "sam.whitfield",
+        "SEV1",
+        "SEV2",
+        "statuspage",
+        "war room",
+        "white_check_mark"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Checkout p99 is above four seconds and the error rate is climbing."
+        },
+        {
+          "kind": "end",
+          "text": "Errors are all from upstream pool 3, the other pools look fine."
+        },
+        {
+          "kind": "end",
+          "text": "Can you drain pool 3 and watch the dashboard for five minutes?"
+        },
+        {
+          "kind": "end",
+          "text": "p99 is back under one second, but we still have retries queued."
+        },
+        {
+          "kind": "end",
+          "text": "The 17:25 deploy bumped the connection pool size, I think that is the trigger."
+        },
+        {
+          "kind": "end",
+          "text": "Rolling back the deploy now."
+        },
+        {
+          "kind": "mid",
+          "text": "Checkout p99 is"
+        },
+        {
+          "kind": "mid",
+          "text": "Errors are all from upstream pool 3,"
+        },
+        {
+          "kind": "mid",
+          "text": "Can you drain pool 3 and watch the dashboard for five"
+        },
+        {
+          "kind": "mid",
+          "text": "p99 is back under"
+        },
+        {
+          "kind": "mid",
+          "text": "The 17:25 deploy bumped the connection pool size,"
+        },
+        {
+          "kind": "mid",
+          "text": "Rolling back the"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/chat_incident_channel",
+        "commands": [
+          {
+            "cmd": "python3 /work/_tools/render.py chat export.json > view.txt",
+            "cwd": "/work/chat_incident_channel",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"incident export\"",
+            "cwd": "/work/chat_incident_channel",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat view.txt",
+            "cwd": "/work/chat_incident_channel",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py chat-prose export.json",
+            "cwd": "/work/chat_incident_channel",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/chat_incident_channel",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/chat_incident_channel",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "51d057fee750e9f09ac85bf345703d7fa10fea8d57c99df26cfa6abbe949f348"
+      }
+    },
+    {
+      "env_id": "chat_standup_thread",
+      "domain": "work_chat",
+      "app_category": "chat",
+      "app_name": "Slack",
+      "window_title": "#team-ingest | Nimbus Retail",
+      "on_screen_template": "# #team-ingest  |  Async standup, post by 10am\n\n{{INJECT}}\n[09:12] priya.n: Yesterday I finished the schema migration for the events table. Today I am pairing on the backfill.\n    :tada: 2\n[09:20] marco.b: Still blocked on the warehouse credentials, can someone with admin access rotate them?\n    -> [09:24] lena.ortiz: I can do it after the platform sync, should be done by noon.\n[09:31] jun.park: Shipping the dedupe fix today. The flaky test was a timezone bug, not a race.\n[09:40] priya.n: Reminder that the backfill will slow the replica for about an hour.",
+      "repo_files": [
+        "export.json",
+        "view.txt"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "blocked on",
+        "carryover",
+        "design review",
+        "huddle",
+        "Jira",
+        "jun.park",
+        "lena.ortiz",
+        "Linear",
+        "marco.b",
+        "OKR",
+        "priya.n",
+        "retro",
+        "sprint planning",
+        "story points",
+        "team-ingest",
+        "WIP limit"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Yesterday I finished the schema migration for the events table."
+        },
+        {
+          "kind": "end",
+          "text": "Today I am pairing on the backfill."
+        },
+        {
+          "kind": "end",
+          "text": "Still blocked on the warehouse credentials, can someone with admin access rotate them?"
+        },
+        {
+          "kind": "end",
+          "text": "I can do it after the platform sync, should be done by noon."
+        },
+        {
+          "kind": "end",
+          "text": "Shipping the dedupe fix today."
+        },
+        {
+          "kind": "end",
+          "text": "The flaky test was a timezone bug, not a race."
+        },
+        {
+          "kind": "mid",
+          "text": "Yesterday I finished the schema migration for"
+        },
+        {
+          "kind": "mid",
+          "text": "Today I am pairing on"
+        },
+        {
+          "kind": "mid",
+          "text": "Still blocked on the warehouse credentials, can someone with admin"
+        },
+        {
+          "kind": "mid",
+          "text": "I can do it after the platform sync,"
+        },
+        {
+          "kind": "mid",
+          "text": "Shipping the dedupe fix"
+        },
+        {
+          "kind": "mid",
+          "text": "The flaky test was a"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/chat_standup_thread",
+        "commands": [
+          {
+            "cmd": "python3 /work/_tools/render.py chat export.json > view.txt",
+            "cwd": "/work/chat_standup_thread",
+            "exit": 0,
+            "s": 0.18
+          },
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"standup export\"",
+            "cwd": "/work/chat_standup_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat view.txt",
+            "cwd": "/work/chat_standup_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py chat-prose export.json",
+            "cwd": "/work/chat_standup_thread",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/chat_standup_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/chat_standup_thread",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "d3a4edac8e97f61b65827fe97a9a9def0dc4481a8283d2df93900afadb4c1bbd"
+      }
+    },
+    {
+      "env_id": "chat_pr_review_thread",
+      "domain": "work_chat",
+      "app_category": "chat",
+      "app_name": "Microsoft Teams",
+      "window_title": "Platform Eng > code-review",
+      "on_screen_template": "diff --git a/svc/pool.py b/svc/pool.py\nindex 6f18b79..189a08c 100644\n--- a/svc/pool.py\n+++ b/svc/pool.py\n@@ -1,2 +1,2 @@\n-POOL_SIZE = 20\n-CONNECT_TIMEOUT_S = 2.0\n+POOL_SIZE = 64\n+CONNECT_TIMEOUT_S = 0.5\n\n{{INJECT}}\n# Platform Eng > code-review  |  PR: tune connection pool\n\n[14:02] sam.whitfield: Opened the pool change for review, it is a two line diff: -POOL_SIZE = 20 | -CONNECT_TIMEOUT_S = 2.0 | +POOL_SIZE = 64 | +CONNECT_TIMEOUT_S = 0.5\n[14:09] lena.ortiz: Sixty four connections per pod times forty pods will exceed the database connection limit.\n    -> [14:11] sam.whitfield: Good catch, I will cap it at thirty two and add pgbouncer in front.\n[14:15] jun.park: Half a second connect timeout is aggressive during failover, can we keep two seconds?",
+      "repo_files": [
+        "change.diff",
+        "export.json",
+        "svc/pool.py",
+        "view.txt"
+      ],
+      "variable_names": [
+        "POOL_SIZE",
+        "CONNECT_TIMEOUT_S"
+      ],
+      "distractor_pool": [
+        "approve",
+        "code-review",
+        "CONNECT_TIMEOUT_S",
+        "connection storm",
+        "Eng",
+        "follow-up PR",
+        "HikariCP",
+        "jun.park",
+        "lena.ortiz",
+        "LGTM",
+        "max_connections",
+        "pgbouncer",
+        "pool.py",
+        "pool_pre_ping",
+        "POOL_SIZE",
+        "read replica",
+        "request changes",
+        "sam.whitfield"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Sixty four connections per pod times forty pods will exceed the database connection limit."
+        },
+        {
+          "kind": "end",
+          "text": "Good catch, I will cap it at thirty two and add pgbouncer in front."
+        },
+        {
+          "kind": "end",
+          "text": "Half a second connect timeout is aggressive during failover, can we keep two seconds?"
+        },
+        {
+          "kind": "mid",
+          "text": "Opened the pool change for review,"
+        },
+        {
+          "kind": "mid",
+          "text": "Sixty four connections per pod"
+        },
+        {
+          "kind": "mid",
+          "text": "Good catch, I will cap it"
+        },
+        {
+          "kind": "mid",
+          "text": "Half a second connect timeout"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/chat_pr_review_thread",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"pool defaults\"",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 -c \"open('svc/pool.py','w').write('POOL_SIZE = 64\\nCONNECT_TIMEOUT_S = 0.5\\n')\"",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git diff > change.diff",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 - <<'EOF'\nimport json\ndiff = open('change.diff').read().strip().splitlines()\nchanged = [l for l in diff if l.startswith(('+P','-P','+C','-C'))]\nmsgs = [",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.11
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py chat export.json > view.txt",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "cat change.diff",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "cat view.txt",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py chat-prose export.json",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/chat_pr_review_thread",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/chat_pr_review_thread",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "ef0cbf3ca6972fd38456995ba4d1e0e5c5ba3c95b4d3ae40eb60f23bee788a0d"
+      }
+    },
+    {
+      "env_id": "email_reply_chain_contract",
+      "domain": "email",
+      "app_category": "email",
+      "app_name": "Gmail",
+      "window_title": "Re: Renewal terms for the analytics contract - Mail",
+      "on_screen_template": "Inbox > Re: Renewal terms for the analytics contract   (3 messages in thread)\n----------------------------------------------------------------\nFrom: Avery Chen <avery@vendor.example.test>\nTo:   dana@nimbus.example.test\nDate: Tue, 17 Nov 2026 08:05:00 -0700\n\nSure, usage report is attached. You averaged ninety active seats out of one hundred and twenty.\nLet me know if a smaller tier works for you.\n\nAvery\n----------------------------------------------------------------\nFrom: Dana Brooks <dana@nimbus.example.test>\nTo:   avery@vendor.example.test\nDate: Mon, 16 Nov 2026 13:40:00 -0700\n\n{{INJECT}}\nThanks Avery.\n\nWe would like to keep the one year term. Could you share usage from the last quarter so we can right-size the seat count?\n\nDana\n----------------------------------------------------------------\nFrom: Avery Chen <avery@vendor.example.test>\nTo:   ops@nimbus.example.test\nDate: Mon, 16 Nov 2026 09:14:00 -0700\n\nHi team,\n\nAttached are the renewal terms for next year. The seat price goes up four percent, but we can hold this year's rate if you sign a two year term.\n\nBest,\nAvery",
+      "repo_files": [
+        "thread.json"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "auto-renewal",
+        "Avery",
+        "Chen",
+        "countersigned",
+        "DPA",
+        "MSA",
+        "net 30",
+        "nimbus.example.test",
+        "order form",
+        "procurement",
+        "purchase order",
+        "redline",
+        "right-size",
+        "SOC 2 report",
+        "true-up",
+        "vendor.example.test"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Attached are the renewal terms for next year."
+        },
+        {
+          "kind": "end",
+          "text": "The seat price goes up four percent, but we can hold this year's rate if you sign a two year term."
+        },
+        {
+          "kind": "end",
+          "text": "We would like to keep the one year term."
+        },
+        {
+          "kind": "end",
+          "text": "Could you share usage from the last quarter so we can right-size the seat count?"
+        },
+        {
+          "kind": "end",
+          "text": "Sure, usage report is attached."
+        },
+        {
+          "kind": "end",
+          "text": "You averaged ninety active seats out of one hundred and twenty."
+        },
+        {
+          "kind": "mid",
+          "text": "Attached are the renewal terms"
+        },
+        {
+          "kind": "mid",
+          "text": "The seat price goes up four percent, but"
+        },
+        {
+          "kind": "mid",
+          "text": "We would like to"
+        },
+        {
+          "kind": "mid",
+          "text": "Could you share usage from the last quarter so"
+        },
+        {
+          "kind": "mid",
+          "text": "Sure, usage report is"
+        },
+        {
+          "kind": "mid",
+          "text": "You averaged ninety active seats out of one hundred"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/email_reply_chain_contract",
+        "commands": [
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-build thread.json thread.mbox",
+            "cwd": "/work/email_reply_chain_contract",
+            "exit": 0,
+            "s": 0.19
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-view thread.mbox",
+            "cwd": "/work/email_reply_chain_contract",
+            "exit": 0,
+            "s": 0.19
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-prose thread.mbox",
+            "cwd": "/work/email_reply_chain_contract",
+            "exit": 0,
+            "s": 0.18
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/email_reply_chain_contract",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/email_reply_chain_contract",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "013108a932f95066fd79142f7811a6b43697cdb288b06d5afaf5b88ab4e0987a"
+      }
+    },
+    {
+      "env_id": "email_vendor_quote",
+      "domain": "email",
+      "app_category": "email",
+      "app_name": "Outlook",
+      "window_title": "Quote Q-77812: rack hardware - Outlook",
+      "on_screen_template": "Inbox > Re: Quote Q-77812: rack hardware   (2 messages in thread)\n----------------------------------------------------------------\nFrom: Kai Morgan <kai@nimbus.example.test>\nTo:   rosa@hardware.example.test\nDate: Wed, 18 Nov 2026 15:26:00 -0700\n\nThanks Rosa.\n\nCan you split shipping into two deliveries? We only have power for two nodes until the new circuit is installed.\n\n{{INJECT}}\nKai\n----------------------------------------------------------------\nFrom: Rosa Lind <rosa@hardware.example.test>\nTo:   infra@nimbus.example.test\nDate: Wed, 18 Nov 2026 10:02:00 -0700\n\nHello,\n\nPlease find the quote for the rack expansion below. Lead time is about six weeks from the purchase order.\nThe quote is valid until the end of the month.\n\nRegards,\nRosa\n\nLine item                       Qty      Unit      Total\n2U compute node, 64 cores         4    $9,800    $39,200\n25GbE switch, 48 port             2    $6,400    $12,800\nPDU, metered, 30A                 4      $780     $3,120\nInstall and cabling               1    $2,200     $2,200\n                                     Subtotal    $57,320",
+      "repo_files": [
+        "quote.py",
+        "quote.txt",
+        "thread.json"
+      ],
+      "variable_names": [
+        "items",
+        "total"
+      ],
+      "distractor_pool": [
+        "BOM",
+        "C13",
+        "colocation",
+        "cross-connect",
+        "drop ship",
+        "FOB",
+        "hardware.example.test",
+        "Incoterms",
+        "lead time",
+        "Lind",
+        "Morgan",
+        "nimbus.example.test",
+        "PDU",
+        "Q-77812",
+        "Qty",
+        "rack units",
+        "remote hands",
+        "RMA",
+        "Rosa"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Please find the quote for the rack expansion below."
+        },
+        {
+          "kind": "end",
+          "text": "Lead time is about six weeks from the purchase order."
+        },
+        {
+          "kind": "end",
+          "text": "The quote is valid until the end of the month."
+        },
+        {
+          "kind": "end",
+          "text": "Can you split shipping into two deliveries?"
+        },
+        {
+          "kind": "end",
+          "text": "We only have power for two nodes until the new circuit is installed."
+        },
+        {
+          "kind": "mid",
+          "text": "Please find the quote for the rack"
+        },
+        {
+          "kind": "mid",
+          "text": "Lead time is about six weeks from the purchase"
+        },
+        {
+          "kind": "mid",
+          "text": "The quote is valid"
+        },
+        {
+          "kind": "mid",
+          "text": "Can you split shipping"
+        },
+        {
+          "kind": "mid",
+          "text": "We only have power for two nodes until"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/email_vendor_quote",
+        "commands": [
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-build thread.json thread.mbox",
+            "cwd": "/work/email_vendor_quote",
+            "exit": 0,
+            "s": 0.19
+          },
+          {
+            "cmd": "python3 quote.py > quote.txt",
+            "cwd": "/work/email_vendor_quote",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-view thread.mbox",
+            "cwd": "/work/email_vendor_quote",
+            "exit": 0,
+            "s": 0.18
+          },
+          {
+            "cmd": "cat quote.txt",
+            "cwd": "/work/email_vendor_quote",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-prose thread.mbox",
+            "cwd": "/work/email_vendor_quote",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/email_vendor_quote",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/email_vendor_quote",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "4372ce347167fbece49f45476938a9ba31915d9cecdfe7f9cb7ef16442bddadd"
+      }
+    },
+    {
+      "env_id": "email_launch_coordination",
+      "domain": "email",
+      "app_category": "email",
+      "app_name": "Apple Mail",
+      "window_title": "Launch checklist for the 2.0 release",
+      "on_screen_template": "Inbox > Re: Launch checklist for the 2.0 release   (3 messages in thread)\n----------------------------------------------------------------\nFrom: Mira Patel <mira@nimbus.example.test>\nTo:   launch@nimbus.example.test\nDate: Thu, 19 Nov 2026 12:30:00 -0700\n\nThanks Theo. Engineering will freeze the API names tomorrow morning.\nIf anything slips, we move the release to Thursday.\n\nMira\n----------------------------------------------------------------\nFrom: Theo Grant <theo@nimbus.example.test>\nTo:   launch@nimbus.example.test\nDate: Thu, 19 Nov 2026 11:47:00 -0700\n\n{{INJECT}}\nDocs are done except for the migration guide, which waits on the final API names.\nSupport macros are drafted and in review.\n\nTheo\n----------------------------------------------------------------\nFrom: Mira Patel <mira@nimbus.example.test>\nTo:   launch@nimbus.example.test\nDate: Thu, 19 Nov 2026 09:00:00 -0700\n\nHi all,\n\nWe are targeting Tuesday for the 2.0 release. Docs, support macros, and the changelog need to be final by Monday at noon.\nPlease reply with your status.\n\nMira",
+      "repo_files": [
+        "thread.json"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "API",
+        "beta cohort",
+        "code freeze",
+        "feature flag rollout",
+        "GA",
+        "go/no-go",
+        "hotfix window",
+        "launch readiness review",
+        "nimbus.example.test",
+        "Patel",
+        "press embargo",
+        "release train",
+        "status page",
+        "Theo"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "We are targeting Tuesday for the 2.0 release."
+        },
+        {
+          "kind": "end",
+          "text": "Docs, support macros, and the changelog need to be final by Monday at noon."
+        },
+        {
+          "kind": "end",
+          "text": "Please reply with your status."
+        },
+        {
+          "kind": "end",
+          "text": "Docs are done except for the migration guide, which waits on the final API names."
+        },
+        {
+          "kind": "end",
+          "text": "Support macros are drafted and in review."
+        },
+        {
+          "kind": "end",
+          "text": "Engineering will freeze the API names tomorrow morning."
+        },
+        {
+          "kind": "mid",
+          "text": "We are targeting"
+        },
+        {
+          "kind": "mid",
+          "text": "Docs, support macros,"
+        },
+        {
+          "kind": "mid",
+          "text": "Please reply with your"
+        },
+        {
+          "kind": "mid",
+          "text": "Docs are done except for the migration guide,"
+        },
+        {
+          "kind": "mid",
+          "text": "Support macros are"
+        },
+        {
+          "kind": "mid",
+          "text": "Engineering will freeze"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/email_launch_coordination",
+        "commands": [
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-build thread.json thread.mbox",
+            "cwd": "/work/email_launch_coordination",
+            "exit": 0,
+            "s": 0.19
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-view thread.mbox",
+            "cwd": "/work/email_launch_coordination",
+            "exit": 0,
+            "s": 0.18
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py mbox-prose thread.mbox",
+            "cwd": "/work/email_launch_coordination",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/email_launch_coordination",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/email_launch_coordination",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "9af385f71985ae332e5f2a276ae285b04c6359dd6fe4f6a409bab4bff604a9fb"
+      }
+    },
+    {
+      "env_id": "docs_adr_event_bus",
+      "domain": "docs_notes",
+      "app_category": "notes",
+      "app_name": "Obsidian",
+      "window_title": "ADR-014 Event bus choice - Obsidian",
+      "on_screen_template": "docs/adr/ADR-013-idempotency-keys.md\ndocs/adr/ADR-014-event-bus.md\nservices/orders/README.md\nservices/payments/README.md\n\n{{INJECT}}\n# ADR-014: Event bus for order events\n\nStatus: Proposed\n\n## Context\nOrder events are published from three services today, each with its own retry logic. Consumers miss events during deploys because there is no durable log.\n\n## Decision\nWe will publish order events to a durable log with seven day retention. Consumers track their own offsets and can replay after an outage.\n\n## Consequences\nWe take on operating a new cluster. Schemas must be versioned, and breaking changes need a new topic.",
+      "repo_files": [
+        "docs/adr/ADR-013-idempotency-keys.md",
+        "docs/adr/ADR-014-event-bus.md",
+        "services/orders/README.md",
+        "services/payments/README.md"
+      ],
+      "variable_names": [
+        "Status",
+        "ADR-013",
+        "ADR-014"
+      ],
+      "distractor_pool": [
+        "ADR-013",
+        "ADR-013-idempotency-keys.md",
+        "ADR-014",
+        "ADR-014-event-bus.md",
+        "Avro",
+        "CDC",
+        "compaction",
+        "consumer lag",
+        "Debezium",
+        "exactly-once",
+        "Kafka",
+        "NATS JetStream",
+        "outbox pattern",
+        "Protobuf",
+        "README.md",
+        "Redpanda",
+        "schema registry"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Every write endpoint accepts an idempotency key."
+        },
+        {
+          "kind": "end",
+          "text": "Keys expire after twenty four hours."
+        },
+        {
+          "kind": "end",
+          "text": "Order events are published from three services today, each with its own retry logic."
+        },
+        {
+          "kind": "end",
+          "text": "Consumers miss events during deploys because there is no durable log."
+        },
+        {
+          "kind": "end",
+          "text": "We will publish order events to a durable log with seven day retention."
+        },
+        {
+          "kind": "end",
+          "text": "Consumers track their own offsets and can replay after an outage."
+        },
+        {
+          "kind": "mid",
+          "text": "Every write endpoint accepts"
+        },
+        {
+          "kind": "mid",
+          "text": "Keys expire after twenty"
+        },
+        {
+          "kind": "mid",
+          "text": "Order events are published"
+        },
+        {
+          "kind": "mid",
+          "text": "Consumers miss events during deploys because"
+        },
+        {
+          "kind": "mid",
+          "text": "We will publish order events to a"
+        },
+        {
+          "kind": "mid",
+          "text": "Consumers track their own offsets and can"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/docs_adr_event_bus",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Draft ADR-014.\"",
+            "cwd": "/work/docs_adr_event_bus",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find docs services -type f | sort",
+            "cwd": "/work/docs_adr_event_bus",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat docs/adr/ADR-014-event-bus.md",
+            "cwd": "/work/docs_adr_event_bus",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat docs/adr/*.md | grep -v '^#' | grep -v '^Status'",
+            "cwd": "/work/docs_adr_event_bus",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/docs_adr_event_bus",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/docs_adr_event_bus",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "bb402f6e545a25d5577a294acad219747c4ce96f3d161ed91c07c659bdca2010"
+      }
+    },
+    {
+      "env_id": "docs_meeting_notes_planning",
+      "domain": "docs_notes",
+      "app_category": "notes",
+      "app_name": "Notion",
+      "window_title": "Q1 planning notes - Notion",
+      "on_screen_template": "# Q1 planning, platform team\n\nAttendees: Lena, Marco, Priya, Jun\n\n## Themes\n- Reliability first, since two incidents last quarter came from config drift.\n{{INJECT}}\n- Cut build times in half for the main monorepo.\n\n## Decisions\n- We will move config to a single source of truth before adding new services.\n- Build cache work starts in week two.\n\n## Action items\n- TODO Marco: write the config drift proposal by Friday.\n- TODO Priya: measure current build times per target.\n- TODO Jun: draft the on-call rotation for the holidays.\n\n14:- TODO Marco: write the config drift proposal by Friday.\n15:- TODO Priya: measure current build times per target.\n16:- TODO Jun: draft the on-call rotation for the holidays.",
+      "repo_files": [
+        "notes/q1-planning.md"
+      ],
+      "variable_names": [
+        "Attendees"
+      ],
+      "distractor_pool": [
+        "Attendees",
+        "Bazel",
+        "config drift",
+        "golden path",
+        "headcount",
+        "Marco",
+        "north star metric",
+        "Nx",
+        "on-call",
+        "platform charter",
+        "Priya",
+        "remote cache",
+        "RFC",
+        "roadmap",
+        "Turborepo"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Reliability first, since two incidents last quarter came from config drift."
+        },
+        {
+          "kind": "end",
+          "text": "Cut build times in half for the main monorepo."
+        },
+        {
+          "kind": "end",
+          "text": "We will move config to a single source of truth before adding new services."
+        },
+        {
+          "kind": "end",
+          "text": "Build cache work starts in week two."
+        },
+        {
+          "kind": "end",
+          "text": "write the config drift proposal by Friday."
+        },
+        {
+          "kind": "end",
+          "text": "measure current build times per target."
+        },
+        {
+          "kind": "mid",
+          "text": "Attendees: Lena, Marco, Priya,"
+        },
+        {
+          "kind": "mid",
+          "text": "Reliability first, since two incidents last"
+        },
+        {
+          "kind": "mid",
+          "text": "Cut build times in half for"
+        },
+        {
+          "kind": "mid",
+          "text": "We will move config to a single source of truth before"
+        },
+        {
+          "kind": "mid",
+          "text": "Build cache work starts"
+        },
+        {
+          "kind": "mid",
+          "text": "write the config"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/docs_meeting_notes_planning",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Q1 planning notes.\"",
+            "cwd": "/work/docs_meeting_notes_planning",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat notes/q1-planning.md",
+            "cwd": "/work/docs_meeting_notes_planning",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -n 'TODO' notes/q1-planning.md",
+            "cwd": "/work/docs_meeting_notes_planning",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -v '^#' notes/q1-planning.md | sed 's/^- //; s/^TODO [A-Za-z]*: //'",
+            "cwd": "/work/docs_meeting_notes_planning",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/docs_meeting_notes_planning",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/docs_meeting_notes_planning",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "3aa5e2da501f93ec944d2157a013c3533f3b909ee26934c9bfa955f68920de88"
+      }
+    },
+    {
+      "env_id": "docs_runbook_key_rotation",
+      "domain": "docs_notes",
+      "app_category": "editor",
+      "app_name": "Sublime Text",
+      "window_title": "rotate-keys.md — runbooks",
+      "on_screen_template": "# Rotate service signing keys\n\nRun this quarterly or right after a suspected leak.\n\n1. Generate the new key pair in the vault and tag it as pending.\n{{INJECT}}\n2. Deploy consumers that accept both the old and the new key.\n3. Switch signers to the new key and watch the verification error rate.\n4. Retire the old key after twenty four hours.\n\nIf verification errors spike, switch signers back and page the security on-call.\n\n[dry-run] would rotate signing key for orders (key_id=orders-2026q4)\n[dry-run] would rotate signing key for payments (key_id=payments-2026q4)\n[dry-run] would rotate signing key for notifications (key_id=notifications-2026q4)\n[dry-run] 3 services, 0 changes applied",
+      "repo_files": [
+        "runbooks/rotate-keys.md",
+        "scripts/rotate_keys.sh"
+      ],
+      "variable_names": [
+        "DRY_RUN"
+      ],
+      "distractor_pool": [
+        "age encryption",
+        "break-glass",
+        "cosign",
+        "dry-run",
+        "DRY_RUN",
+        "envelope encryption",
+        "HashiCorp Vault",
+        "HSM",
+        "JWKS",
+        "key ceremony",
+        "key_id",
+        "kid header",
+        "KMS",
+        "notifications-2026q4",
+        "on-call",
+        "orders-2026q4",
+        "payments-2026q4",
+        "SOPS"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Run this quarterly or right after a suspected leak."
+        },
+        {
+          "kind": "end",
+          "text": "Generate the new key pair in the vault and tag it as pending."
+        },
+        {
+          "kind": "end",
+          "text": "Deploy consumers that accept both the old and the new key."
+        },
+        {
+          "kind": "end",
+          "text": "Switch signers to the new key and watch the verification error rate."
+        },
+        {
+          "kind": "end",
+          "text": "Retire the old key after twenty four hours."
+        },
+        {
+          "kind": "end",
+          "text": "If verification errors spike, switch signers back and page the security on-call."
+        },
+        {
+          "kind": "mid",
+          "text": "Run this quarterly or right after a"
+        },
+        {
+          "kind": "mid",
+          "text": "Generate the new key pair in the vault and tag it"
+        },
+        {
+          "kind": "mid",
+          "text": "Deploy consumers that accept"
+        },
+        {
+          "kind": "mid",
+          "text": "Switch signers to the new"
+        },
+        {
+          "kind": "mid",
+          "text": "Retire the old"
+        },
+        {
+          "kind": "mid",
+          "text": "If verification errors spike, switch signers"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/docs_runbook_key_rotation",
+        "commands": [
+          {
+            "cmd": "chmod +x scripts/rotate_keys.sh",
+            "cwd": "/work/docs_runbook_key_rotation",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Key rotation runbook.\"",
+            "cwd": "/work/docs_runbook_key_rotation",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat runbooks/rotate-keys.md",
+            "cwd": "/work/docs_runbook_key_rotation",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "./scripts/rotate_keys.sh --dry-run",
+            "cwd": "/work/docs_runbook_key_rotation",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -v '^#' runbooks/rotate-keys.md | sed 's/^[0-9]\\. //'",
+            "cwd": "/work/docs_runbook_key_rotation",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/docs_runbook_key_rotation",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/docs_runbook_key_rotation",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "3c48eae00bb8964b343439d0277b07ccdda53a66e0c0d1b1ace597d053a0c8c4"
+      }
+    },
+    {
+      "env_id": "long_blog_draft_oncall",
+      "domain": "long_form",
+      "app_category": "editor",
+      "app_name": "iA Writer",
+      "window_title": "what-on-call-taught-us.md",
+      "on_screen_template": "122 drafts/what-on-call-taught-us.md\n\n1:# What a year of on-call taught us\n5:## Alerts are a contract\n9:## Handoffs matter more than tools\n\n{{INJECT}}\nWhen we started the rotation, every page felt like an emergency. Most of them were not. Over the year we learned that a quiet pager is a product of boring systems, not heroic responders.\n\n## Alerts are a contract\n\nAn alert should mean that a human needs to act now. If the right response is to wait and see, it belongs on a dashboard. We deleted about half of our alerts and nobody noticed, which says a lot about the half we kept.\n\n## Handoffs matter more than tools\n\nThe worst incidents started during a handoff. Writing down what is in flight, even in three sentences, saved us more time than any new tool.",
+      "repo_files": [
+        "drafts/what-on-call-taught-us.md"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "alert fatigue",
+        "escalation policy",
+        "follow-the-sun",
+        "incident review",
+        "MTTR",
+        "on-call",
+        "pager load",
+        "shadow shift",
+        "signal-to-noise",
+        "SRE book",
+        "toil",
+        "what-on-call-taught-us.md"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "When we started the rotation, every page felt like an emergency."
+        },
+        {
+          "kind": "end",
+          "text": "Most of them were not."
+        },
+        {
+          "kind": "end",
+          "text": "Over the year we learned that a quiet pager is a product of boring systems, not heroic responders."
+        },
+        {
+          "kind": "end",
+          "text": "An alert should mean that a human needs to act now."
+        },
+        {
+          "kind": "end",
+          "text": "If the right response is to wait and see, it belongs on a dashboard."
+        },
+        {
+          "kind": "end",
+          "text": "We deleted about half of our alerts and nobody noticed, which says a lot about the half we kept."
+        },
+        {
+          "kind": "mid",
+          "text": "When we started the rotation, every page felt"
+        },
+        {
+          "kind": "mid",
+          "text": "Most of them were"
+        },
+        {
+          "kind": "mid",
+          "text": "Over the year we learned that a quiet pager is a product of boring systems,"
+        },
+        {
+          "kind": "mid",
+          "text": "An alert should mean that a human needs"
+        },
+        {
+          "kind": "mid",
+          "text": "If the right response is to wait and see,"
+        },
+        {
+          "kind": "mid",
+          "text": "We deleted about half of our alerts and nobody noticed,"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/long_blog_draft_oncall",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"First draft of the on-call post.\"",
+            "cwd": "/work/long_blog_draft_oncall",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "wc -w drafts/what-on-call-taught-us.md",
+            "cwd": "/work/long_blog_draft_oncall",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -n '^#' drafts/what-on-call-taught-us.md",
+            "cwd": "/work/long_blog_draft_oncall",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "sed -n '3,12p' drafts/what-on-call-taught-us.md",
+            "cwd": "/work/long_blog_draft_oncall",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -v '^#' drafts/what-on-call-taught-us.md",
+            "cwd": "/work/long_blog_draft_oncall",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/long_blog_draft_oncall",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/long_blog_draft_oncall",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "dfb1c88942267161a0779730865a574674cbfed2118ac08836b2c5535bd9656e"
+      }
+    },
+    {
+      "env_id": "long_design_essay_offline",
+      "domain": "long_form",
+      "app_category": "editor",
+      "app_name": "Google Docs",
+      "window_title": "Designing for offline first - Google Docs",
+      "on_screen_template": "110 essay/offline-first.md\n\n# Designing for offline first\n\n{{INJECT}}\nMost apps treat the network as a given and offline as an error. Field teams see the opposite. They spend hours in basements, warehouses, and rural sites where a signal is a luxury.\n\nAn offline first app keeps a local copy of the data the user needs and syncs changes when it can. The hard part is not storage, it is conflict resolution. Two people edit the same record, and both edits matter.\n\nWe settled on a simple rule. The last writer wins for scalar fields, and lists merge by item. It is not perfect, but users understand it, and that matters more than elegance.",
+      "repo_files": [
+        "essay/offline-first.md"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "Automerge",
+        "CRDT",
+        "IndexedDB",
+        "Lamport timestamp",
+        "local-first",
+        "offline-first.md",
+        "operational transform",
+        "service worker",
+        "sync engine",
+        "tombstone",
+        "vector clock",
+        "Yjs"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Most apps treat the network as a given and offline as an error."
+        },
+        {
+          "kind": "end",
+          "text": "Field teams see the opposite."
+        },
+        {
+          "kind": "end",
+          "text": "They spend hours in basements, warehouses, and rural sites where a signal is a luxury."
+        },
+        {
+          "kind": "end",
+          "text": "An offline first app keeps a local copy of the data the user needs and syncs changes when it can."
+        },
+        {
+          "kind": "end",
+          "text": "The hard part is not storage, it is conflict resolution."
+        },
+        {
+          "kind": "end",
+          "text": "Two people edit the same record, and both edits matter."
+        },
+        {
+          "kind": "mid",
+          "text": "Most apps treat the network as"
+        },
+        {
+          "kind": "mid",
+          "text": "Field teams see"
+        },
+        {
+          "kind": "mid",
+          "text": "They spend hours in basements,"
+        },
+        {
+          "kind": "mid",
+          "text": "An offline first app keeps a local copy of the data the user needs and"
+        },
+        {
+          "kind": "mid",
+          "text": "The hard part is"
+        },
+        {
+          "kind": "mid",
+          "text": "Two people edit the same record,"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/long_design_essay_offline",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Offline-first essay draft.\"",
+            "cwd": "/work/long_design_essay_offline",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "wc -w essay/offline-first.md",
+            "cwd": "/work/long_design_essay_offline",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat essay/offline-first.md",
+            "cwd": "/work/long_design_essay_offline",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "grep -v '^#' essay/offline-first.md",
+            "cwd": "/work/long_design_essay_offline",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/long_design_essay_offline",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/long_design_essay_offline",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "2ef828d1fc2b6c9ed6cb644fed5fc2bf606e0b2e79505ff6247d0038291a8bb9"
+      }
+    },
+    {
+      "env_id": "pm_group_chat_hike",
+      "domain": "personal_messaging",
+      "app_category": "messaging",
+      "app_name": "Signal",
+      "window_title": "Saturday hike crew",
+      "on_screen_template": "# Saturday hike crew  |  group chat\n\n[19:02] Nora: Are we still on for the hike on Saturday? The forecast says sun until two.\n{{INJECT}}\n[19:05] Tomas: I am in, but I need to be back by four for a birthday dinner.\n    :thumbsup: 2\n[19:07] Ines: Can someone pick me up? My car is in the shop until next week.\n[19:09] Nora: I can grab you at eight, bring snacks and a rain jacket just in case.\n    -> [19:10] Ines: Perfect, thank you so much!\n[19:15] Tomas: Should we do the lake loop or the ridge trail this time?",
+      "repo_files": [
+        "export.json",
+        "view.txt"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "AllTrails",
+        "carpool",
+        "elevation gain",
+        "Ines",
+        "Nora",
+        "parking pass",
+        "picnic",
+        "potluck",
+        "sunscreen",
+        "switchbacks",
+        "thermos",
+        "Tomas",
+        "trailhead"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Are we still on for the hike on Saturday?"
+        },
+        {
+          "kind": "end",
+          "text": "The forecast says sun until two."
+        },
+        {
+          "kind": "end",
+          "text": "I am in, but I need to be back by four for a birthday dinner."
+        },
+        {
+          "kind": "end",
+          "text": "Can someone pick me up?"
+        },
+        {
+          "kind": "end",
+          "text": "My car is in the shop until next week."
+        },
+        {
+          "kind": "end",
+          "text": "I can grab you at eight, bring snacks and a rain jacket just in case."
+        },
+        {
+          "kind": "mid",
+          "text": "Are we still on"
+        },
+        {
+          "kind": "mid",
+          "text": "The forecast says sun"
+        },
+        {
+          "kind": "mid",
+          "text": "I am in, but I need to be back by"
+        },
+        {
+          "kind": "mid",
+          "text": "Can someone pick me"
+        },
+        {
+          "kind": "mid",
+          "text": "My car is in"
+        },
+        {
+          "kind": "mid",
+          "text": "I can grab you at eight, bring snacks"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/pm_group_chat_hike",
+        "commands": [
+          {
+            "cmd": "python3 /work/_tools/render.py chat export.json > view.txt",
+            "cwd": "/work/pm_group_chat_hike",
+            "exit": 0,
+            "s": 0.18
+          },
+          {
+            "cmd": "cat view.txt",
+            "cwd": "/work/pm_group_chat_hike",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py chat-prose export.json",
+            "cwd": "/work/pm_group_chat_hike",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/pm_group_chat_hike",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/pm_group_chat_hike",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "16b8c02b20749fe5f093f73b50f062e56ab252a43be5b49fbfc18a5c93ef3301"
+      }
+    },
+    {
+      "env_id": "pm_dm_moving_help",
+      "domain": "personal_messaging",
+      "app_category": "messaging",
+      "app_name": "WhatsApp",
+      "window_title": "Chat with Rafa",
+      "on_screen_template": "# Rafa  |  direct message\n\n{{INJECT}}\n[08:41] Rafa: Hey, any chance you could help me move a couch on Sunday morning?\n[08:55] me: Sure, what time works? I have a call at one.\n[08:57] Rafa: Ten would be great. I rented a van, so it should only take an hour.\n[09:02] me: Sounds good, I will bring the straps and the dolly.\n[09:03] Rafa: You are a lifesaver. Coffee and breakfast are on me.",
+      "repo_files": [
+        "export.json",
+        "view.txt"
+      ],
+      "variable_names": [],
+      "distractor_pool": [
+        "bubble wrap",
+        "deposit",
+        "elevator booking",
+        "furniture pads",
+        "housewarming",
+        "landlord",
+        "moving boxes",
+        "Rafa",
+        "storage unit",
+        "U-Haul",
+        "Venmo"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "Hey, any chance you could help me move a couch on Sunday morning?"
+        },
+        {
+          "kind": "end",
+          "text": "Sure, what time works?"
+        },
+        {
+          "kind": "end",
+          "text": "I have a call at one."
+        },
+        {
+          "kind": "end",
+          "text": "Ten would be great."
+        },
+        {
+          "kind": "end",
+          "text": "I rented a van, so it should only take an hour."
+        },
+        {
+          "kind": "end",
+          "text": "Sounds good, I will bring the straps and the dolly."
+        },
+        {
+          "kind": "mid",
+          "text": "Hey, any chance you could help me"
+        },
+        {
+          "kind": "mid",
+          "text": "I have a call"
+        },
+        {
+          "kind": "mid",
+          "text": "I rented a van, so it should only take an"
+        },
+        {
+          "kind": "mid",
+          "text": "Sounds good,"
+        },
+        {
+          "kind": "mid",
+          "text": "Coffee and breakfast"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/pm_dm_moving_help",
+        "commands": [
+          {
+            "cmd": "python3 /work/_tools/render.py chat export.json > view.txt",
+            "cwd": "/work/pm_dm_moving_help",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "cat view.txt",
+            "cwd": "/work/pm_dm_moving_help",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/render.py chat-prose export.json",
+            "cwd": "/work/pm_dm_moving_help",
+            "exit": 0,
+            "s": 0.17
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/pm_dm_moving_help",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/pm_dm_moving_help",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "16da3e0f65bae626006dc0fe4dbc1eb3787a9bfd2c1270379ec2d37a5a031025"
+      }
+    },
+    {
+      "env_id": "med_dose_unit_converter",
+      "domain": "medical",
+      "app_category": "ide",
+      "app_name": "PyCharm",
+      "window_title": "units.py – dosecalc – PyCharm",
+      "on_screen_template": "$ python3 -m pytest -q -p no:cacheprovider 2>&1 | tail -n 22\nF.                                                                       [100%]\n=================================== FAILURES ===================================\n________________________________ test_mg_to_mcg ________________________________\n\n    def test_mg_to_mcg():\n>       assert convert(0.25, \"mg\", \"mcg\") == pytest.approx(250)\nE       assert 25.0 == 250 ± 2.5e-04\nE         \nE         comparison failed\nE         Obtained: 25.0\nE         Expected: 250 ± 2.5e-04\n\n{{INJECT}}\ntests/test_units.py:6: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_units.py::test_mg_to_mcg - assert 25.0 == 250 ± 2.5e-04\n1 failed, 1 passed in 0.01s\n\n$ git status --short",
+      "repo_files": [
+        "CLINICAL_SAFETY.md",
+        "dosecalc/__init__.py",
+        "dosecalc/units.py",
+        "tests/test_units.py"
+      ],
+      "variable_names": [
+        "convert",
+        "FACTORS",
+        "mcg",
+        "test_mg_to_mcg",
+        "test_g_to_mg"
+      ],
+      "distractor_pool": [
+        "AssertionError",
+        "Cockcroft-Gault",
+        "creatinine clearance",
+        "e-04",
+        "FACTORS",
+        "loading dose",
+        "mg/kg",
+        "micrograms",
+        "milliequivalents",
+        "mL/hr",
+        "pytest.approx",
+        "python3",
+        "test_g_to_mg",
+        "test_mg_to_mcg",
+        "test_units.py",
+        "therapeutic range",
+        "titration",
+        "weight-based dosing"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "All conversions must round trip without loss."
+        },
+        {
+          "kind": "end",
+          "text": "Microgram errors are the most common unit mistake, so every factor needs a test."
+        },
+        {
+          "kind": "end",
+          "text": "This repository contains synthetic fixtures only and no patient data."
+        },
+        {
+          "kind": "end",
+          "text": "Unit converter for the synthetic dosing calculator."
+        },
+        {
+          "kind": "mid",
+          "text": "All conversions must"
+        },
+        {
+          "kind": "mid",
+          "text": "Microgram errors are the most common unit mistake,"
+        },
+        {
+          "kind": "mid",
+          "text": "This repository contains synthetic fixtures only"
+        },
+        {
+          "kind": "mid",
+          "text": "Unit converter for the synthetic dosing"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/med_dose_unit_converter",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Unit converter for the synthetic dosing calculator.\"",
+            "cwd": "/work/med_dose_unit_converter",
+            "exit": 0,
+            "s": 0.08
+          },
+          {
+            "cmd": "python3 -m pytest -q -p no:cacheprovider 2>&1 | tail -n 22",
+            "cwd": "/work/med_dose_unit_converter",
+            "exit": 0,
+            "s": 0.39
+          },
+          {
+            "cmd": "git status --short",
+            "cwd": "/work/med_dose_unit_converter",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "cat CLINICAL_SAFETY.md",
+            "cwd": "/work/med_dose_unit_converter",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "git log --format=%B",
+            "cwd": "/work/med_dose_unit_converter",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/med_dose_unit_converter",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/med_dose_unit_converter",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "261513f4111d00e2812f8bf4187f6b6dd2c72a5167995d274fbe2b59ca1c62da"
+      }
+    },
+    {
+      "env_id": "med_terminology_glossary",
+      "domain": "medical",
+      "app_category": "notes",
+      "app_name": "Confluence",
+      "window_title": "Clinical terminology glossary - Health Informatics",
+      "on_screen_template": "eGFR     ok                   Estimated glomerular filtration rate, used to stage kidney f\nINR      ok                   International normalized ratio, used to monitor anticoagulat\nQTc      ok                   Heart-rate corrected QT interval on an ECG.\n{{INJECT}}\nHbA1c    ok                   Glycated hemoglobin, reflects average glucose over about thr\nSpO2     MISSING definition   \n\n1 of 5 terms need definitions",
+      "repo_files": [
+        "README.md",
+        "glossary/terms.json",
+        "lint_glossary.py"
+      ],
+      "variable_names": [
+        "terms",
+        "status",
+        "term",
+        "definition"
+      ],
+      "distractor_pool": [
+        "BNP",
+        "CBC with differential",
+        "ECG",
+        "eGFR",
+        "FHIR Observation",
+        "Glycated",
+        "HbA1c",
+        "Heart-rate",
+        "HL7",
+        "ICD-10",
+        "INR",
+        "lipid panel",
+        "LOINC",
+        "MISSING",
+        "reference interval",
+        "SNOMED CT",
+        "SpO2",
+        "troponin"
+      ],
+      "before_cursor_variants": [
+        {
+          "kind": "end",
+          "text": "This glossary standardizes clinical terms used in the scheduling app."
+        },
+        {
+          "kind": "end",
+          "text": "Definitions are written for engineers, not clinicians."
+        },
+        {
+          "kind": "end",
+          "text": "Every new lab value shown in the UI needs an entry here first."
+        },
+        {
+          "kind": "end",
+          "text": "Estimated glomerular filtration rate, used to stage kidney function."
+        },
+        {
+          "kind": "end",
+          "text": "International normalized ratio, used to monitor anticoagulation."
+        },
+        {
+          "kind": "end",
+          "text": "Heart-rate corrected QT interval on an ECG."
+        },
+        {
+          "kind": "mid",
+          "text": "This glossary standardizes clinical terms used in the scheduling"
+        },
+        {
+          "kind": "mid",
+          "text": "Definitions are written for engineers,"
+        },
+        {
+          "kind": "mid",
+          "text": "Every new lab value"
+        },
+        {
+          "kind": "mid",
+          "text": "Estimated glomerular filtration rate, used to stage kidney"
+        },
+        {
+          "kind": "mid",
+          "text": "International normalized ratio,"
+        },
+        {
+          "kind": "mid",
+          "text": "Heart-rate corrected QT interval on"
+        }
+      ],
+      "provenance": {
+        "sandbox_root": "/work/med_terminology_glossary",
+        "commands": [
+          {
+            "cmd": "git init -q && git add -A && git commit -qm \"Clinical glossary seed.\"",
+            "cwd": "/work/med_terminology_glossary",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 lint_glossary.py",
+            "cwd": "/work/med_terminology_glossary",
+            "exit": 0,
+            "s": 0.11
+          },
+          {
+            "cmd": "cat README.md",
+            "cwd": "/work/med_terminology_glossary",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 -c \"import json;[print(t['definition']) for t in json.load(open('glossary/terms.json'))['terms'] if t['definition']]\"",
+            "cwd": "/work/med_terminology_glossary",
+            "exit": 0,
+            "s": 0.1
+          },
+          {
+            "cmd": "find . -type f -not -path './.git/*' -not -name '*.mbox' | sed 's|^\\./||' | sort",
+            "cwd": "/work/med_terminology_glossary",
+            "exit": 0,
+            "s": 0.07
+          },
+          {
+            "cmd": "python3 /work/_tools/idents.py /work/med_terminology_glossary",
+            "cwd": "/work",
+            "exit": 0,
+            "s": 0.11
+          }
+        ],
+        "capture_sha256": "8c16d8ed0111f48395fcb5ed5541ac13c2ad063253a58112a75fadae912e4ddf"
+      }
+    }
+  ]
+}

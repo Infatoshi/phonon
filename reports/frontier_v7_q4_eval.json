@@ -1,0 +1,2368 @@
+{
+  "meta": {
+    "model": "frontier-v7-clean-u24-sft",
+    "checkpoint": "/scratch/phonon_frontier/runs/frontier_v7_clean_u24_sft/final.pt",
+    "export_dir": "/scratch/phonon_frontier/exports/frontier_v7_clean_u24_sft_q4_g64",
+    "runtime": "phonon_cuda (C++17 + CUDA sm_120, affine_q4_g64)",
+    "host_gpu": "tetra GPU 1 (NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 96 GB)",
+    "decode_config": {
+      "topk": 6,
+      "temperature": 0.0,
+      "max_new": 1024,
+      "max_new_nonspeech": 512,
+      "max_ctx": 4096,
+      "repeat_4gram_ban": true
+    },
+    "hypotheses_dir_tetra": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps",
+    "hypothesis_files": {
+      "canto85": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/canto85.jsonl",
+      "extreme_nonspeech": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/extreme_nonspeech.jsonl",
+      "gt2_neg100": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/gt2_neg100.jsonl",
+      "gt2_voc100": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/gt2_voc100.jsonl",
+      "gt2_voc100_unhinted": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/gt2_voc100_unhinted.jsonl",
+      "hard500": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/hard500.jsonl",
+      "human_stress_v5": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/human_stress_v5.jsonl",
+      "libri_distractor_bias": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/libri_distractor_bias.jsonl",
+      "musan_nonspeech100": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/musan_nonspeech100.jsonl",
+      "omni_disfluency_clean": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/omni_disfluency_clean.jsonl",
+      "omni_disfluency_verbatim": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/omni_disfluency_verbatim.jsonl",
+      "pubeval_v0_default": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/pubeval_v0_default.jsonl",
+      "pubeval_v0_verbatim": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/pubeval_v0_verbatim.jsonl",
+      "t15_commands": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/t15_commands.jsonl"
+    }
+  },
+  "parameter_audit": {
+    "export_dir": "/scratch/phonon_frontier/exports/frontier_v7_clean_u24_sft_q4_g64",
+    "architecture": {
+      "model_type": "inkling2_loop_text",
+      "version": "frontier-v7-clean-u24-sft",
+      "num_hidden_layers": 24,
+      "core_loop_range": "6..17 (12 layers x 3 passes)",
+      "hidden_size": 2304,
+      "experts_exported": 80,
+      "experts_original": 128,
+      "default_topk": 4,
+      "prod_eval_topk": 6,
+      "quant_format": "affine_q4_g64"
+    },
+    "files_vs_v6": {
+      "audio_tower.safetensors": {
+        "bytes": 635002736,
+        "gb": 0.635,
+        "header_tensors": 397,
+        "logical_params": 317477504,
+        "v6_bytes": 635002736,
+        "v6_header_tensors": 397,
+        "exact_tensor_key_match_vs_v6": true,
+        "exact_bytes_match_vs_v6": true
+      },
+      "projector.safetensors": {
+        "bytes": 40144360,
+        "gb": 0.0401,
+        "header_tensors": 6,
+        "logical_params": 10035968,
+        "v6_bytes": 40144360,
+        "v6_header_tensors": 6,
+        "exact_tensor_key_match_vs_v6": true,
+        "exact_bytes_match_vs_v6": true
+      },
+      "decoder_e80_q4_g64.safetensors": {
+        "bytes": 9555882640,
+        "gb": 9.5559,
+        "header_tensors": 1082,
+        "logical_params": 16894786944,
+        "v6_bytes": 9555882640,
+        "v6_header_tensors": 1082,
+        "exact_tensor_key_match_vs_v6": true,
+        "exact_bytes_match_vs_v6": true
+      }
+    },
+    "totals": {
+      "stored_params_e80_no_drafter": 17222300416,
+      "stored_params_e80_no_drafter_B": 17.2223,
+      "disk_unified_no_drafter_bytes": 10231029736,
+      "disk_unified_no_drafter_gb": 10.231,
+      "disk_unified_no_drafter_gib": 9.528
+    }
+  },
+  "eval_results": {
+    "stress_suite_240": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/human_stress_v5.jsonl",
+      "decode_health": {
+        "n": 240,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 83,
+        "mean_tokens": 29.7,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 2183.5,
+        "total_wall_s": 73.12,
+        "rtfx": 29.9,
+        "mean_ms": 304.7
+      },
+      "combined_240": {
+        "n": 240,
+        "wer": 5.31,
+        "exact_pct": 36.7,
+        "mean_scenario_wer": 5.72
+      },
+      "scenarios": {
+        "car_highway_wind": {
+          "n": 30,
+          "wer": 5.96,
+          "exact_pct": 40.0,
+          "empty_pct": 0.0,
+          "entity_cs": 93.3,
+          "entity_flips_100": 0.0
+        },
+        "office_fan_typing_farfield": {
+          "n": 30,
+          "wer": 4.69,
+          "exact_pct": 53.3,
+          "empty_pct": 0.0,
+          "entity_cs": 95.0,
+          "entity_flips_100": 0.0
+        },
+        "hot_mic_clipping": {
+          "n": 30,
+          "wer": 3.02,
+          "exact_pct": 43.3,
+          "empty_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "voip_packet_loss": {
+          "n": 30,
+          "wer": 3.9,
+          "exact_pct": 33.3,
+          "empty_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "bt_hfp_noisy_walk": {
+          "n": 30,
+          "wer": 10.34,
+          "exact_pct": 26.7,
+          "empty_pct": 0.0,
+          "entity_cs": 94.1,
+          "entity_flips_100": 0.0
+        },
+        "hotkey_silence_pad": {
+          "n": 30,
+          "wer": 2.75,
+          "exact_pct": 56.7,
+          "empty_pct": 0.0,
+          "first_word_drop_pct": 3.3,
+          "trailing_halluc_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "itn_numbers_entities": {
+          "n": 30,
+          "wer": 12.96,
+          "exact_pct": 13.3,
+          "empty_pct": 0.0,
+          "digit_token_recall": 85.7,
+          "spelled_number_hyp_pct": 3.3,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        },
+        "anti_spont_bullets": {
+          "n": 30,
+          "wer": 2.12,
+          "exact_pct": 26.7,
+          "empty_pct": 0.0,
+          "bullet_halluc_pct": 0.0,
+          "entity_cs": 100.0,
+          "entity_flips_100": 0.0
+        }
+      },
+      "splits": {
+        "verified_human_135": {
+          "n": 135,
+          "wer": 9.21,
+          "edits": 269,
+          "ref_words": 2920,
+          "exact_pct": 35.6
+        },
+        "verified_tts_105": {
+          "n": 105,
+          "wer": 0.79,
+          "edits": 20,
+          "ref_words": 2518,
+          "exact_pct": 87.6
+        },
+        "suite_label_non_gt2_rldev_162": {
+          "n": 162,
+          "wer": 7.11,
+          "edits": 271,
+          "ref_words": 3813,
+          "exact_pct": 45.7
+        },
+        "suite_label_gt2_rldev_78": {
+          "n": 78,
+          "wer": 1.11,
+          "edits": 18,
+          "ref_words": 1625,
+          "exact_pct": 84.6
+        }
+      },
+      "by_source": {
+        "canto2_real85:acl6060_human": {
+          "n": 19,
+          "wer": 4.69,
+          "edits": 15,
+          "ref_words": 320,
+          "exact_pct": 42.1
+        },
+        "gt2_voc100:gt2_kokoro_tts": {
+          "n": 43,
+          "wer": 1.06,
+          "edits": 13,
+          "ref_words": 1225,
+          "exact_pct": 81.4
+        },
+        "hard500:afrispeech_human": {
+          "n": 34,
+          "wer": 21.47,
+          "edits": 123,
+          "ref_words": 573,
+          "exact_pct": 29.4
+        },
+        "hard500:gt2_kokoro_tts": {
+          "n": 27,
+          "wer": 0.22,
+          "edits": 2,
+          "ref_words": 893,
+          "exact_pct": 96.3
+        },
+        "omni_disfluency_clean:human": {
+          "n": 34,
+          "wer": 5.13,
+          "edits": 33,
+          "ref_words": 643,
+          "exact_pct": 47.1
+        },
+        "omni_medical_en:human": {
+          "n": 48,
+          "wer": 7.08,
+          "edits": 98,
+          "ref_words": 1384,
+          "exact_pct": 29.2
+        },
+        "rl_dev:term_eval_kokoro_tts": {
+          "n": 35,
+          "wer": 1.25,
+          "edits": 5,
+          "ref_words": 400,
+          "exact_pct": 88.6
+        }
+      },
+      "baselines_same_splits": {
+        "frontier_v6_q4": {
+          "combined_240": {
+            "n": 240,
+            "wer": 5.44,
+            "edits": 296,
+            "ref_words": 5438,
+            "exact_pct": 55.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 9.52,
+            "edits": 278,
+            "ref_words": 2920,
+            "exact_pct": 31.1
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 0.71,
+            "edits": 18,
+            "ref_words": 2518,
+            "exact_pct": 87.6
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 7.34,
+            "edits": 280,
+            "ref_words": 3813,
+            "exact_pct": 41.4
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 0.98,
+            "edits": 16,
+            "ref_words": 1625,
+            "exact_pct": 85.9
+          }
+        },
+        "nemotron_readable": {
+          "combined_240": {
+            "n": 240,
+            "wer": 11.68,
+            "edits": 635,
+            "ref_words": 5438,
+            "exact_pct": 28.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 13.36,
+            "edits": 390,
+            "ref_words": 2920,
+            "exact_pct": 30.4
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 9.73,
+            "edits": 245,
+            "ref_words": 2518,
+            "exact_pct": 26.7
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 11.78,
+            "edits": 449,
+            "ref_words": 3813,
+            "exact_pct": 29.0
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 11.45,
+            "edits": 186,
+            "ref_words": 1625,
+            "exact_pct": 28.2
+          }
+        },
+        "nemotron_hint": {
+          "combined_240": {
+            "n": 240,
+            "wer": 9.75,
+            "edits": 530,
+            "ref_words": 5438,
+            "exact_pct": 48.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 13.39,
+            "edits": 391,
+            "ref_words": 2920,
+            "exact_pct": 30.4
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 5.52,
+            "edits": 139,
+            "ref_words": 2518,
+            "exact_pct": 72.4
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 10.49,
+            "edits": 400,
+            "ref_words": 3813,
+            "exact_pct": 39.5
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 8.0,
+            "edits": 130,
+            "ref_words": 1625,
+            "exact_pct": 67.9
+          }
+        },
+        "nemotron_hint_num": {
+          "combined_240": {
+            "n": 240,
+            "wer": 8.16,
+            "edits": 444,
+            "ref_words": 5438,
+            "exact_pct": 50.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 12.33,
+            "edits": 360,
+            "ref_words": 2920,
+            "exact_pct": 30.4
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 3.34,
+            "edits": 84,
+            "ref_words": 2518,
+            "exact_pct": 77.1
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 9.57,
+            "edits": 365,
+            "ref_words": 3813,
+            "exact_pct": 40.1
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 4.86,
+            "edits": 79,
+            "ref_words": 1625,
+            "exact_pct": 73.1
+          }
+        },
+        "light_v2_fd4d10b2": {
+          "combined_240": {
+            "n": 240,
+            "wer": 6.66,
+            "edits": 362,
+            "ref_words": 5438,
+            "exact_pct": 47.9
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 11.03,
+            "edits": 322,
+            "ref_words": 2920,
+            "exact_pct": 26.7
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 1.59,
+            "edits": 40,
+            "ref_words": 2518,
+            "exact_pct": 75.2
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 8.52,
+            "edits": 325,
+            "ref_words": 3813,
+            "exact_pct": 37.0
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 2.28,
+            "edits": 37,
+            "ref_words": 1625,
+            "exact_pct": 70.5
+          }
+        },
+        "shipped_0439996b": {
+          "combined_240": {
+            "n": 240,
+            "wer": 7.72,
+            "edits": 420,
+            "ref_words": 5438,
+            "exact_pct": 38.8
+          },
+          "verified_human_135": {
+            "n": 135,
+            "wer": 11.58,
+            "edits": 338,
+            "ref_words": 2920,
+            "exact_pct": 23.7
+          },
+          "verified_tts_105": {
+            "n": 105,
+            "wer": 3.26,
+            "edits": 82,
+            "ref_words": 2518,
+            "exact_pct": 58.1
+          },
+          "suite_label_non_gt2_rldev_162": {
+            "n": 162,
+            "wer": 9.21,
+            "edits": 351,
+            "ref_words": 3813,
+            "exact_pct": 30.2
+          },
+          "suite_label_gt2_rldev_78": {
+            "n": 78,
+            "wer": 4.25,
+            "edits": 69,
+            "ref_words": 1625,
+            "exact_pct": 56.4
+          }
+        }
+      },
+      "v6_q4_reference_wer": 5.44
+    },
+    "omni_disfluency_clean": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/omni_disfluency_clean.jsonl",
+      "decode_health": {
+        "n": 250,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 48,
+        "mean_tokens": 25.6,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 1633.0,
+        "total_wall_s": 71.95,
+        "rtfx": 22.7,
+        "mean_ms": 287.8
+      },
+      "score": {
+        "n": 250,
+        "wer": 5.98,
+        "exact_pct": 12.0,
+        "filler_leak_pct": 0.0
+      },
+      "v6_q4_reference": {
+        "n": 250,
+        "wer": 5.43,
+        "exact_pct": 11.6,
+        "filler_leak_pct": 1.6
+      }
+    },
+    "omni_disfluency_verbatim": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/omni_disfluency_verbatim.jsonl",
+      "decode_health": {
+        "n": 250,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 54,
+        "mean_tokens": 30.4,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 1633.0,
+        "total_wall_s": 83.62,
+        "rtfx": 19.5,
+        "mean_ms": 334.5
+      },
+      "score": {
+        "n": 250,
+        "wer": 2.71,
+        "exact_pct": 20.4,
+        "filler_keep_pct": 100.0
+      },
+      "v6_q4_reference": {
+        "n": 250,
+        "wer": 2.51,
+        "exact_pct": 18.0,
+        "filler_keep_pct": 100.0
+      }
+    },
+    "gt2_voc100_uncapped": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/gt2_voc100.jsonl",
+      "decode_health": {
+        "n": 100,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 254,
+        "mean_tokens": 87.9,
+        "clips_ge_200_tokens": 17,
+        "total_audio_s": 2287.8,
+        "total_wall_s": 97.32,
+        "rtfx": 23.5,
+        "mean_ms": 973.2
+      },
+      "score": {
+        "n": 100,
+        "wer": 0.98,
+        "ci": 98.2,
+        "cs": 97.8,
+        "flips_100": 0.0
+      },
+      "v6_q4_reference": {
+        "n": 100,
+        "wer": 1.16,
+        "ci": 97.1,
+        "cs": 95.7,
+        "flips_100": 0.0
+      }
+    },
+    "gt2_voc100_unhinted": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/gt2_voc100_unhinted.jsonl",
+      "decode_health": {
+        "n": 100,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 254,
+        "mean_tokens": 87.9,
+        "clips_ge_200_tokens": 17,
+        "total_audio_s": 2287.8,
+        "total_wall_s": 93.3,
+        "rtfx": 24.5,
+        "mean_ms": 933.0
+      },
+      "score": {
+        "n": 100,
+        "wer": 3.28,
+        "ci": 54.3,
+        "cs": 32.7,
+        "flips_100": 0.0
+      },
+      "v6_q4_reference": {
+        "n": 100,
+        "wer": 2.97,
+        "ci": 58.3,
+        "cs": 35.3,
+        "flips_100": 0.0
+      }
+    },
+    "gt2_neg100": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/gt2_neg100.jsonl",
+      "decode_health": {
+        "n": 100,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 253,
+        "mean_tokens": 87.7,
+        "clips_ge_200_tokens": 17,
+        "total_audio_s": 2287.8,
+        "total_wall_s": 99.82,
+        "rtfx": 22.9,
+        "mean_ms": 998.2
+      },
+      "score": {
+        "n": 100,
+        "wer": 2.72,
+        "ci": 66.2,
+        "cs": 53.6,
+        "flips_100": 1.0
+      },
+      "v6_q4_reference": {
+        "n": 100,
+        "wer": 2.57,
+        "ci": 70.5,
+        "cs": 54.7,
+        "flips_100": 0.0
+      }
+    },
+    "t13_t14_t15": {
+      "t15_commands": {
+        "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/t15_commands.jsonl",
+        "decode_health": {
+          "n": 200,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 22,
+          "mean_tokens": 11.9,
+          "clips_ge_200_tokens": 0,
+          "total_audio_s": 1360.6,
+          "total_wall_s": 30.91,
+          "rtfx": 44.0,
+          "mean_ms": 154.5
+        },
+        "score": {
+          "cmd_n": 150,
+          "cmd_obey_pct": 98.0,
+          "lit_n": 50,
+          "lit_wrong_pct": 2.0,
+          "by_cmd": {
+            "bullet": "22/25",
+            "comma": "25/25",
+            "new line": "25/25",
+            "new paragraph": "25/25",
+            "period": "25/25",
+            "question mark": "25/25"
+          }
+        },
+        "v6_q4_reference": {
+          "cmd_n": 150,
+          "cmd_obey_pct": 97.3,
+          "lit_n": 50,
+          "lit_wrong_pct": 4.0,
+          "by_cmd": {
+            "bullet": "21/25",
+            "comma": "25/25",
+            "new line": "25/25",
+            "new paragraph": "25/25",
+            "period": "25/25",
+            "question mark": "25/25"
+          }
+        }
+      },
+      "t13_t14_status": {
+        "audio_exists": false,
+        "reason": "T13/T14 remain text-only refiner benchmarks (zero audio WAVs). Frontier v7 adds native 4 writing modes (minimal/casual/formal/prompt) + Before cursor continuation, verified on real audio in targeted_sanity_checks."
+      }
+    },
+    "canto85": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/canto85.jsonl",
+      "decode_health": {
+        "n": 85,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 101,
+        "mean_tokens": 26.0,
+        "clips_ge_200_tokens": 0,
+        "total_audio_s": 724.1,
+        "total_wall_s": 25.21,
+        "rtfx": 28.7,
+        "mean_ms": 296.6
+      },
+      "score": {
+        "personal_holdout": {
+          "n": 25,
+          "phonon_wer": 10.05,
+          "canto2_wer": 6.03
+        },
+        "pub_acl6060": {
+          "n": 20,
+          "phonon_wer": 5.17,
+          "canto2_wer": 6.32
+        },
+        "pub_ami": {
+          "n": 15,
+          "phonon_wer": 20.19,
+          "canto2_wer": 19.87
+        },
+        "accent_afri": {
+          "n": 10,
+          "phonon_wer": 13.22,
+          "canto2_wer": 10.92
+        },
+        "multiling_t1": {
+          "n": 15,
+          "phonon_wer": 14.56,
+          "canto2_wer": 9.2
+        },
+        "OVERALL_85": {
+          "n": 85,
+          "phonon_wer": 12.02,
+          "canto2_wer": 9.78
+        }
+      },
+      "v6_q4_reference": {
+        "personal_holdout": {
+          "n": 25,
+          "phonon_wer": 10.6,
+          "canto2_wer": 6.03
+        },
+        "pub_acl6060": {
+          "n": 20,
+          "phonon_wer": 7.76,
+          "canto2_wer": 6.32
+        },
+        "pub_ami": {
+          "n": 15,
+          "phonon_wer": 19.87,
+          "canto2_wer": 19.87
+        },
+        "accent_afri": {
+          "n": 10,
+          "phonon_wer": 14.37,
+          "canto2_wer": 10.92
+        },
+        "multiling_t1": {
+          "n": 15,
+          "phonon_wer": 14.56,
+          "canto2_wer": 9.2
+        },
+        "OVERALL_85": {
+          "n": 85,
+          "phonon_wer": 12.81,
+          "canto2_wer": 9.78
+        }
+      }
+    },
+    "hard500": {
+      "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/hard500.jsonl",
+      "decode_health": {
+        "n": 500,
+        "not_stop": 0,
+        "empty": 0,
+        "max_tokens": 261,
+        "mean_tokens": 36.7,
+        "clips_ge_200_tokens": 20,
+        "total_audio_s": 5568.7,
+        "total_wall_s": 206.82,
+        "rtfx": 26.9,
+        "mean_ms": 413.6
+      },
+      "score": {
+        "accent_afri": 16.75,
+        "accent_edacc": 21.58,
+        "noisy_svq": 12.13,
+        "multiling_t1": 11.84,
+        "entity_hard_voc": 1.3,
+        "OVERALL": 8.6,
+        "entity_hard_voc_terms": {
+          "n": 100,
+          "wer": 1.3,
+          "ci": 98.5,
+          "cs": 98.5,
+          "flips_100": 0.0
+        }
+      },
+      "multiling_t1_by_lang": {
+        "de": {
+          "n": 25,
+          "wer": 13.32
+        },
+        "es": {
+          "n": 25,
+          "wer": 7.7
+        },
+        "fr": {
+          "n": 25,
+          "wer": 11.98
+        },
+        "pt": {
+          "n": 25,
+          "wer": 16.04
+        }
+      },
+      "v6_q4_reference": {
+        "accent_afri": 16.36,
+        "accent_edacc": 21.68,
+        "noisy_svq": 11.99,
+        "multiling_t1": 11.27,
+        "entity_hard_voc": 1.82,
+        "OVERALL": 8.7,
+        "entity_hard_voc_terms": {
+          "n": 100,
+          "wer": 1.82,
+          "ci": 98.2,
+          "cs": 98.2,
+          "flips_100": 0.0
+        }
+      }
+    },
+    "nonspeech_insertion_checks": {
+      "extreme_nonspeech_106": {
+        "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/extreme_nonspeech.jsonl",
+        "decode_health": {
+          "n": 106,
+          "not_stop": 0,
+          "empty": 106,
+          "max_tokens": 0,
+          "mean_tokens": 0.0,
+          "clips_ge_200_tokens": 0,
+          "total_audio_s": 465.8,
+          "total_wall_s": 3.51,
+          "rtfx": 132.6,
+          "mean_ms": 33.2
+        },
+        "score": {
+          "n": 106,
+          "empty_pct": 100.0,
+          "halluc_words": 0,
+          "by_src": {
+            "ns_coswara": "36/36",
+            "ns_demand": "30/30",
+            "ns_esc50": "40/40"
+          },
+          "insertion_rate_pct": 0.0,
+          "words_per_clip": 0.0,
+          "words_per_audio_min": 0.0
+        },
+        "v6_q4_reference": {
+          "n": 106,
+          "empty_pct": 97.2,
+          "halluc_words": 12,
+          "by_src": {
+            "ns_coswara": "35/36",
+            "ns_demand": "30/30",
+            "ns_esc50": "38/40"
+          },
+          "insertion_rate_pct": 2.8,
+          "words_per_clip": 0.113,
+          "words_per_audio_min": 1.55
+        }
+      },
+      "musan_nonspeech_100": {
+        "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/musan_nonspeech100.jsonl",
+        "decode_health": {
+          "n": 100,
+          "not_stop": 0,
+          "empty": 100,
+          "max_tokens": 0,
+          "mean_tokens": 0.0,
+          "clips_ge_200_tokens": 0,
+          "total_audio_s": 717.6,
+          "total_wall_s": 3.86,
+          "rtfx": 186.1,
+          "mean_ms": 38.6
+        },
+        "overall": {
+          "n": 100,
+          "empty_pct": 100.0,
+          "non_empty_insertion_pct": 0.0,
+          "halluc_words": 0,
+          "words_per_clip": 0.0,
+          "words_per_audio_min": 0.0
+        },
+        "by_kind": {
+          "music": {
+            "n": 50,
+            "empty_pct": 100.0,
+            "non_empty_insertion_pct": 0.0,
+            "halluc_words": 0,
+            "words_per_clip": 0.0,
+            "words_per_audio_min": 0.0
+          },
+          "noise": {
+            "n": 50,
+            "empty_pct": 100.0,
+            "non_empty_insertion_pct": 0.0,
+            "halluc_words": 0,
+            "words_per_clip": 0.0,
+            "words_per_audio_min": 0.0
+          }
+        },
+        "v6_q4_reference": {
+          "n": 100,
+          "empty_pct": 83.0,
+          "non_empty_insertion_pct": 17.0,
+          "halluc_words": 222,
+          "words_per_clip": 2.22,
+          "words_per_audio_min": 18.56
+        }
+      }
+    },
+    "public_benchmarks": {
+      "pubeval_v0_verbatim": {
+        "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/pubeval_v0_verbatim.jsonl",
+        "decode_health": {
+          "n": 1351,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 231,
+          "mean_tokens": 49.7,
+          "clips_ge_200_tokens": 7,
+          "total_audio_s": 20855.6,
+          "total_wall_s": 410.59,
+          "rtfx": 50.8,
+          "mean_ms": 303.9
+        },
+        "overall_1351": {
+          "n": 1351,
+          "ref_words_en_norm": 52031,
+          "wer_leaderboard_en": 8.75,
+          "v6_q4_wer_leaderboard_en": 8.7,
+          "parakeet_v2_wer_leaderboard_en": 6.67,
+          "wer_phonon_norm": 10.53,
+          "parakeet_v2_wer_phonon_norm": 9.0,
+          "boot_vs_v6_q4_en": {
+            "delta_pp": 0.06,
+            "ci95": [
+              -0.3,
+              0.37
+            ],
+            "p_cand_better": 0.346,
+            "n_clips": 1351,
+            "resamples": 1000
+          },
+          "boot_vs_parakeet_v2_en": {
+            "delta_pp": 2.09,
+            "ci95": [
+              1.65,
+              2.52
+            ],
+            "p_cand_better": 0.0,
+            "n_clips": 1351,
+            "resamples": 1000
+          }
+        },
+        "by_source": {
+          "ami": {
+            "n": 250,
+            "ref_words_en_norm": 11326,
+            "wer_leaderboard_en": 10.97,
+            "v6_q4_wer_leaderboard_en": 10.51,
+            "parakeet_v2_wer_leaderboard_en": 7.36,
+            "wer_phonon_norm": 14.53,
+            "parakeet_v2_wer_phonon_norm": 8.89,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": 0.47,
+              "ci95": [
+                -0.1,
+                1.18
+              ],
+              "p_cand_better": 0.055,
+              "n_clips": 250,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 3.61,
+              "ci95": [
+                2.53,
+                4.8
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "earnings22": {
+            "n": 250,
+            "ref_words_en_norm": 10451,
+            "wer_leaderboard_en": 11.23,
+            "v6_q4_wer_leaderboard_en": 10.53,
+            "parakeet_v2_wer_leaderboard_en": 11.16,
+            "wer_phonon_norm": 13.0,
+            "parakeet_v2_wer_phonon_norm": 18.68,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": 0.7,
+              "ci95": [
+                0.11,
+                1.24
+              ],
+              "p_cand_better": 0.008,
+              "n_clips": 250,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 0.08,
+              "ci95": [
+                -1.21,
+                1.31
+              ],
+              "p_cand_better": 0.463,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "voxpopuli": {
+            "n": 200,
+            "ref_words_en_norm": 8429,
+            "wer_leaderboard_en": 6.54,
+            "v6_q4_wer_leaderboard_en": 7.01,
+            "parakeet_v2_wer_leaderboard_en": 5.16,
+            "wer_phonon_norm": 6.97,
+            "parakeet_v2_wer_phonon_norm": 5.71,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -0.47,
+              "ci95": [
+                -0.86,
+                -0.1
+              ],
+              "p_cand_better": 0.991,
+              "n_clips": 200,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 1.38,
+              "ci95": [
+                0.87,
+                1.94
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 200,
+              "resamples": 1000
+            }
+          },
+          "libri": {
+            "n": 151,
+            "ref_words_en_norm": 7107,
+            "wer_leaderboard_en": 5.22,
+            "v6_q4_wer_leaderboard_en": 5.46,
+            "parakeet_v2_wer_leaderboard_en": 2.74,
+            "wer_phonon_norm": 5.41,
+            "parakeet_v2_wer_phonon_norm": 3.31,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -0.24,
+              "ci95": [
+                -0.59,
+                0.09
+              ],
+              "p_cand_better": 0.893,
+              "n_clips": 151,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 2.48,
+              "ci95": [
+                1.92,
+                3.1
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          },
+          "fleurs": {
+            "n": 99,
+            "ref_words_en_norm": 2237,
+            "wer_leaderboard_en": 6.66,
+            "v6_q4_wer_leaderboard_en": 6.48,
+            "parakeet_v2_wer_leaderboard_en": 5.54,
+            "wer_phonon_norm": 6.75,
+            "parakeet_v2_wer_phonon_norm": 5.24,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": 0.18,
+              "ci95": [
+                -0.32,
+                0.71
+              ],
+              "p_cand_better": 0.232,
+              "n_clips": 99,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 1.12,
+              "ci95": [
+                0.25,
+                2.02
+              ],
+              "p_cand_better": 0.001,
+              "n_clips": 99,
+              "resamples": 1000
+            }
+          },
+          "acl6060": {
+            "n": 250,
+            "ref_words_en_norm": 5167,
+            "wer_leaderboard_en": 11.24,
+            "v6_q4_wer_leaderboard_en": 12.31,
+            "parakeet_v2_wer_leaderboard_en": 9.64,
+            "wer_phonon_norm": 14.23,
+            "parakeet_v2_wer_phonon_norm": 10.92,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -1.06,
+              "ci95": [
+                -4.1,
+                0.68
+              ],
+              "p_cand_better": 0.699,
+              "n_clips": 250,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 1.61,
+              "ci95": [
+                0.62,
+                2.45
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "lecture": {
+            "n": 151,
+            "ref_words_en_norm": 7314,
+            "wer_leaderboard_en": 6.64,
+            "v6_q4_wer_leaderboard_en": 6.48,
+            "parakeet_v2_wer_leaderboard_en": 2.97,
+            "wer_phonon_norm": 8.07,
+            "parakeet_v2_wer_phonon_norm": 3.66,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": 0.16,
+              "ci95": [
+                -0.46,
+                0.7
+              ],
+              "p_cand_better": 0.283,
+              "n_clips": 151,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 3.68,
+              "ci95": [
+                2.42,
+                4.86
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          }
+        }
+      },
+      "pubeval_v0_default": {
+        "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/pubeval_v0_default.jsonl",
+        "decode_health": {
+          "n": 1351,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 220,
+          "mean_tokens": 46.2,
+          "clips_ge_200_tokens": 4,
+          "total_audio_s": 20855.6,
+          "total_wall_s": 679.64,
+          "rtfx": 30.7,
+          "mean_ms": 503.1
+        },
+        "overall_1351": {
+          "n": 1351,
+          "ref_words_en_norm": 52031,
+          "wer_leaderboard_en": 10.54,
+          "v6_q4_wer_leaderboard_en": 10.44,
+          "parakeet_v2_wer_leaderboard_en": 6.67,
+          "wer_phonon_norm": 13.06,
+          "parakeet_v2_wer_phonon_norm": 9.0,
+          "boot_vs_v6_q4_en": {
+            "delta_pp": 0.1,
+            "ci95": [
+              -0.14,
+              0.33
+            ],
+            "p_cand_better": 0.222,
+            "n_clips": 1351,
+            "resamples": 1000
+          },
+          "boot_vs_parakeet_v2_en": {
+            "delta_pp": 3.87,
+            "ci95": [
+              3.3,
+              4.43
+            ],
+            "p_cand_better": 0.0,
+            "n_clips": 1351,
+            "resamples": 1000
+          }
+        },
+        "by_source": {
+          "ami": {
+            "n": 250,
+            "ref_words_en_norm": 11326,
+            "wer_leaderboard_en": 16.73,
+            "v6_q4_wer_leaderboard_en": 16.91,
+            "parakeet_v2_wer_leaderboard_en": 7.36,
+            "wer_phonon_norm": 22.71,
+            "parakeet_v2_wer_phonon_norm": 8.89,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -0.18,
+              "ci95": [
+                -0.8,
+                0.43
+              ],
+              "p_cand_better": 0.721,
+              "n_clips": 250,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 9.37,
+              "ci95": [
+                8.0,
+                10.71
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "earnings22": {
+            "n": 250,
+            "ref_words_en_norm": 10451,
+            "wer_leaderboard_en": 13.81,
+            "v6_q4_wer_leaderboard_en": 12.46,
+            "parakeet_v2_wer_leaderboard_en": 11.16,
+            "wer_phonon_norm": 18.21,
+            "parakeet_v2_wer_phonon_norm": 18.68,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": 1.35,
+              "ci95": [
+                0.69,
+                2.04
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 250,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 2.65,
+              "ci95": [
+                1.18,
+                4.12
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "voxpopuli": {
+            "n": 200,
+            "ref_words_en_norm": 8429,
+            "wer_leaderboard_en": 6.41,
+            "v6_q4_wer_leaderboard_en": 6.63,
+            "parakeet_v2_wer_leaderboard_en": 5.16,
+            "wer_phonon_norm": 6.76,
+            "parakeet_v2_wer_phonon_norm": 5.71,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -0.23,
+              "ci95": [
+                -0.58,
+                0.11
+              ],
+              "p_cand_better": 0.882,
+              "n_clips": 200,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 1.25,
+              "ci95": [
+                0.67,
+                1.93
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 200,
+              "resamples": 1000
+            }
+          },
+          "libri": {
+            "n": 151,
+            "ref_words_en_norm": 7107,
+            "wer_leaderboard_en": 5.23,
+            "v6_q4_wer_leaderboard_en": 5.53,
+            "parakeet_v2_wer_leaderboard_en": 2.74,
+            "wer_phonon_norm": 5.44,
+            "parakeet_v2_wer_phonon_norm": 3.31,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -0.3,
+              "ci95": [
+                -0.69,
+                0.09
+              ],
+              "p_cand_better": 0.921,
+              "n_clips": 151,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 2.49,
+              "ci95": [
+                1.95,
+                3.08
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          },
+          "fleurs": {
+            "n": 99,
+            "ref_words_en_norm": 2237,
+            "wer_leaderboard_en": 6.21,
+            "v6_q4_wer_leaderboard_en": 5.9,
+            "parakeet_v2_wer_leaderboard_en": 5.54,
+            "wer_phonon_norm": 6.4,
+            "parakeet_v2_wer_phonon_norm": 5.24,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": 0.31,
+              "ci95": [
+                -0.14,
+                0.86
+              ],
+              "p_cand_better": 0.095,
+              "n_clips": 99,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 0.67,
+              "ci95": [
+                -0.14,
+                1.58
+              ],
+              "p_cand_better": 0.05,
+              "n_clips": 99,
+              "resamples": 1000
+            }
+          },
+          "acl6060": {
+            "n": 250,
+            "ref_words_en_norm": 5167,
+            "wer_leaderboard_en": 10.55,
+            "v6_q4_wer_leaderboard_en": 10.59,
+            "parakeet_v2_wer_leaderboard_en": 9.64,
+            "wer_phonon_norm": 11.92,
+            "parakeet_v2_wer_phonon_norm": 10.92,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -0.04,
+              "ci95": [
+                -0.57,
+                0.54
+              ],
+              "p_cand_better": 0.526,
+              "n_clips": 250,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 0.91,
+              "ci95": [
+                0.0,
+                1.71
+              ],
+              "p_cand_better": 0.025,
+              "n_clips": 250,
+              "resamples": 1000
+            }
+          },
+          "lecture": {
+            "n": 151,
+            "ref_words_en_norm": 7314,
+            "wer_leaderboard_en": 7.49,
+            "v6_q4_wer_leaderboard_en": 7.98,
+            "parakeet_v2_wer_leaderboard_en": 2.97,
+            "wer_phonon_norm": 7.56,
+            "parakeet_v2_wer_phonon_norm": 3.66,
+            "boot_vs_v6_q4_en": {
+              "delta_pp": -0.49,
+              "ci95": [
+                -1.05,
+                0.09
+              ],
+              "p_cand_better": 0.947,
+              "n_clips": 151,
+              "resamples": 1000
+            },
+            "boot_vs_parakeet_v2_en": {
+              "delta_pp": 4.53,
+              "ci95": [
+                3.21,
+                5.75
+              ],
+              "p_cand_better": 0.0,
+              "n_clips": 151,
+              "resamples": 1000
+            }
+          }
+        }
+      },
+      "libri_distractor_bias_151": {
+        "hyp_file": "/scratch/phonon_frontier/evals/v7_clean_u24_q4/hyps/libri_distractor_bias.jsonl",
+        "decode_health": {
+          "n": 151,
+          "not_stop": 0,
+          "empty": 0,
+          "max_tokens": 204,
+          "mean_tokens": 62.1,
+          "clips_ge_200_tokens": 2,
+          "total_audio_s": 2671.0,
+          "total_wall_s": 47.31,
+          "rtfx": 56.5,
+          "mean_ms": 313.3
+        },
+        "n_distractors_per_clip": 20,
+        "unhinted_wer_leaderboard_en": 5.23,
+        "with_20_distractors_wer_leaderboard_en": 5.01,
+        "boot_distractor_minus_unhinted": {
+          "delta_pp": -0.23,
+          "ci95": [
+            -0.5,
+            -0.01
+          ],
+          "p_cand_better": 0.976,
+          "n_clips": 151,
+          "resamples": 1000
+        },
+        "false_positive_distractor_hits": 0,
+        "false_positive_rate_pct": 0.0,
+        "fp_examples": [],
+        "v6_q4_reference": {
+          "unhinted_wer_leaderboard_en": 5.53,
+          "with_20_distractors_wer_leaderboard_en": 5.63,
+          "false_positive_distractor_hits": 0
+        }
+      }
+    },
+    "targeted_sanity_checks": {
+      "writing_modes_4x10": {
+        "n_clips": 10,
+        "modes_tested": [
+          "default",
+          "minimal",
+          "casual",
+          "formal",
+          "prompt"
+        ],
+        "tag_leaks": 0,
+        "filler_leaks_by_mode": {
+          "default": 0,
+          "minimal": 0,
+          "casual": 0,
+          "formal": 0,
+          "prompt": 0
+        },
+        "distinct_from_default_counts": {
+          "minimal": 3,
+          "casual": 10,
+          "formal": 5,
+          "prompt": 3
+        },
+        "casual_lowercase_start_pct": 100.0,
+        "casual_no_trailing_period_pct": 80.0,
+        "formal_cap_and_punct_pct": 90.0,
+        "content_preservation_wer_norm": {
+          "default": {
+            "wer_norm": 5.85,
+            "edits": 10,
+            "ref_words": 171
+          },
+          "minimal": {
+            "wer_norm": 5.26,
+            "edits": 9,
+            "ref_words": 171
+          },
+          "casual": {
+            "wer_norm": 4.68,
+            "edits": 8,
+            "ref_words": 171
+          },
+          "formal": {
+            "wer_norm": 4.68,
+            "edits": 8,
+            "ref_words": 171
+          },
+          "prompt": {
+            "wer_norm": 4.68,
+            "edits": 8,
+            "ref_words": 171
+          }
+        },
+        "samples": [
+          {
+            "clip_id": "disf_3",
+            "source": "omni_disfluency_clean",
+            "ref": "What about, papyrus, made out of bamboo stuff, from the banks of the Nile.",
+            "outputs": {
+              "default": "What about, Peppers, made out of bamboo stuff from the banks of the now?",
+              "minimal": "What about, Peppers made out of bamboo stuff from the banks of the now?",
+              "casual": "what about Peppers made out of bamboo stuff from the banks of the Nile?",
+              "formal": "What about papyrus made out of bamboo stuff from the banks of the Nile?",
+              "prompt": "What about, Peppers, made out of bamboo stuff from the banks of the now?"
+            }
+          },
+          {
+            "clip_id": "disf_4",
+            "source": "omni_disfluency_clean",
+            "ref": "Because women are in every field now, I can't think of a field that they're not involved in.",
+            "outputs": {
+              "default": "Because women are in every field now. I can't think of a field that they're not involved in.",
+              "minimal": "Because women are in every field now. I can't think of a field that they're not involved in.",
+              "casual": "because women are in every field now. I can't think of a field that they're not involved in.",
+              "formal": "Because women are in every field now. I can't think of a field that they're not involved in.",
+              "prompt": "Because women are in every field now. I can't think of a field that they're not involved in."
+            }
+          },
+          {
+            "clip_id": "disf_6",
+            "source": "omni_disfluency_clean",
+            "ref": "They go, they got a lot of benefits that would go with it so.",
+            "outputs": {
+              "default": "They go, they got a lot of benefits that would go with it.",
+              "minimal": "They go, they got a lot of benefits that would go with it.",
+              "casual": "they go, they got a lot of benefits that would go with it",
+              "formal": "They go, \"Well, they got a lot of benefits that would go with it.\"",
+              "prompt": "They go, they got a lot of benefits that would go with it."
+            }
+          },
+          {
+            "clip_id": "disf_7",
+            "source": "omni_disfluency_clean",
+            "ref": "What it is for us to make mark off models, It's like, Jesus Christ.",
+            "outputs": {
+              "default": "What it is for us to make mark of models, it's like, Jesus Christ.",
+              "minimal": "What it is for us to make mark-off models, it's like, Jesus Christ.",
+              "casual": "what it is for us to make mark-off models, it's like, Jesus Christ",
+              "formal": "What it is for us to make mark-off models, it's like Jesus Christ.",
+              "prompt": "What it is for us to make mark-off models, it's like Jesus Christ."
+            }
+          },
+          {
+            "clip_id": "disf_11",
+            "source": "omni_disfluency_clean",
+            "ref": "And someone's got to do it, and be able to do it right, that's the whole thing.",
+            "outputs": {
+              "default": "And someone's got to do it and be able to do it right and that's the whole thing.",
+              "minimal": "And someone's got to do it and be able to do it, right? And that's the whole thing.",
+              "casual": "and someone's got to do it and be able to do it, right? And that's the whole thing.",
+              "formal": "And someone's got to do it and be able to do it, right? And that's the whole thing.",
+              "prompt": "And someone's got to do it and be able to do it right, and that's the whole thing."
+            }
+          },
+          {
+            "clip_id": "pub_voxpopuli_500",
+            "source": "pubeval_v0:voxpopuli",
+            "ref": "In my view, it is not a good system, but that is the current tool.",
+            "outputs": {
+              "default": "In my view, it is not a good system, but that is the current rule.",
+              "minimal": "In my view, it is not a good system, but that is the current rule.",
+              "casual": "in my view, it is not a good system, but that is the current rule",
+              "formal": "In my view, it is not a good system, but that is the current rule.",
+              "prompt": "In my view, it is not a good system, but that is the current rule."
+            }
+          },
+          {
+            "clip_id": "pub_voxpopuli_502",
+            "source": "pubeval_v0:voxpopuli",
+            "ref": "That harsh treatment was meted out by Mr Pöttering and Mr Siwiec, the Vice President replacing him later in the afternoon.",
+            "outputs": {
+              "default": "That harsh treatment was meted out by Mr Putterling and Mr Mark Sibich, the Vice President replacing him later in the afternoon.",
+              "minimal": "That harsh treatment was meted out by Mr Putterling and Mr Mark Sibich, the Vice President replacing him later in the afternoon.",
+              "casual": "that harsh treatment was meted out by Mr Pottering and Mr Mark Seychelles, the Vice President replacing him later in the afternoon",
+              "formal": "That harsh treatment was meted out by Mr Pottering and Mr Mark Sweeney, the Vice President replacing him later in the afternoon.",
+              "prompt": "That harsh treatment was meted out by Mr Pottering and Mr Mokcek, the Vice President replacing him later in the afternoon."
+            }
+          },
+          {
+            "clip_id": "pub_voxpopuli_503",
+            "source": "pubeval_v0:voxpopuli",
+            "ref": "Now that is in breach of the Rules of Procedure, where it is clearly stated how speaking time should be allocated.",
+            "outputs": {
+              "default": "That is in breach of the rules of procedure, where it is clearly stated how speaking time should be allocated.",
+              "minimal": "That is in breach of the rules of procedure, where it is clearly stated how speaking time should be allocated.",
+              "casual": "that is in breach of the rules of procedure, where it is clearly stated how speaking time should be allocated",
+              "formal": "That is in breach of the rules of procedure, where it is clearly stated how speaking time should be allocated.",
+              "prompt": "That is in breach of the rules of procedure, where it is clearly stated how speaking time should be allocated."
+            }
+          },
+          {
+            "clip_id": "pub_voxpopuli_509",
+            "source": "pubeval_v0:voxpopuli",
+            "ref": "What the Commissioner has said in these respects has been very welcome, and I hope for great support for this excellent report.",
+            "outputs": {
+              "default": "What the Commissioner has said in these respects has been very welcome and I hope for great support for this excellent report.",
+              "minimal": "What the Commissioner has said in these respects has been very welcome and I hope for great support for this excellent report.",
+              "casual": "what the Commissioner has said in these respects has been very welcome and I hope for great support for this excellent report",
+              "formal": "What the Commissioner has said in these respects has been very welcome and I hope for great support for this excellent report.",
+              "prompt": "What the Commissioner has said in these respects has been very welcome and I hope for great support for this excellent report."
+            }
+          },
+          {
+            "clip_id": "pub_voxpopuli_510",
+            "source": "pubeval_v0:voxpopuli",
+            "ref": "We would like to have a hearing on container security on both sides very soon.",
+            "outputs": {
+              "default": "We would like to have a hearing on container security on both sides very soon.",
+              "minimal": "We would like to have a hearing on container security on both sides very soon.",
+              "casual": "we would like to have a hearing on container security on both sides very soon",
+              "formal": "We would like to have a hearing on container security on both sides very soon.",
+              "prompt": "We would like to have a hearing on container security on both sides very soon."
+            }
+          }
+        ]
+      },
+      "before_cursor_5": {
+        "n_clips": 5,
+        "no_cursor_capitalized_pct": 100.0,
+        "mid_sentence_lowercased_pct": 100.0,
+        "post_sentence_capitalized_pct": 100.0,
+        "samples": [
+          {
+            "clip_id": "cur_voxpopuli_504",
+            "ref": "That gives us a unique tool in peacemaking. important",
+            "mid_prefix": "I think",
+            "sent_prefix": "Sounds good.",
+            "out_none": "That gives us a unique tool in peacemaking.",
+            "out_mid": "that gives us a unique tool in peacemaking.",
+            "out_sent": "That gives us a unique tool in peacemaking.",
+            "mid_lowercased": true,
+            "sent_capitalized": true
+          },
+          {
+            "clip_id": "cur_voxpopuli_514",
+            "ref": "What must Europe deliver when the G20 meeting is resumed in September this year?",
+            "mid_prefix": "Basically,",
+            "sent_prefix": "Thanks for checking.",
+            "out_none": "What must Europe deliver when the G20 meeting is resumed in September this year?",
+            "out_mid": "what must Europe deliver when the G20 meeting is resumed in September this year?",
+            "out_sent": "What must Europe deliver when the G20 meeting is resumed in September this year?",
+            "mid_lowercased": true,
+            "sent_capitalized": true
+          },
+          {
+            "clip_id": "cur_voxpopuli_518",
+            "ref": "We can do it if we take a new decision",
+            "mid_prefix": "Right now,",
+            "sent_prefix": "Got it.",
+            "out_none": "We can do it if we take a new decision.",
+            "out_mid": "we cannot do it if we take a new decision.",
+            "out_sent": "We can do it if we take a new decision.",
+            "mid_lowercased": true,
+            "sent_capitalized": true
+          },
+          {
+            "clip_id": "cur_voxpopuli_522",
+            "ref": "This is a step towards strong European supervision of the financial markets that have developed far beyond national borders.",
+            "mid_prefix": "Let's make sure",
+            "sent_prefix": "Let's review the update.",
+            "out_none": "This is a step towards strong European supervision of the financial markets that have developed far beyond national borders.",
+            "out_mid": "this is a step towards strong European supervision of the financial markets, which have developed far beyond national borders.",
+            "out_sent": "This is a step towards strong European supervision of the financial markets that have developed far beyond national borders.",
+            "mid_lowercased": true,
+            "sent_capitalized": true
+          },
+          {
+            "clip_id": "cur_voxpopuli_525",
+            "ref": "All they do is resist the use of a name which is part of their own ancient historical and archaeological tradition.",
+            "mid_prefix": "As we discussed,",
+            "sent_prefix": "That makes sense.",
+            "out_none": "All they do is resist the use of a name which is part of their own ancient historical and archaeological tradition.",
+            "out_mid": "all they do is resist the use of a name which is part of their own ancient historical and archaeological tradition.",
+            "out_sent": "All they do is resist the use of a name which is part of their own ancient historical and archaeological tradition.",
+            "mid_lowercased": true,
+            "sent_capitalized": true
+          }
+        ]
+      },
+      "silence_dc_floor_10": {
+        "n_clips": 10,
+        "empty_count": 10,
+        "empty_pct": 100.0,
+        "samples": [
+          {
+            "name": "zero_1s",
+            "kind": "zero",
+            "dur_s": 1.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "zero_4s",
+            "kind": "zero",
+            "dur_s": 4.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "zero_10s",
+            "kind": "zero",
+            "dur_s": 10.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "dc_pos005_2s",
+            "kind": "dc",
+            "dur_s": 2.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "dc_neg020_5s",
+            "kind": "dc",
+            "dur_s": 5.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "dc_pos080_3s",
+            "kind": "dc",
+            "dur_s": 3.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "dc_neg150_8s",
+            "kind": "dc",
+            "dur_s": 8.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "floor_1e5_3s",
+            "kind": "thermal_floor",
+            "dur_s": 3.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "floor_3e4_6s",
+            "kind": "thermal_floor",
+            "dur_s": 6.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          },
+          {
+            "name": "floor_1e3_dc02_5s",
+            "kind": "thermal_floor_dc",
+            "dur_s": 5.0,
+            "text": "",
+            "is_empty": true,
+            "tokens": 0
+          }
+        ],
+        "writing_mode_silence_4": {
+          "n_clips": 4,
+          "empty_count": 4,
+          "empty_pct": 100.0,
+          "samples": [
+            {
+              "name": "zero_4s",
+              "mode": "minimal",
+              "text": "",
+              "is_empty": true
+            },
+            {
+              "name": "dc_neg020_5s",
+              "mode": "casual",
+              "text": "",
+              "is_empty": true
+            },
+            {
+              "name": "dc_neg150_8s",
+              "mode": "formal",
+              "text": "",
+              "is_empty": true
+            },
+            {
+              "name": "floor_3e4_6s",
+              "mode": "prompt",
+              "text": "",
+              "is_empty": true
+            }
+          ]
+        }
+      }
+    }
+  },
+  "paired_bootstraps_1000": {
+    "stress_240:v7_vs_frontier_v6_q4": {
+      "delta_pp": -0.13,
+      "ci95": [
+        -0.62,
+        0.38
+      ],
+      "p_cand_better": 0.692,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:v7_vs_frontier_v6_q4": {
+      "delta_pp": -0.31,
+      "ci95": [
+        -1.15,
+        0.62
+      ],
+      "p_cand_better": 0.72,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:v7_vs_frontier_v6_q4": {
+      "delta_pp": 0.08,
+      "ci95": [
+        -0.19,
+        0.34
+      ],
+      "p_cand_better": 0.218,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_240:v7_vs_nemotron_readable": {
+      "delta_pp": -6.36,
+      "ci95": [
+        -8.14,
+        -4.71
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:v7_vs_nemotron_readable": {
+      "delta_pp": -4.14,
+      "ci95": [
+        -6.1,
+        -2.3
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:v7_vs_nemotron_readable": {
+      "delta_pp": -8.94,
+      "ci95": [
+        -12.33,
+        -6.53
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_240:v7_vs_nemotron_hint": {
+      "delta_pp": -4.43,
+      "ci95": [
+        -7.77,
+        -2.18
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:v7_vs_nemotron_hint": {
+      "delta_pp": -4.18,
+      "ci95": [
+        -6.15,
+        -2.29
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:v7_vs_nemotron_hint": {
+      "delta_pp": -4.73,
+      "ci95": [
+        -11.37,
+        -1.16
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_240:v7_vs_nemotron_hint_num": {
+      "delta_pp": -2.85,
+      "ci95": [
+        -4.58,
+        -1.36
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:v7_vs_nemotron_hint_num": {
+      "delta_pp": -3.12,
+      "ci95": [
+        -5.02,
+        -1.51
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:v7_vs_nemotron_hint_num": {
+      "delta_pp": -2.54,
+      "ci95": [
+        -5.94,
+        -0.45
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_240:v7_vs_light_v2_fd4d10b2": {
+      "delta_pp": -1.34,
+      "ci95": [
+        -2.11,
+        -0.56
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:v7_vs_light_v2_fd4d10b2": {
+      "delta_pp": -1.82,
+      "ci95": [
+        -3.09,
+        -0.62
+      ],
+      "p_cand_better": 0.997,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:v7_vs_light_v2_fd4d10b2": {
+      "delta_pp": -0.79,
+      "ci95": [
+        -1.52,
+        -0.13
+      ],
+      "p_cand_better": 0.99,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "stress_240:v7_vs_shipped_0439996b": {
+      "delta_pp": -2.41,
+      "ci95": [
+        -3.36,
+        -1.53
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 240,
+      "resamples": 1000
+    },
+    "stress_human135:v7_vs_shipped_0439996b": {
+      "delta_pp": -2.36,
+      "ci95": [
+        -3.77,
+        -0.98
+      ],
+      "p_cand_better": 0.999,
+      "n_clips": 135,
+      "resamples": 1000
+    },
+    "stress_tts105:v7_vs_shipped_0439996b": {
+      "delta_pp": -2.46,
+      "ci95": [
+        -3.58,
+        -1.47
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 105,
+      "resamples": 1000
+    },
+    "disfluency_clean_250:v7_vs_frontier_v6_q4": {
+      "delta_pp": 0.56,
+      "ci95": [
+        0.11,
+        1.04
+      ],
+      "p_cand_better": 0.008,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "disfluency_clean_250:v7_vs_nemotron_readable": {
+      "delta_pp": -2.53,
+      "ci95": [
+        -3.44,
+        -1.55
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "disfluency_clean_250:v7_vs_light_v2_fd4d10b2": {
+      "delta_pp": -3.25,
+      "ci95": [
+        -4.34,
+        -2.17
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "disfluency_clean_250:v7_vs_shipped_0439996b": {
+      "delta_pp": -1.8,
+      "ci95": [
+        -2.57,
+        -0.9
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "disfluency_verbatim_250:v7_vs_frontier_v6_q4": {
+      "delta_pp": 0.2,
+      "ci95": [
+        -0.09,
+        0.53
+      ],
+      "p_cand_better": 0.089,
+      "n_clips": 250,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:v7_vs_frontier_v6_q4": {
+      "delta_pp": -0.18,
+      "ci95": [
+        -0.54,
+        0.11
+      ],
+      "p_cand_better": 0.857,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:v7_vs_nemotron_unhinted": {
+      "delta_pp": -3.61,
+      "ci95": [
+        -5.78,
+        -2.29
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:v7_vs_nemotron_hinted": {
+      "delta_pp": -1.05,
+      "ci95": [
+        -3.37,
+        0.22
+      ],
+      "p_cand_better": 0.895,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:v7_vs_nemotron_hint_num": {
+      "delta_pp": -0.49,
+      "ci95": [
+        -2.33,
+        0.56
+      ],
+      "p_cand_better": 0.691,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:v7_vs_light_v2_fd4d10b2": {
+      "delta_pp": -0.41,
+      "ci95": [
+        -0.79,
+        0.01
+      ],
+      "p_cand_better": 0.973,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_uncapped:v7_vs_shipped_0439996b": {
+      "delta_pp": -1.07,
+      "ci95": [
+        -1.5,
+        -0.63
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_voc100_unhinted:v7_vs_frontier_v6_q4": {
+      "delta_pp": 0.31,
+      "ci95": [
+        0.04,
+        0.66
+      ],
+      "p_cand_better": 0.012,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "gt2_neg100:v7_vs_frontier_v6_q4": {
+      "delta_pp": 0.14,
+      "ci95": [
+        -0.16,
+        0.43
+      ],
+      "p_cand_better": 0.137,
+      "n_clips": 100,
+      "resamples": 1000
+    },
+    "canto85_overall:v7_vs_frontier_v6_q4": {
+      "delta_pp": -0.79,
+      "ci95": [
+        -2.59,
+        0.97
+      ],
+      "p_cand_better": 0.82,
+      "n_clips": 85,
+      "resamples": 1000
+    },
+    "canto85_overall:v7_vs_nemotron": {
+      "delta_pp": -0.85,
+      "ci95": [
+        -3.34,
+        1.61
+      ],
+      "p_cand_better": 0.726,
+      "n_clips": 85,
+      "resamples": 1000
+    },
+    "canto85_personal_holdout:v7_vs_nemotron": {
+      "delta_pp": -7.13,
+      "ci95": [
+        -11.71,
+        -2.8
+      ],
+      "p_cand_better": 1.0,
+      "n_clips": 25,
+      "resamples": 1000
+    },
+    "canto85_personal_holdout:v7_vs_frontier_v6_q4": {
+      "delta_pp": -0.55,
+      "ci95": [
+        -3.3,
+        2.35
+      ],
+      "p_cand_better": 0.64,
+      "n_clips": 25,
+      "resamples": 1000
+    },
+    "canto85_pub_acl6060:v7_vs_nemotron": {
+      "delta_pp": 0.0,
+      "ci95": [
+        -2.88,
+        2.11
+      ],
+      "p_cand_better": 0.426,
+      "n_clips": 20,
+      "resamples": 1000
+    },
+    "canto85_pub_acl6060:v7_vs_frontier_v6_q4": {
+      "delta_pp": -2.59,
+      "ci95": [
+        -4.7,
+        -0.76
+      ],
+      "p_cand_better": 0.998,
+      "n_clips": 20,
+      "resamples": 1000
+    },
+    "canto85_pub_ami:v7_vs_nemotron": {
+      "delta_pp": 5.05,
+      "ci95": [
+        1.14,
+        8.55
+      ],
+      "p_cand_better": 0.001,
+      "n_clips": 15,
+      "resamples": 1000
+    },
+    "canto85_pub_ami:v7_vs_frontier_v6_q4": {
+      "delta_pp": 0.32,
+      "ci95": [
+        -3.04,
+        3.15
+      ],
+      "p_cand_better": 0.376,
+      "n_clips": 15,
+      "resamples": 1000
+    },
+    "canto85_accent_afri:v7_vs_nemotron": {
+      "delta_pp": -6.9,
+      "ci95": [
+        -17.71,
+        2.01
+      ],
+      "p_cand_better": 0.911,
+      "n_clips": 10,
+      "resamples": 1000
+    },
+    "canto85_accent_afri:v7_vs_frontier_v6_q4": {
+      "delta_pp": -1.15,
+      "ci95": [
+        -7.65,
+        3.88
+      ],
+      "p_cand_better": 0.596,
+      "n_clips": 10,
+      "resamples": 1000
+    },
+    "canto85_multiling_t1:v7_vs_nemotron": {
+      "delta_pp": 8.05,
+      "ci95": [
+        2.43,
+        13.31
+      ],
+      "p_cand_better": 0.001,
+      "n_clips": 15,
+      "resamples": 1000
+    },
+    "canto85_multiling_t1:v7_vs_frontier_v6_q4": {
+      "delta_pp": 0.0,
+      "ci95": [
+        -6.7,
+        5.22
+      ],
+      "p_cand_better": 0.465,
+      "n_clips": 15,
+      "resamples": 1000
+    },
+    "hard500_overall:v7_vs_frontier_v6_q4": {
+      "delta_pp": -0.1,
+      "ci95": [
+        -0.95,
+        0.57
+      ],
+      "p_cand_better": 0.569,
+      "n_clips": 500,
+      "resamples": 1000
+    },
+    "pubeval_v0_verbatim:v7_vs_frontier_v6_q4_en": {
+      "delta_pp": 0.06,
+      "ci95": [
+        -0.3,
+        0.37
+      ],
+      "p_cand_better": 0.346,
+      "n_clips": 1351,
+      "resamples": 1000
+    },
+    "pubeval_v0_verbatim:v7_vs_parakeet_v2_en": {
+      "delta_pp": 2.09,
+      "ci95": [
+        1.65,
+        2.52
+      ],
+      "p_cand_better": 0.0,
+      "n_clips": 1351,
+      "resamples": 1000
+    },
+    "pubeval_v0_default:v7_vs_frontier_v6_q4_en": {
+      "delta_pp": 0.1,
+      "ci95": [
+        -0.14,
+        0.33
+      ],
+      "p_cand_better": 0.222,
+      "n_clips": 1351,
+      "resamples": 1000
+    },
+    "pubeval_v0_default:v7_vs_parakeet_v2_en": {
+      "delta_pp": 3.87,
+      "ci95": [
+        3.3,
+        4.43
+      ],
+      "p_cand_better": 0.0,
+      "n_clips": 1351,
+      "resamples": 1000
+    }
+  },
+  "raw_failure_samples": {
+    "human_stress_v5_worst_3": [
+      {
+        "idx": 198,
+        "scenario": "itn_numbers_entities",
+        "src_suite": "hard500",
+        "edits": 20,
+        "ref_words": 17,
+        "v6_edits": 16,
+        "ref": "Qb 150 w/dialysate and replacement fluid both w/0 K. Stopped CVVHDF at 0130 on 5.",
+        "v7_hyp": "Q.B.150W/Dialyze/Dialyze-/Dialyze./Replacement. Tube.W/O.K. Stop.C.B.V.H.D.F.At.0.1.3.0.On.5.",
+        "v6_hyp": "QB 15 W/the site/the site/replacement product bott/W/O. Stop CVV/HD/F/0/1/3/0/on/5."
+      },
+      {
+        "idx": 130,
+        "scenario": "bt_hfp_noisy_walk",
+        "src_suite": "hard500",
+        "edits": 17,
+        "ref_words": 23,
+        "v6_edits": 19,
+        "ref": "Nollywood actress, Genevieve Nnaji, on Wednesday returned to Instagram as she shared a video of herself, where she was painting on a canvass.",
+        "v7_hyp": "Newood acts as a bishop nazi on Monday, with Tommy Saunders appearing as a video of her song where she was singing on a cover.",
+        "v6_hyp": "Noel Wood appears in a video Nazi on Monday evening at 10:00, and he shared a video of his song where he was singing on a carousel."
+      },
+      {
+        "idx": 2,
+        "scenario": "car_highway_wind",
+        "src_suite": "hard500",
+        "edits": 10,
+        "ref_words": 24,
+        "v6_edits": 8,
+        "ref": "Their standpoint is that other zones in the North should be allowed to bid for the position in the interest of equity and fairness.",
+        "v7_hyp": "First, point is that Amazon's own market should be allowed to compete on the position in the interest of equality and fairness.",
+        "v6_hyp": "First, point is that cannibals in the navy should be allowed to bite from the position in the interest of equality and fairness."
+      }
+    ],
+    "musan_nonspeech100_worst_3": [],
+    "pubeval_v0_verbatim_worst_3": [
+      {
+        "idx": 11,
+        "id": "ami_e24c9193e9",
+        "source": "ami",
+        "edits_en": 40,
+        "ref_words_en": 169,
+        "v6_edits_en": 13,
+        "parakeet_edits_en": 7,
+        "ref": "RIGHT ACTUALLY YEAH LIKE UM ANOTHER COMMON THING LIKE IF WE HAVE IT SO IT'S SET UP THAT UM IF YOU DOUBLE CLICK AND IT GOES TO A DEFAULT THING ON THE MENU I MEAN THAT'S KIND OF A TYPICAL KINDA ACTION THAT WOULD HAPPEN IF YOU DOUBLE CLICK ON A PARTICULAR TOPIC OR SOMETHING THEN IT GOES TO SORT OF A LIKE A DEFAULT VIEW SO IT'LL BE LIKE ALL THE UM CASES OF THAT TOPIC EITHER WHATEVER WE DECIDE THE DEFAULT TO BE WHETHER IT'S IN ALL MEETINGS OR JUST IN ONE MEETING AND JUST SHOW UP THE THE PARTICULAR INSTANCES OF THAT TOPIC IN A MEETING LIKE I'M JUST THINKING TO HAVE THE DEFAULT THERE SO IF SOMEBODY KNOWS EXACTLY WHAT THEY WANNA DO AND WE KNOW THAT THAT'S THE MOST COMMON THING THAT'S GONNA HAPPEN SO THE DOUBLE CLICK WILL DO THAT AND SO SAVE THEM THE TROUBLE OF RIGHT CLICKING AND CHOOSING THE ITEM ON THE MENU",
+        "v7_hyp": "Right. Actually yeah, another common thing: if we have it set up so that if you double-click and it goes to a default thing on the menu, that's a typical action that would happen. If you double-click on a particular topic or something, then it goes to a sort of default view. It'll be like all the cases of that topic, either whatever we decide the default to be (whether it's in all meetings or just in one meeting) and just show the particular instances of that topic in the meeting. Just think of having the default there so if somebody knows exactly what they want to do, we know that that's the most common thing that's going to happen. The double-click will do that and just save them the trouble of right-clicking and choosing the item on the menu.",
+        "v6_hyp": "Right. Actually, yeah, like another common thing, like if we have it set up that, if you double-click and it goes to a default thing on the menu, I mean that's kind of a typical kind of action that would happen. If you double-click on a particular topic or something, then it goes to sort of a default view. So it'll be like all the, cases of that topic, either whatever we decide the default to be, whether it's in all meetings or just in one meeting and just up the particular instances of that topic in the meeting. And just think to have the default there so if somebody knows exactly what they want to do and we know that that's the most common thing that's going to happen, so the double-click will do that and just save them the trouble of right-clicking and choosing the item on the menu.",
+        "parakeet_hyp": "Right. Actually, yeah, like um another common thing, like if we have it so set up that um if you double click and it goes to a default thing on the menu, I mean that's kind of a typical kind of action that would happen. If you double click on a particular topic or something then it goes to sort of a like a default view. So it'll be like all the um cases of that topic, either whatever we decide the default to be, whether it's in all meetings or just in one meeting and just show up the the particular. instances of that topic in the meeting. Like and just think to have the default there, so if somebody knows exactly what they want to do and we know that that's the most common thing that's going to happen. So the double click will do that and just save them the trouble of right clicking and choosing the item on the menu."
+      },
+      {
+        "idx": 340,
+        "id": "earnings22_0dbe69a764",
+        "source": "earnings22",
+        "edits_en": 39,
+        "ref_words_en": 148,
+        "v6_edits_en": 40,
+        "parakeet_edits_en": 33,
+        "ref": "They are picking up. Uh, the um, the clear business, and again, and the success of uh, some of the programs we are conducting together with, um, some of the partners, uh, like inaudible or inter inaudible develop products, uh, is uh, growing very, very nicely. And on top of it, uh, when it comes to the base business, uh, we are weeks away from the launching the inaudible SA, you know? Uh, we are the- the only company that uh, will be able to carry that product on, um, on the platform. And uh, very excited about that. Last but not least, uh, is a big comment on inaudible uh, we have 700 hospital in the U.S. that today are… They are showing customers. And uh, we are on the verge of launching inaudible in the U.S. with TB and the rest of the menu. So, i I'm very excited uh, to be honest with you about the base business.",
+        "v7_hyp": "Uh, the, um, the clear business and again, and the success of, uh, some of the programs we are conducting together with, um, some of the partners, uh, like the Cajun or, uh, internal development products, uh, is, uh, growing very, very nicely, and on top of it, uh, when it comes to the base business, uh, we are a week away from launching the, the MME, as I said, you know, uh, we're the, the only company that will be able to carry that product on the, on the platform, and, uh, very, uh, excited about that. Last but not least, uh, as I did comment on the Lazon Access, uh, we have 7 and 10 hospitals in the US that today, uh, they are serving customers, and, uh we are on the verge of launching the Lazon Access in the US with TB and the rest of the menu, so, so I, I'm very excited to be honest with you about the base business.",
+        "v6_hyp": "Uh, the, um, the clear business and again, and the success of, uh, some of the programs we are conducting together with, um, some of the partners, uh, like the Cajun or, uh, internal development products, uh, is, uh, growing very, very nicely. And on top of it, uh, when it comes to the base business, uh, we are a week away from launching the, the MME at say, you know, uh, we're the, the only company that will be able to carry that product on the, on the platform and, uh, very, uh, excited about that. Last but not least, uh, as I did comment on Elias's success, uh, we have 7 and a half hospital in the US that today are serving customers and, uh, we were on the verge of launching the Elias's in the US with TB and the rest of the menu, so, so I, I'm very excited to be honest with you about the base business.",
+        "parakeet_hyp": "they are picking up. The clear business and again and the success of some of the programs we are conducting together with some of the partners like the Cadgen or internally developed products is growing very, very nicely. And on top of it, when it comes to the base business, we are weeks away from launching the the Mimet assay, we are the only company that will be able to carry that product on the on the platform and very excited about that. Last but not least, as I did comment on the Liazone XS, we have seven hundred hospitals in the US that today are diazoin customers, and we're on the verge of launching the Liazone XS in the US with TB and the rest of the menus. So I am very excited, to be honest with you, about the base business."
+      },
+      {
+        "idx": 37,
+        "id": "ami_3aceb9a8bb",
+        "source": "ami",
+        "edits_en": 38,
+        "ref_words_en": 137,
+        "v6_edits_en": 30,
+        "parakeet_edits_en": 24,
+        "ref": "DO YOU SEE WHAT I MEAN SO AND THEN IT'S GOT INSIDE IT'S GOT A LINK FOR IT'S GOT A IT'S GOT THE N SPEAKER'S NAME AND THEN IT'S GOT THEIR PERCENTAGE FOR THAT THING SO IT CAN EITHER COME BACK AS A YOU CAN HAVE THE HASH TABLE OR YOU CAN HAVE IT RETURNED AS A VECTOR AND IT WILL SAY NOISE UH JUST A STRING IS NOISE W X. PERCENT IT WILL SAY VECTOR THIS COU I DON'T KNOW WHATEVER W YOU CAN EITHER HAVE IT TH YOU COULD EITHER HAVE IT YOU COULD I HAVE IT LIKE AN EMBEDDED IN VECTOR OR ARRAY OF STRINGS AND EACH ONE REPRESENTS ONE PERSON OR WHATEVER WHAT THE WHAT THE EASIEST THING DEC HOW HOW YOU WANNA DISPLAY IT OKAY",
+        "v7_hyp": "Do you say I mean, so and then it's got inside, it's got a link, it's gotten the speaker's name, and then it' got their percentage for that thing. So you can either come back as a hash table or you can have it returned as a vector and it will say \"noise\" as just a string, \"noise x%\". It will say a vector that's, I don't know, whatever. You can either have it, you can even have it, you could have an embedded array of strings and each one represents one person or whatever. What the easiest thing to display is how you want to display it. Okay.",
+        "v6_hyp": "Do you say I mean, so and then it's got inside, it's got a link, it's g- it's got then speaker's name and then it' got their percentage for that thing. So it can either come back as a you can have the hash table or you can have it returned as a vector and it will say \"noise\", it's just the strings \"noise\", \"x%\". It will say a vector that's co- I don't know whatever. You can either have you can even have it you could have a like an embedded a vector or array of strings and each one represents one person or whatever. What the what the easiest thing to dis how you want to display it. Okay.",
+        "parakeet_hyp": "Do you see what I mean? So and then it's got inside it's got a link, it's got a it's got the speaker's name and then it's got their percentage for that thing. So it can either come back as a ha you can have the hash table or you can have it returned as a vector and it will say noise it's just as strings, noise X percent. It will say a vector that's cool, I don't know, whatever. You can either have a You can either have a you could have like an embedded a vector or array of strings and each one represents one person or whatever. What the what the easiest thing to dis how how you want to display it."
+      }
+    ]
+  }
+}

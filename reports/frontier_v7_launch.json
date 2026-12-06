@@ -1,0 +1,203 @@
+{
+  "generated_at_cst": "2026-12-01 14:06:30 CST",
+  "run_name": "frontier_v7_clean_u24_sft",
+  "status": "running_verified",
+  "hardware_compliance": {
+    "host": "tetra",
+    "gpu_index": 1,
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "gpu_uuid": "GPU-39d157ef-e9a6-db47-4bf1-7b20e2859a34",
+    "docker_gpu_flag": "--gpus '\"device=1\"'",
+    "gpus_0_2_3_untouched": true
+  },
+  "architecture_and_recipe": {
+    "decision": "Keep Qwen3-ASR-1.7B 24-layer audio_tower (317.5M BF16, ALL 24 layers unfrozen, conv frozen) + AudioProjector (10.0M) + Inkling-2-Mini E=80 LoRA (r=128, router r=64, topk_cycle=[4,6]) initialized from /scratch/phonon_frontier/soups/soup_v6_clean2.pt. Rejected swapping in Parakeet TDT 0.6B v2 FastConformer because Parakeet v2 is English-only (would destroy DE/ES/FR/PT and FR/DE medical), would require random-init projector alignment discarding v5/v6 multi-round SFT+GRPO convergence, and would break phonon_cuda/anvil_server/MLX/Vulkan runtimes. Root-cause audit of v6_clean_dict_sft/steps.jsonl proved the 2x clean-mic English gap vs Parakeet was caused by clean-mic data starvation (only 403/28,800 = 1.4% clean_en clips, 83% heavy-DSP degraded = ~68 true clean-mic clips; 0% VoxPopuli EN; 0% dev/tech lectures; 20% TTS) plus frozen audio_tower (unfreeze_top=0).",
+    "init_ckpt": "/scratch/phonon_frontier/soups/soup_v6_clean2.pt",
+    "recipe_path": "/scratch/phonon_frontier/configs/v7_clean_frontier_sft.json",
+    "launcher_path": "/scratch/phonon_frontier/scripts/launch_frontier_v7.sh",
+    "pools_pkl": "/data/phonon/frontier_v5_data/pools_v7.pkl",
+    "leak_audit_json": "/data/phonon/frontier_v5_data/leak_audit_v7.json",
+    "trainable_params_M": 372.6,
+    "unfreeze_top": 24,
+    "freeze_tower_conv": true,
+    "topk_cycle": [4, 6],
+    "optim": {
+      "type": "AdamW (fused=True)",
+      "tower_lr": 6.5e-6,
+      "bottom_tower_lr_mult": 0.25,
+      "proj_lr": 2.0e-5,
+      "lora_lr": 1.5e-5,
+      "warmup_steps": 150,
+      "cosine_min_ratio": 0.10,
+      "weight_decay": 0.01,
+      "grad_clip": 1.0
+    }
+  },
+  "data_audit": {
+    "total_rows_audited": 290352,
+    "num_pools": 24,
+    "audit_pass": true,
+    "tts_rows": 0,
+    "personal_data_rows": 0,
+    "eval_leaks": 0,
+    "clean_filler_rows": 0,
+    "vocab_bank_size": 1552,
+    "key_v7_additions": {
+      "libri_clean": 27262,
+      "voxpopuli_en": 12545,
+      "dictmine_tech_ccby": 4458,
+      "spoken_cmd_real": 1200,
+      "musan_nonspeech": 2400
+    },
+    "pool_mix_weights": {
+      "clean_english_core_46pct": {
+        "libri_clean": 0.140,
+        "voxpopuli_en": 0.090,
+        "earnings22": 0.100,
+        "dictmine_tech_ccby": 0.070,
+        "clean_en": 0.060,
+        "dsp_pool_scale": "0.20-0.22 (78-80% untouched clean-mic audio)"
+      },
+      "spontaneous_disfluency_15pct": {
+        "spont_clean": 0.110,
+        "omni_disfluency": 0.040,
+        "verbatim_prob_dual": 0.30,
+        "strict_filler_clean": true
+      },
+      "accents_stress_medical_16pct": {
+        "acc_global": 0.030,
+        "afri": 0.050,
+        "omni_medical_en": 0.030,
+        "whisper_real_train": 0.015,
+        "omni_quiet_real": 0.010,
+        "omni_bt_hfp_8k": 0.015,
+        "omni_fast_speech": 0.010
+      },
+      "multilingual_10pct": {
+        "ml_cased": 0.055,
+        "fleurs_ml": 0.025,
+        "omni_medical_fr": 0.012,
+        "omni_medical_de": 0.008
+      },
+      "commands_and_literal_restraint_4p5pct": {
+        "spoken_cmd_real": 0.020,
+        "cmd_lit_neg": 0.020,
+        "cmd_lit_real": 0.005
+      },
+      "silence_and_nonspeech_immunity_8p5pct": {
+        "musan_nonspeech": 0.045,
+        "extreme_ns": 0.025,
+        "omni_nonspeech": 0.015,
+        "synthetic_silence_or_dc_prob": 0.20
+      }
+    },
+    "conditioning": {
+      "writing_modes": ["minimal", "casual", "formal", "prompt"],
+      "writing_mode_prob": 0.52,
+      "before_cursor_prob": 0.12,
+      "real_pos_vocab_prob": 0.28,
+      "distractor_vocab_prob": 0.32
+    }
+  },
+  "step0_profile_gate": {
+    "measured_bf16_peak_tflops_tetra_rtx_pro_6000": 409.0,
+    "analytical_linear_gflops_per_tok": 14.355,
+    "slow_path_fallbacks": "none (opt_moe=True, opt_kernels=True, opt_attn=True, fused AdamW, SM120 BlockScaled CUTLASS GEMM, Triton FA2, fused softcap CE)",
+    "bc24_baseline": {
+      "log": "/scratch/phonon_frontier/logs/v7_step0_prof_bc24.log",
+      "steps_measured": 26,
+      "p50_step_ms": 553.3,
+      "p95_step_ms": 609.1,
+      "med_ms": {"data_ms": 0.9, "enc_ms": 43.6, "dec_ms": 179.3, "bwd_ms": 313.2, "opt_ms": 13.0},
+      "gpu_share_pct": 99.2,
+      "tok_s": 8921,
+      "peak_vram_gb": 70.92,
+      "achieved_tflops": 128.1,
+      "mfu_pct": 31.3
+    },
+    "bc32_sweep": {
+      "log": "/scratch/phonon_frontier/logs/v7_step0_prof_bc32.log",
+      "steps_measured": 16,
+      "p50_step_ms": 527.7,
+      "p95_step_ms": 594.9,
+      "med_ms": {"data_ms": 0.7, "enc_ms": 46.5, "dec_ms": 166.0, "bwd_ms": 299.1, "opt_ms": 12.7},
+      "gpu_share_pct": 99.4,
+      "tok_s": 12065,
+      "peak_vram_gb": 80.59,
+      "live_143step_vram_gb": 94.05,
+      "achieved_tflops": 173.2,
+      "mfu_pct": 42.3,
+      "decision_note": "During initial live launch, bc=32 reached 94.05/97.89 GB VRAM by step 143 on a 7,859-tok batch (only 3.8 GB margin). Stepped back to bc=28 for 12.7 GB OOM-safe headroom across all 6,000 steps while preserving 11,440 tok/s (+28.2% vs bc=24)."
+    },
+    "nsys_10step_capture_bc32": {
+      "report_path": "/scratch/phonon_frontier/logs/nsys_v7/v7_bc32_10steps.nsys-rep",
+      "sqlite_path": "/scratch/phonon_frontier/logs/nsys_v7/v7_bc32_10steps.sqlite",
+      "span_ms": 7318.2,
+      "kernels_launched": 141330,
+      "gpu_busy_pct_traced": 85.54,
+      "host_gap_pct_traced": 14.46,
+      "gaps_gt_2ms_per_step_ms": 17.9,
+      "kernel_census_pct": {
+        "GEMM_MoE_Quant_SM120": 60.2,
+        "Attention_Triton_FA2": 16.8,
+        "Elementwise_Norm_Fused": 14.0,
+        "Copy_Index": 5.9,
+        "Conv_STFT": 2.0,
+        "Loss_Fused_Softcap_CE": 1.0,
+        "Optimizer_Fused_AdamW": 0.1
+      },
+      "note": "CUPTI+OSRT tracing across 14,133 kernel launches/step added ~200 ms/step launch overhead (527.7 ms untraced -> 729.4 ms traced); untraced GPU busy share is 99.4%."
+    },
+    "bc28_production_live": {
+      "steps_verified": 165,
+      "p50_step_ms": 487.2,
+      "p95_step_ms": 609.1,
+      "med_ms": {"data_ms": 1.1, "enc_ms": 47.0, "dec_ms": 150.7, "bwd_ms": 268.9, "opt_ms": 15.9},
+      "gpu_share_pct": 99.0,
+      "tok_s": 11440.4,
+      "peak_vram_gb": 84.27,
+      "nvidia_smi_used_mib": 85202,
+      "nvidia_smi_total_mib": 97887,
+      "gpu_power_w": 566.92,
+      "gpu_temp_c": 79.46,
+      "achieved_tflops": 164.2,
+      "mfu_pct": 40.2
+    }
+  },
+  "detached_run_receipt": {
+    "container_name": "frontier_v7_clean_u24_sft",
+    "container_id": "74925086a4cb",
+    "wrapper_pid": 3427123,
+    "train_pid_host": 3427203,
+    "run_dir": "/scratch/phonon_frontier/runs/frontier_v7_clean_u24_sft",
+    "log_path": "/scratch/phonon_frontier/runs/frontier_v7_clean_u24_sft/train.log",
+    "steps_jsonl": "/scratch/phonon_frontier/runs/frontier_v7_clean_u24_sft/steps.jsonl",
+    "pid_file": "/scratch/phonon_frontier/runs/frontier_v7_clean_u24_sft/run.pid",
+    "done_marker": "/scratch/phonon_frontier/runs/frontier_v7_clean_u24_sft/DONE",
+    "exit_status_file": "/scratch/phonon_frontier/runs/frontier_v7_clean_u24_sft/EXIT_STATUS",
+    "batch_clips": 28,
+    "grad_accum": 1,
+    "total_steps": 6000,
+    "total_clips_planned": 168000,
+    "approx_total_tokens_M": 33.5,
+    "checkpoint_save_every_steps": 1500,
+    "checkpoint_cadence_min": 12.2,
+    "save_opt_resumable": true,
+    "keep_last_state": 2,
+    "verified_first_steps": {
+      "n_logged": 165,
+      "nans": 0,
+      "mean_loss_steps_1_25": 0.2800,
+      "mean_loss_steps_51_75": 0.3143,
+      "mean_loss_steps_76_100": 0.2786,
+      "mean_loss_steps_126_150": 0.2670,
+      "mean_loss_steps_151_165": 0.2675,
+      "mean_gnorm_steps_1_25": 4.700,
+      "mean_gnorm_steps_126_150": 3.385,
+      "steady_state_tok_s": 11440.4,
+      "p50_step_ms": 487.2
+    },
+    "eta_minutes_remaining": 48,
+    "eta_cst": "2026-12-01 14:55 CST"
+  }
+}

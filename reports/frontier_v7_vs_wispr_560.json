@@ -1,0 +1,388 @@
+{
+  "n_clips": 560,
+  "norm": "whisper_en_paren_safe",
+  "overall": {
+    "parakeet": {
+      "wer": 7.66,
+      "sub_pct": 3.88,
+      "del_pct": 2.2,
+      "ins_pct": 1.59,
+      "len_ratio": 0.9939,
+      "ref_words": 14880
+    },
+    "wispr_asr": {
+      "wer": 7.68,
+      "sub_pct": 3.61,
+      "del_pct": 2.04,
+      "ins_pct": 2.04,
+      "len_ratio": 1.0,
+      "ref_words": 14880
+    },
+    "wispr_llm": {
+      "wer": 11.47,
+      "sub_pct": 4.11,
+      "del_pct": 5.5,
+      "ins_pct": 1.85,
+      "len_ratio": 0.9635,
+      "ref_words": 14880
+    },
+    "v7_verb": {
+      "wer": 8.84,
+      "sub_pct": 4.48,
+      "del_pct": 2.23,
+      "ins_pct": 2.13,
+      "len_ratio": 0.999,
+      "ref_words": 14880
+    },
+    "v7_def": {
+      "wer": 9.52,
+      "sub_pct": 4.21,
+      "del_pct": 3.74,
+      "ins_pct": 1.57,
+      "len_ratio": 0.9783,
+      "ref_words": 14880
+    },
+    "v6_verb": {
+      "wer": 8.78,
+      "sub_pct": 4.48,
+      "del_pct": 2.11,
+      "ins_pct": 2.2,
+      "len_ratio": 1.0009,
+      "ref_words": 14880
+    },
+    "v6_def": {
+      "wer": 9.91,
+      "sub_pct": 4.27,
+      "del_pct": 4.06,
+      "ins_pct": 1.58,
+      "len_ratio": 0.9752,
+      "ref_words": 14880
+    }
+  },
+  "by_set": {
+    "acl6060": {
+      "n": 120,
+      "parakeet": 10.08,
+      "wispr_asr": 9.6,
+      "wispr_llm": 11.65,
+      "v7_verb": 11.09,
+      "v7_def": 10.65
+    },
+    "ami": {
+      "n": 50,
+      "parakeet": 8.21,
+      "wispr_asr": 6.29,
+      "wispr_llm": 20.25,
+      "v7_verb": 10.6,
+      "v7_def": 16.89
+    },
+    "earnings22": {
+      "n": 120,
+      "parakeet": 13.22,
+      "wispr_asr": 13.77,
+      "wispr_llm": 18.86,
+      "v7_verb": 13.31,
+      "v7_def": 13.92
+    },
+    "fleurs": {
+      "n": 90,
+      "parakeet": 5.06,
+      "wispr_asr": 3.98,
+      "wispr_llm": 5.31,
+      "v7_verb": 5.75,
+      "v7_def": 5.41
+    },
+    "lecture": {
+      "n": 60,
+      "parakeet": 2.37,
+      "wispr_asr": 2.62,
+      "wispr_llm": 7.7,
+      "v7_verb": 4.31,
+      "v7_def": 4.65
+    },
+    "libri": {
+      "n": 50,
+      "parakeet": 3.34,
+      "wispr_asr": 3.47,
+      "wispr_llm": 3.93,
+      "v7_verb": 4.72,
+      "v7_def": 4.91
+    },
+    "voxpopuli": {
+      "n": 70,
+      "parakeet": 6.5,
+      "wispr_asr": 8.49,
+      "wispr_llm": 8.59,
+      "v7_verb": 8.34,
+      "v7_def": 8.24
+    }
+  },
+  "bootstraps": {
+    "parakeet_vs_wispr_asr": {
+      "delta_pp": -0.02,
+      "ci95": [
+        -0.63,
+        0.53
+      ],
+      "p_cand_better": 0.501
+    },
+    "v7_verb_vs_wispr_asr": {
+      "delta_pp": 1.16,
+      "ci95": [
+        0.47,
+        1.83
+      ],
+      "p_cand_better": 0.001
+    },
+    "v7_def_vs_wispr_llm": {
+      "delta_pp": -1.95,
+      "ci95": [
+        -2.73,
+        -1.18
+      ],
+      "p_cand_better": 1.0
+    },
+    "v7_def_vs_v6_def": {
+      "delta_pp": -0.38,
+      "ci95": [
+        -0.76,
+        -0.01
+      ],
+      "p_cand_better": 0.976
+    },
+    "wispr_llm_vs_wispr_asr": {
+      "delta_pp": 3.79,
+      "ci95": [
+        3.15,
+        4.46
+      ],
+      "p_cand_better": 0.0
+    },
+    "v7_def_vs_v7_verb": {
+      "delta_pp": 0.69,
+      "ci95": [
+        0.24,
+        1.17
+      ],
+      "p_cand_better": 0.003
+    }
+  },
+  "behavior": {
+    "ref": {
+      "filler_clips_pct": 17.68,
+      "filler_tokens": 214,
+      "discourse_markers": 92,
+      "paren_clips": 10,
+      "html_list_clips": 0,
+      "multiline_clips": 0,
+      "digit_chars": 395,
+      "ends_punct_pct": 74.3
+    },
+    "parakeet": {
+      "filler_clips_pct": 8.39,
+      "filler_tokens": 103,
+      "discourse_markers": 89,
+      "paren_clips": 0,
+      "html_list_clips": 0,
+      "multiline_clips": 0,
+      "digit_chars": 234,
+      "ends_punct_pct": 90.7
+    },
+    "wispr_asr": {
+      "filler_clips_pct": 5.18,
+      "filler_tokens": 57,
+      "discourse_markers": 97,
+      "paren_clips": 0,
+      "html_list_clips": 0,
+      "multiline_clips": 0,
+      "digit_chars": 173,
+      "ends_punct_pct": 96.6
+    },
+    "wispr_llm": {
+      "filler_clips_pct": 0.0,
+      "filler_tokens": 0,
+      "discourse_markers": 59,
+      "paren_clips": 21,
+      "html_list_clips": 3,
+      "multiline_clips": 12,
+      "digit_chars": 461,
+      "ends_punct_pct": 82.5
+    },
+    "v7_verb": {
+      "filler_clips_pct": 25.36,
+      "filler_tokens": 305,
+      "discourse_markers": 94,
+      "paren_clips": 0,
+      "html_list_clips": 0,
+      "multiline_clips": 0,
+      "digit_chars": 391,
+      "ends_punct_pct": 89.1
+    },
+    "v7_def": {
+      "filler_clips_pct": 0.18,
+      "filler_tokens": 6,
+      "discourse_markers": 77,
+      "paren_clips": 0,
+      "html_list_clips": 0,
+      "multiline_clips": 0,
+      "digit_chars": 405,
+      "ends_punct_pct": 90.4
+    },
+    "rewrite_rate_pct": {
+      "wispr_llm_vs_asr_mean_pct": 6.05,
+      "v7_def_vs_verb_mean_pct": 3.84
+    }
+  },
+  "examples": {
+    "wispr_llm_beats_v7_def_top3": [
+      {
+        "id": "voxpopuli_714d2a4ba3",
+        "set": "voxpopuli",
+        "delta_edits": 14,
+        "v7_def_ed": 29,
+        "w_llm_ed": 15,
+        "v7_verb_ed": 23,
+        "w_asr_ed": 14,
+        "pk_ed": 9,
+        "ref": "Many times in this place I have said on the record that the CFP has been a disaster for Scotland, and many times I have said in this place on the record that one of the principal reasons for that has been the failure of the UK government successive UK governme",
+        "wispr_asr": "La sua risposta, onorevole, prego. Many times in this place I have said on the record that the CFP has been a disaster for Scotland, and many times I have said in this place on the record that one of the principal reasons for that has been to do anything usefu",
+        "wispr_llm": "La sua risposta, onorevole, prego.\n\nMany times in this place I have said on the record that the CFP has been a disaster for Scotland. Many times I have said in this place on the record that one of the principal reasons for that has been to do anything useful f",
+        "v7_verb": "Mr President, many times in this place I have said on the record that the CFP has been a disaster for Scotland, and many times I have said in this place on the record that one of the principal reasons for that has been to do anything useful for Scotland's fish",
+        "v7_def": "Mr President, I have responded to your question. Many times in this place I have said on the record that the CFP has been a disaster for Scotland, and many times I have said in this place on the record that one of the principal reasons for that has been to do ",
+        "parakeet": "Many times in this place I have said on the record that the CFP has been a disaster for Scotland, and many times I have said in this place on the record that one of the principal reasons for that has been to do anything useful for Scotland's fishing communitie"
+      },
+      {
+        "id": "earnings22_5cba555875",
+        "set": "earnings22",
+        "delta_edits": 8,
+        "v7_def_ed": 29,
+        "w_llm_ed": 21,
+        "v7_verb_ed": 31,
+        "w_asr_ed": 16,
+        "pk_ed": 14,
+        "ref": "Then it depends to company to the country market by marketer, which is gonna be the effect of the contract of Prysmian. Thank you, Valerio. You're welcome. Our next question comes from the line of <inaudible> from Seychelles please go ahead with your question.",
+        "wispr_asr": "Then it depends country by country, market by market, which is going to be the effect of the corporate revenues. Thank you, Valerio. No problem. Our next question comes from line of Renato Gargiulo from Stifel. Please go ahead with your question. Yeah.",
+        "wispr_llm": "Then it depends, country by country, market by market, on what the effect is going to be on the corporate revenues.\n\nThank you Valerio.\n\nNo problem. Our next question comes from the line of Renato Gargiulo from Stifel. Please go ahead with your question.",
+        "v7_verb": "Thank you very much. Thank you very much. Our next question comes from line of Renata Guzura from Stifel, please go ahead with your question.",
+        "v7_def": "Thank you very much. Thank you very much. Our next question comes from the line of Renata from Stifel, please go ahead with your question.",
+        "parakeet": "It depends country by country, market by market, which is going to be the effect of the contract revenues. Thank you, Vali Villario. You're welcome. Our next question comes from Lino Fernato. Garjuro from CFEL. Please go ahead with your question."
+      },
+      {
+        "id": "lecture_51e881dd43",
+        "set": "lecture",
+        "delta_edits": 5,
+        "v7_def_ed": 7,
+        "w_llm_ed": 2,
+        "v7_verb_ed": 5,
+        "w_asr_ed": 0,
+        "pk_ed": 0,
+        "ref": "and Chapter 2 of the book teaches how to do this problem which is converting an RGB color picture into a grayscale picture. And it turns out that the recommended formula for this is to take 0.21 of the red pixel, 0.72 of the green pixel, 0.07 of the blue pixel",
+        "wispr_asr": "And chapter two of the book teaches how to do this problem, which is converting an RGB color picture into a grayscale picture. And it turns out that the recommended formula for this is to take 0.21 of the red pixel, 0.72 of the green pixel, 0.07 of the blue pi",
+        "wispr_llm": "Chapter 2 of the book teaches how to do this problem, which is converting an RGB color picture into a grayscale picture. It turns out that the recommended formula for this is to take 0.21 of the red pixel, 0.72 of the green pixel, 0.07 of the blue pixel, and a",
+        "v7_verb": "And Chapter two of the book teaches how to do this problem, which is converting an RGB color picture into a grayscale picture. And it turns out that the recommended formula for this is to take point to one of the red pixel, point seven two of the green pixel, ",
+        "v7_def": "And Chapter 2 of the book teaches how to do this problem, which is converting an RGB color picture into a grayscale picture. And it turns out that the recommended formula for this is to take 0.1 of the red pixel, 0.72 of the green pixel, 0, and add them up tog",
+        "parakeet": "And chapter 2 of the book teaches how to do this problem, which is converting an RGB color picture into a grayscale picture. And it turns out that the recommended formula for this is to take 0.21 of the red pixel, 0.72 of the green pixel, 0.07 of the blue pixe"
+      }
+    ],
+    "v7_def_beats_wispr_llm_top3": [
+      {
+        "id": "ami_947257397d",
+        "set": "ami",
+        "delta_edits": -12,
+        "v7_def_ed": 5,
+        "w_llm_ed": 17,
+        "v7_verb_ed": 4,
+        "w_asr_ed": 1,
+        "pk_ed": 2,
+        "ref": "OR YOU MEAN THE THE SPEAKER CHARACTERISATION OH WELL YEAH I MEAN I DON'T KNOW ABOUT THAT I MEAN IT'S THE SPEAKER CHARACTERISATION IS A BIT LIKE YOU SAID I MEAN IT'S LIKE A NICE THING WE DON'T WE'RE NOT ACTUALLY SURE WHAT THE USER WANTS WITH IT BUT IT'S INTERES",
+        "wispr_asr": "Well, you mean the the speaker characterisation? Oh, well, yeah. I mean, I don't know about that. I mean, it's the speaker characterisation is a bit like you said. I mean, it's like a nice thing. We don't, we're not actually sure what the user wants with it, b",
+        "wispr_llm": "Well you mean the speaker characterisation? Oh well yeah. I don't know about that. The speaker characterisation is a bit like you said. It's a nice thing. We're not actually sure what the user wants with it but it's interesting so why not give it to him? I thi",
+        "v7_verb": "Well, you mean the the speaker characterization. Oh, well, yeah, I mean I don't know about that. I mean it's the speaker characterization is a bit like you said, I mean it' s like a nice thing. We don't we're not actually sure what the user wants with it, but ",
+        "v7_def": "Well, you mean the speaker characterization. Oh, well, yeah, I mean, I don't know about that. I mean, it's the speaker characterization is a bit like you said, I mean, it is like a nice thing. We don't we're not actually sure what the user wants with it, but i",
+        "parakeet": "Well you mean the the speaker characterization? Oh well, yeah, I mean I don't know about that. I mean it's the speaker characterisation is a bit like you said, I mean it's like a nice thing. We don't we're not actually sure what the user wants with it, but it'"
+      },
+      {
+        "id": "earnings22_d7ffb44ee9",
+        "set": "earnings22",
+        "delta_edits": -12,
+        "v7_def_ed": 0,
+        "w_llm_ed": 12,
+        "v7_verb_ed": 0,
+        "w_asr_ed": 13,
+        "pk_ed": 3,
+        "ref": "Foreign language Now let me discuss the consolidated earnings highlights for Q1 of 2021.",
+        "wispr_asr": "year. \uadf8\ub7fc \uc9c0\uae08\ubd80\ud130 2021\ub144 \uc778\ubd84 \uc77c\ubd84\uae30 \uc5f0\uacb0 \uae30\uc900 \uc7ac\ubb34 \uc2e4\uc801\uc5d0 \ub300\ud574 \ub9d0\uc500\ub4dc\ub9ac\uaca0\uc2b5\ub2c8\ub2e4. Now let me discuss the consolidated earnings highlights for Q1 of.",
+        "wispr_llm": "Year. \uadf8\ub7fc \uc9c0\uae08\ubd80\ud130 2021\ub144 1\ubd84\uae30 \uc5f0\uacb0 \uae30\uc900 \uc7ac\ubb34 \uc2e4\uc801\uc5d0 \ub300\ud574 \ub9d0\uc500\ub4dc\ub9ac\uaca0\uc2b5\ub2c8\ub2e4. Now let me discuss the consolidated earnings highlights for Q1 of",
+        "v7_verb": "Foreign language Now let me discuss the consolidated earnings highlights for Q1 of 2021.",
+        "v7_def": "Foreign language Now, let me discuss the consolidated earnings highlights for Q1 of 2021.",
+        "parakeet": "Year. Now let me discuss the consolidated earnings highlights for Q1 of"
+      },
+      {
+        "id": "earnings22_e1aa78fac3",
+        "set": "earnings22",
+        "delta_edits": -27,
+        "v7_def_ed": 1,
+        "w_llm_ed": 28,
+        "v7_verb_ed": 1,
+        "w_asr_ed": 28,
+        "pk_ed": 3,
+        "ref": "Foreign language Currently, we have been expanding the scope of subscription products to media gains delivery and education.",
+        "wispr_asr": "\ud604\uc7ac \ub2f9\uc0ac\ub294 \ubbf8\ub514\uc5b4, \uac8c\uc784, \ubc30\uc1a1, \uad50\uc721 \ub4f1 \ub2e4\uc591\ud55c \uc601\uc5ed\uc73c\ub85c \uad6c\ub3c5 \uc0c1\ud488\uc744 \ud655\ub300 \uc911\uc774\uba70 \uace0\uac1d\uc5d0\uac8c \ucd5c\uc801\uc758 \ud328\ud0a4\uc9c0\ub97c \uc81c\uacf5\ud558\uae30 \uc704\ud574 AI \uae30\uc220\uc5d0 \uae30\ubc18\ud55c \uc0c1\ud488 \ud050\ub808\uc774\uc158 \ubc0f \uc624\ud37c\ub9c1\uc744 \uc900\ube44\ud558\uace0 \uc788\uc2b5\ub2c8\ub2e4. Currently we have been expanding the scope of subscription products to media, games, delivery, and education.",
+        "wispr_llm": "\ud604\uc7ac \ub2f9\uc0ac\ub294 \ubbf8\ub514\uc5b4, \uac8c\uc784, \ubc30\uc1a1, \uad50\uc721 \ub4f1 \ub2e4\uc591\ud55c \uc601\uc5ed\uc73c\ub85c \uad6c\ub3c5 \uc0c1\ud488\uc744 \ud655\ub300 \uc911\uc774\uba70 \uace0\uac1d\uc5d0\uac8c \ucd5c\uc801\uc758 \ud328\ud0a4\uc9c0\ub97c \uc81c\uacf5\ud558\uae30 \uc704\ud574 AI \uae30\uc220\uc5d0 \uae30\ubc18\ud55c \uc0c1\ud488 \ud050\ub808\uc774\uc158 \ubc0f \uc624\ud37c\ub9c1\uc744 \uc900\ube44\ud558\uace0 \uc788\uc2b5\ub2c8\ub2e4. Currently we have been expanding the scope of subscription products to media, games, delivery, and education.",
+        "v7_verb": "foreign language Currently, we have been expanding the scope of subscription products to media, games, delivery and education.",
+        "v7_def": "Foreign language Currently, we have been expanding the scope of subscription products to media, games, delivery, and education.",
+        "parakeet": "People. Currently, we have been expanding the scope of subscription products to media, games, delivery, and education."
+      }
+    ],
+    "wispr_asr_beats_v7_verb_top3": [
+      {
+        "id": "earnings22_5cba555875",
+        "set": "earnings22",
+        "delta_edits": 15,
+        "v7_def_ed": 29,
+        "w_llm_ed": 21,
+        "v7_verb_ed": 31,
+        "w_asr_ed": 16,
+        "pk_ed": 14,
+        "ref": "Then it depends to company to the country market by marketer, which is gonna be the effect of the contract of Prysmian. Thank you, Valerio. You're welcome. Our next question comes from the line of <inaudible> from Seychelles please go ahead with your question.",
+        "wispr_asr": "Then it depends country by country, market by market, which is going to be the effect of the corporate revenues. Thank you, Valerio. No problem. Our next question comes from line of Renato Gargiulo from Stifel. Please go ahead with your question. Yeah.",
+        "wispr_llm": "Then it depends, country by country, market by market, on what the effect is going to be on the corporate revenues.\n\nThank you Valerio.\n\nNo problem. Our next question comes from the line of Renato Gargiulo from Stifel. Please go ahead with your question.",
+        "v7_verb": "Thank you very much. Thank you very much. Our next question comes from line of Renata Guzura from Stifel, please go ahead with your question.",
+        "v7_def": "Thank you very much. Thank you very much. Our next question comes from the line of Renata from Stifel, please go ahead with your question.",
+        "parakeet": "It depends country by country, market by market, which is going to be the effect of the contract revenues. Thank you, Vali Villario. You're welcome. Our next question comes from Lino Fernato. Garjuro from CFEL. Please go ahead with your question."
+      },
+      {
+        "id": "ami_abf5d223ef",
+        "set": "ami",
+        "delta_edits": 13,
+        "v7_def_ed": 20,
+        "w_llm_ed": 17,
+        "v7_verb_ed": 20,
+        "w_asr_ed": 7,
+        "pk_ed": 5,
+        "ref": "UM IT'S I THOUGHT WE WERE JUST GOING TO HAVE THAT AS WORDS LIKE NOT EV NOT AS X. M. L. JUST SORT OF AS A WAS THAT WHAT WAS THAT UM WHAT TRANSCRIPTS RECENT OH NO TRANSCRIPT NO 'CAUSE THEN WE NEED ALL THE OTHER DATA IF WE WANNA KEEP IT A TRANSCRIPT RIGHT YEAH YE",
+        "wispr_asr": "Um, I thought we were just going to have that as words, like not even not as X.M.L., just sort of as a. Was that what was that, um, well, transcript? Recent? Well, no, transcript. No, 'cause then we need all the other data if we want to keep it a transcript, r",
+        "wispr_llm": "I thought we were just going to have that as words, not even as XML, just sort of as a transcript. Was that what? Well no, 'cause then we need all the other data if we want to keep it a transcript, right? Yeah that's true. Yeah good point.",
+        "v7_verb": "I thought we were just going to have that as words, not even as XML, just sort of as a transcript. No, because then we need all the other data if we want to keep it a transcript, right? Yeah, that's true, yeah. Good point.",
+        "v7_def": "I thought we were just going to have that as words, not even as XML, just sort of as a transcript. No, because then we need all the other data if we want to keep it a transcript, right? Yeah, that's true, yeah. Good point.",
+        "parakeet": "Um it's I thought we were just going to have that as words, like not ev not as XML, just sort of as a was that what was that, um? Well, transcript recent. Oh no, transcript. No, 'cause then we need all the other data if we want to keep it a transcript, right. "
+      },
+      {
+        "id": "earnings22_0a46687b5f",
+        "set": "earnings22",
+        "delta_edits": 12,
+        "v7_def_ed": 14,
+        "w_llm_ed": 14,
+        "v7_verb_ed": 23,
+        "w_asr_ed": 11,
+        "pk_ed": 11,
+        "ref": "There are no more questions at the moment. For closing remarks, I hand it back to the speakers. <crosstalk> Okay, thank you very much for the questions, um, and looking forward to talking again soon then. Thank you. Thanks. Bye. Good day. Cheers. Bye. Ladies a",
+        "wispr_asr": "There are no more questions at the moment. For closing remarks, I give back to the speakers. Okay, thank you very much for the questions. And looking forward to again soon. Thank you. Thanks. Bye. Good day. Cheers. Bye. Mr. Thank you for your attendance. This ",
+        "wispr_llm": "There are no more questions at the moment. For closing remarks I give back to the speakers.\n\nThank you very much for the questions and I look forward to it again soon.\n\nThank you, thanks, bye, good day, cheers, bye. Thank you for your attendance. This call has",
+        "v7_verb": "There are no more questions at the moment for closing remarks, I think back to the speakers. Okay, thank you very much for the questions, um, and, uh, looking forward to, to, to, thank you, thank you, bye, good day, cheers bye. Okay, good day.",
+        "v7_def": "There are no more questions at the moment for closing remarks, I think back to the speakers. Thank you very much for the questions, and looking forward to seeing you soon. Thank you. Thanks, bye. Good day, cheers bye. Thank you for your attendance, the call ha",
+        "parakeet": "There are no more questions at the moment. For closing remarks, I give it back to the speakers. Okay, thank you very much for the questions. And looking forward to them. Thank you. Thanks. Bye. Good day. Cheers. Bye. Thank you for your attendance. This call ha"
+      }
+    ]
+  }
+}

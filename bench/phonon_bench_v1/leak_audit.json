@@ -1,0 +1,215 @@
+{
+  "benchmark": "PhononBench v1",
+  "seed": 20261204,
+  "built_at_epoch": 1796371724,
+  "total_clips": 380,
+  "real_speech_clips": 350,
+  "nonspeech_clips": 30,
+  "train_overlap": 0,
+  "tts_rows": 0,
+  "personal_rows": 0,
+  "unique_wav_sha256": 380,
+  "audio_format": "16kHz mono PCM16 WAV",
+  "duration_stats_s": {
+    "min": 1.571,
+    "max": 90.253,
+    "total_hours": 1.552
+  },
+  "train_index_checked": {
+    "pools_v7_pkl": "/data/phonon/frontier_v5_data/pools_v7.pkl",
+    "pools_v7_rows": 290352,
+    "light_v2c_clean_files": [
+      "/data/phonon/light_v2c_clean/data/clips.jsonl",
+      "/data/phonon/light_v2c_clean/data/light_v2c_mix/train.jsonl",
+      "/data/phonon/light_v2c_clean/data/light_v2c2_mix/train.jsonl",
+      "/data/phonon/light_v2c_clean/data/distill_pairs_v2c.jsonl",
+      "/data/phonon/light_v2c_clean/raw/train_parakeet.jsonl"
+    ],
+    "light_v2c_clean_rows": 219157,
+    "indexed_paths": 252771,
+    "indexed_stems_ge12": 205054,
+    "indexed_norm_texts_ge3words": 338925,
+    "indexed_8grams": 3937855
+  },
+  "candidate_leaks_dropped_and_replaced": {
+    "total_dropped": 32,
+    "by_source": {
+      "omnidomain_bluetooth_hfp_8k": 3,
+      "omnidomain_disfluency_clean": 1,
+      "omnidomain_fast_speech_1p45x": 3,
+      "omnidomain_medical_en": 3,
+      "pubeval_ami": 1,
+      "pubeval_earnings22": 7,
+      "pubeval_lecture": 11,
+      "pubeval_libri": 1,
+      "pubeval_voxpopuli": 2
+    },
+    "by_reason": {
+      "8gram_containment": 32
+    }
+  },
+  "verified_stopword_only_8gram_coincidences": [
+    {
+      "id": "pbv1_hard_005",
+      "source": "voicearena_v0",
+      "source_id": "dict_0536",
+      "field": "spoken_or_intended",
+      "ngrams": [
+        "and i think part of it is that"
+      ]
+    }
+  ],
+  "tier_breakdown": {
+    "easy": {
+      "total": 120,
+      "real_speech": 100,
+      "nonspeech": 20
+    },
+    "medium": {
+      "total": 140,
+      "real_speech": 140,
+      "nonspeech": 0
+    },
+    "hard": {
+      "total": 120,
+      "real_speech": 110,
+      "nonspeech": 10
+    }
+  },
+  "tier_source_breakdown": {
+    "easy": {
+      "omnidomain_nonspeech_reject": 20,
+      "pubeval_acl6060": 10,
+      "pubeval_fleurs": 13,
+      "pubeval_lecture": 13,
+      "pubeval_libri": 14,
+      "pubeval_voxpopuli": 10,
+      "voicearena_v0": 40
+    },
+    "medium": {
+      "omnidomain_disfluency_clean": 30,
+      "pubeval_acl6060": 15,
+      "pubeval_lecture": 15,
+      "voicearena_v0": 80
+    },
+    "hard": {
+      "omnidomain_bluetooth_hfp_8k": 20,
+      "omnidomain_fast_speech_1p45x": 10,
+      "omnidomain_medical_en": 10,
+      "omnidomain_nonspeech_reject": 10,
+      "omnidomain_quiet_neg42": 5,
+      "omnidomain_whisper_real": 10,
+      "pubeval_ami": 8,
+      "pubeval_earnings22": 8,
+      "pubeval_voxpopuli": 8,
+      "voicearena_v0": 31
+    }
+  },
+  "source_breakdown": {
+    "omnidomain_bluetooth_hfp_8k": 20,
+    "omnidomain_disfluency_clean": 30,
+    "omnidomain_fast_speech_1p45x": 10,
+    "omnidomain_medical_en": 10,
+    "omnidomain_nonspeech_reject": 30,
+    "omnidomain_quiet_neg42": 5,
+    "omnidomain_whisper_real": 10,
+    "pubeval_acl6060": 25,
+    "pubeval_ami": 8,
+    "pubeval_earnings22": 8,
+    "pubeval_fleurs": 13,
+    "pubeval_lecture": 28,
+    "pubeval_libri": 14,
+    "pubeval_voxpopuli": 18,
+    "voicearena_v0": 151
+  },
+  "domain_breakdown": {
+    "ai_prompt": 22,
+    "audiobook": 14,
+    "code": 26,
+    "conversational_disfluency": 30,
+    "docs_notes": 22,
+    "earnings_call": 8,
+    "email": 22,
+    "general_read": 13,
+    "long_form": 10,
+    "medical_clinical": 40,
+    "meeting": 8,
+    "nonspeech": 30,
+    "parliamentary": 18,
+    "personal_messaging": 25,
+    "quiet_farfield": 5,
+    "technical_lecture": 28,
+    "technical_nlp": 25,
+    "whispered_speech": 10,
+    "work_chat": 24
+  },
+  "curation": {
+    "model": "anthropic/claude-sonnet-5.5",
+    "curated_clips": 199,
+    "voicearena_verbatim_clips": 151,
+    "nonspeech_empty_clips": 30,
+    "prompt_tokens": 148018,
+    "completion_tokens": 18202,
+    "total_tokens": 166220,
+    "cost_usd": 0.473276,
+    "fallback_count": 5,
+    "fallback_items": [
+      {
+        "id": "pbv1_easy_079",
+        "intended_text": "He replied I have forty lads but they are in cairo",
+        "fallback": true,
+        "reason": "len_ratio_out_of_bounds:3.364",
+        "ratio": 1.0,
+        "attempts": 3,
+        "prompt_tokens": 1961,
+        "completion_tokens": 227,
+        "cost_usd": 0.0061300799999999996
+      },
+      {
+        "id": "pbv1_medium_103",
+        "intended_text": "So it's really, it's fun to do that. I think that's unbelievable.",
+        "fallback": true,
+        "reason": "len_ratio_out_of_bounds:0.667",
+        "ratio": 0.6667,
+        "attempts": 3,
+        "prompt_tokens": 2126,
+        "completion_tokens": 306,
+        "cost_usd": 0.00723888
+      },
+      {
+        "id": "pbv1_medium_105",
+        "intended_text": "I doubt about that. Are we pretty steep compared to most countries?",
+        "fallback": true,
+        "reason": "len_ratio_out_of_bounds:0.632",
+        "ratio": 0.6316,
+        "attempts": 3,
+        "prompt_tokens": 2114,
+        "completion_tokens": 304,
+        "cost_usd": 0.00719532
+      },
+      {
+        "id": "pbv1_medium_107",
+        "intended_text": "That makes sense, it really does. We went to Panama too.",
+        "fallback": true,
+        "reason": "len_ratio_out_of_bounds:0.688",
+        "ratio": 0.6875,
+        "attempts": 3,
+        "prompt_tokens": 2087,
+        "completion_tokens": 425,
+        "cost_usd": 0.00833976
+      },
+      {
+        "id": "pbv1_medium_101",
+        "intended_text": "What about, papyrus, made out of bamboo stuff, from the banks of the Nile.",
+        "fallback": true,
+        "reason": "empty",
+        "ratio": 0.6087,
+        "attempts": 3,
+        "prompt_tokens": 2171,
+        "completion_tokens": 545,
+        "cost_usd": 0.00969408
+      }
+    ]
+  },
+  "audit_pass": true
+}
