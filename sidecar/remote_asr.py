@@ -248,8 +248,8 @@ def _load_english_words() -> set[str]:
             if p.is_file():
                 words = {ln.strip().lower() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()}
                 break
-        except Exception:
-            pass
+        except OSError:
+            continue
     _ENGLISH_WORDS = words
     return words
 

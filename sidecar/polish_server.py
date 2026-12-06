@@ -47,10 +47,46 @@ from typing import NamedTuple
 # written next to them invalidates the bundle's code signature.
 sys.dont_write_bytecode = True
 
-try:  # run as sidecar/polish_server.py (sidecar dir on sys.path) or imported as a package
-    from refiner_prompt import INSTRUCTION, VOCAB_PREFIX, system_prompt, user_turn
-except ImportError:
-    from .refiner_prompt import INSTRUCTION, VOCAB_PREFIX, system_prompt, user_turn
+if __package__:  # imported as sidecar.polish_server
+    from .asr_uncertainty import (
+        load_english_words,
+        prepare_refiner_inputs,
+        tokens_from_dicts,
+        verify_and_ground_output,
+    )
+    from .coherence_guard import (
+        apply_orthogonal_style_and_fidelity,
+        clean_discourse_fillers,
+        evaluate_coherence,
+    )
+    from .refiner_prompt import (
+        INSTRUCTION,
+        VOCAB_PREFIX,
+        StylePlan,
+        plan_orthogonal_style,
+        system_prompt,
+        user_turn,
+    )
+else:  # run as sidecar/polish_server.py (sidecar dir on sys.path)
+    from asr_uncertainty import (
+        load_english_words,
+        prepare_refiner_inputs,
+        tokens_from_dicts,
+        verify_and_ground_output,
+    )
+    from coherence_guard import (
+        apply_orthogonal_style_and_fidelity,
+        clean_discourse_fillers,
+        evaluate_coherence,
+    )
+    from refiner_prompt import (
+        INSTRUCTION,
+        VOCAB_PREFIX,
+        StylePlan,
+        plan_orthogonal_style,
+        system_prompt,
+        user_turn,
+    )
 
 # Gemma 4 opens a thought channel by default even when the template omits
 # `<|think|>`. Prefilling a closed thought channel puts the model straight into
@@ -301,6 +337,204 @@ def restore_terms(spoken: str, output: str, vocab: list[str]) -> str:
     return "".join(out) + output[last:]
 
 
+def _context_screen_text(mode: tuple, context=None) -> str:
+    """Active screen text from request context or RequestLines, for non-destructive coherence checks."""
+    if isinstance(context, dict):
+        raw = context.get("screen_text")
+        if isinstance(raw, str) and raw:
+            return raw
+    if isinstance(mode, RequestLines) and mode.screen:
+        return mode.screen
+    return ""
+
+
+def _with_grounded_envelope(
+    text: str,
+    grounded_spoken: str,
+    grounded_vocab: tuple[str, ...] | list[str],
+    *,
+    update_vocab: bool,
+) -> str:
+    """Rebuild request envelope with grounded transcript and distractor-pruned vocabulary."""
+    out = with_transcript(text, grounded_spoken.split()) if TRANSCRIPT_PATTERN.search(text) else grounded_spoken
+    if not update_vocab:
+        return out
+    terms = [t.strip() for t in grounded_vocab if isinstance(t, str) and t.strip()]
+    dict_block = f"<phonon_dictionary>\nlikely_terms: {', '.join(terms)}\n</phonon_dictionary>" if terms else ""
+    if DICTIONARY_PATTERN.search(out):
+        if dict_block:
+            return DICTIONARY_PATTERN.sub(lambda _: dict_block, out, count=1)
+        return re.sub(r"<phonon_dictionary>.*?</phonon_dictionary>\s*", "", out, count=1, flags=re.DOTALL)
+    if dict_block:
+        body = out if TRANSCRIPT_PATTERN.search(out) else f"<transcript>\n{out}\n</transcript>"
+        return f"{dict_block}\n{body}"
+    return out
+
+
+def _opt_str_seq(context: dict, key: str) -> tuple[str, ...]:
+    val = context.get(key)
+    if isinstance(val, (list, tuple)):
+        return tuple(v for v in val if isinstance(v, str) and v.strip())
+    return ()
+
+
+def prepare_refiner_request(
+    text: str,
+    mode_lines: dict[str, str],
+    mode_table: dict[str, str],
+    context,
+    context_lines: frozenset[str] = frozenset(),
+    *,
+    refiner: bool = True,
+    lexicon: frozenset[str] | None = None,
+) -> tuple[str, RequestLines, StylePlan, object | None, dict]:
+    """Prepare ASR-grounded prompt inputs and orthogonal style plan for a refiner request."""
+    raw_spoken = transcript_payload(text)
+    orig_vocab = refiner_vocabulary(text)
+    ctx = context if isinstance(context, dict) else {}
+    screen_val = ctx.get("screen_text")
+    raw_screen = screen_val if isinstance(screen_val, str) else ""
+    textbox_val = ctx.get("textbox")
+    raw_before = (
+        textbox_val.get("before_text")
+        if isinstance(textbox_val, dict) and isinstance(textbox_val.get("before_text"), str)
+        else ""
+    )
+
+    if not refiner:
+        meta = {
+            "raw_spoken": raw_spoken,
+            "orig_vocab": orig_vocab,
+            "raw_screen": raw_screen,
+            "raw_before": raw_before,
+            "has_context": False,
+        }
+        return text, RequestLines(), StylePlan(), None, meta
+
+    raw_mode, _ = writing_mode(mode_lines, mode_table, ctx)
+    forced = ctx.get("writing_mode")
+    forced_valid = forced if isinstance(forced, str) and forced in mode_lines else None
+    app_category = ctx.get("app_category") if isinstance(ctx.get("app_category"), str) else None
+    # User-picked Writing style in Settings wins over app category, matching writing_mode().
+    plan = plan_orthogonal_style(
+        None if forced_valid else app_category,
+        requested_mode=forced_valid or raw_mode,
+        use_prompt_decode=False,
+    )
+    decode_mode = plan.decode_mode if plan.decode_mode in mode_lines else raw_mode
+    decode_line = mode_lines.get(decode_mode, "") if decode_mode else ""
+
+    var_names = _opt_str_seq(ctx, "variable_names")
+    repo_files = _opt_str_seq(ctx, "repo_files")
+    raw_toks = ctx.get("asr_tokens")
+    toks = tokens_from_dicts(raw_toks) if isinstance(raw_toks, list) else None
+    raw_score = ctx.get("asr_score")
+    utt_score = float(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else None
+
+    screen_for_prep = raw_screen if "on_screen" in context_lines else ""
+    before_for_prep = raw_before if "before_cursor" in context_lines else ""
+    has_context = bool(orig_vocab or screen_for_prep.strip() or before_for_prep.strip() or var_names or repo_files)
+
+    prepared = prepare_refiner_inputs(
+        raw_spoken,
+        vocab=orig_vocab,
+        on_screen=screen_for_prep,
+        before_cursor=before_for_prep,
+        variable_names=var_names,
+        repo_files=repo_files,
+        tokens=toks,
+        utterance_score=utt_score,
+        lexicon=lexicon,
+        pre_normalize_text=True,
+        pre_ground_strong=has_context,
+        filter_vocab=True,
+        screen_mode="full" if ("on_screen" in context_lines) else "none",
+    )
+    grounded_text = _with_grounded_envelope(
+        text,
+        prepared.transcript,
+        prepared.grounded_vocab,
+        update_vocab=has_context,
+    )
+    lines = RequestLines(
+        decode_mode,
+        decode_line,
+        prepared.grounded_screen if ("on_screen" in context_lines) else "",
+        before_for_prep,
+        prepared.transcript,
+    )
+    meta = {
+        "raw_spoken": raw_spoken,
+        "orig_vocab": orig_vocab,
+        "raw_screen": raw_screen,
+        "raw_before": raw_before,
+        "has_context": has_context,
+    }
+    return grounded_text, lines, plan, prepared, meta
+
+
+def apply_refiner_postprocess(
+    output: str,
+    mode: str | None = None,
+    screen_text: str = "",
+    vocab: list[str] | None = None,
+    *,
+    raw_spoken: str | None = None,
+    prepared: object | None = None,
+    style_plan: StylePlan | None = None,
+    before_cursor: str | None = None,
+    has_context: bool = False,
+    lexicon: frozenset[str] | None = None,
+) -> tuple[str, dict]:
+    """Run ASR entity verification, orthogonal style/fidelity layout, and coherence checks."""
+    if prepared is None and style_plan is None and raw_spoken is None:
+        if mode in ("casual", "prompt"):
+            output = clean_discourse_fillers(output, mode=mode)
+        coherence = evaluate_coherence(output, screen_text=screen_text, vocab=vocab)
+        return output, coherence
+
+    out = output
+    if not (out or "").strip():
+        return "", evaluate_coherence("", screen_text=screen_text, vocab=vocab)
+    verifications: list[str] = []
+    reverted: list[str] = []
+    if prepared is not None:
+        grounded = verify_and_ground_output(
+            out,
+            prepared,
+            lexicon=lexicon,
+            verify_strong_entities=has_context,
+            guard_distractors=has_context,
+        )
+        out = grounded.text
+        verifications = list(grounded.applied_verifications)
+        reverted = list(grounded.reverted_distractors)
+
+    plan = style_plan or StylePlan()
+    raw_ref = raw_spoken if raw_spoken is not None else out
+    out, fid_diag = apply_orthogonal_style_and_fidelity(
+        raw_ref,
+        out,
+        style_plan=plan,
+        before_cursor=before_cursor or None,
+        vocab=vocab or (),
+        on_screen=screen_text,
+        minimal_fallback=out,
+        enable_discourse_restore=True,
+        enable_layout=True,
+    )
+    coherence = evaluate_coherence(out, screen_text=screen_text, vocab=vocab)
+    if verifications or reverted:
+        coherence["asrGrounding"] = {
+            "verifications": verifications,
+            "revertedDistractors": reverted,
+        }
+    coherence["fidelity"] = fid_diag.get("fidelity")
+    if fid_diag.get("fallback_used") and fid_diag["fallback_used"] != "none":
+        coherence["fallbackUsed"] = fid_diag["fallback_used"]
+    return out, coherence
+
+
 def refiner_system_prompt(
     vocab: list[str],
     mode_line: str = "",
@@ -541,10 +775,10 @@ def engine_only_files(
     """Pinned files needed to run the native engine and its tokenizer, omitting MLX
     safetensors weights when the repository carries a native engine config. Returns
     None when the full snapshot must be fetched up front."""
-    try:
+    if __package__:
+        from .model_pins import expected_files
+    else:
         from model_pins import expected_files
-    except ImportError:
-        from sidecar.model_pins import expected_files
 
     expected = expected_files(model, revision, pins)
     if REFINER_ENGINE_FILE not in expected:
@@ -619,10 +853,10 @@ def resolve_model_dir(
     to fetch and hash-check the MLX weights lazily."""
     if os.path.isdir(model):
         return model
-    try:
+    if __package__:
+        from .model_pins import verified_snapshot
+    else:
         from model_pins import verified_snapshot
-    except ImportError:
-        from sidecar.model_pins import verified_snapshot
 
     only = engine_only_files(model, revision) if engine_only else None
     local_kwargs = {"allow_patterns": only} if only is not None else {}
@@ -1043,6 +1277,7 @@ def main() -> None:
     refiner = os.path.isfile(os.path.join(local_dir, REFINER_MARKER_FILE))
     mode_lines, mode_table = read_writing_modes(local_dir) if refiner else ({}, {})
     context_lines = read_context_lines(local_dir) if refiner else frozenset()
+    english_lexicon = load_english_words() if refiner else None
     engine_config = read_engine_config(local_dir) if refiner else None
     engine_spec = (
         engine_command(
@@ -1281,7 +1516,50 @@ def main() -> None:
         budget = math.ceil(spoken_tokens * 1.8) + 24
         return max(OUTPUT_TOKEN_FLOOR, min(OUTPUT_TOKEN_CEILING, budget))
 
-    def run_engine(text: str, mode: tuple = (None, "")) -> dict:
+    def postprocess_refiner_output(
+        text: str,
+        raw_output: str,
+        mode: tuple,
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> tuple[str, bool, dict]:
+        meta = req_meta or {}
+        raw_spoken = meta.get("raw_spoken") or transcript_payload(text)
+        orig_vocab = (
+            meta["orig_vocab"]
+            if "orig_vocab" in meta
+            else refiner_vocabulary(text)
+        )
+        screen = meta.get("raw_screen") or _context_screen_text(mode, context)
+        before = RequestLines(*mode).for_part(transcript_payload(text)).before
+        output, guard_fired = guard_output(raw_spoken, raw_output)
+        output = restore_terms(raw_spoken, output, orig_vocab)
+        output, coherence = apply_refiner_postprocess(
+            output,
+            mode=mode[0] if mode else None,
+            screen_text=screen,
+            vocab=orig_vocab,
+            raw_spoken=raw_spoken,
+            prepared=prepared,
+            style_plan=style_plan,
+            before_cursor=before,
+            has_context=bool(meta.get("has_context")),
+            lexicon=english_lexicon,
+        )
+        return output, guard_fired, coherence
+
+    def run_engine(
+        text: str,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         prompt = build_prompt(text, mode)
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
@@ -1291,11 +1569,14 @@ def main() -> None:
             stream.e.invalidate()  # a one-shot request ends the engine's session
         if not reply.get("ok"):
             raise RuntimeError(f"refiner engine: {reply}")
-        output, guard_fired = guard_output(
-            transcript_payload(text), clean_output(reply["text"])
-        )
-        output = restore_terms(
-            transcript_payload(text), output, refiner_vocabulary(text)
+        output, guard_fired, coherence = postprocess_refiner_output(
+            text,
+            clean_output(reply["text"]),
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
         )
         generated = int(reply["tokens"])
         capped = stopped_at_cap(
@@ -1324,6 +1605,7 @@ def main() -> None:
                 "refiner": refiner,
                 "writingMode": mode[0],
                 "guardFired": guard_fired,
+                "coherence": coherence,
                 "engine": "native",
                 "draftedTokenCount": int(reply.get("drafted", 0)),
                 "acceptedDraftTokenCount": int(reply.get("accepted", 0)),
@@ -1467,7 +1749,15 @@ def main() -> None:
             )
         return {"ok": True, "stream": reply}
 
-    def run_streamed(text: str, mode: tuple = (None, "")) -> dict:
+    def run_streamed(
+        text: str,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
         commits, draft_tokens = stream.commits, len(stream.draft or [])
@@ -1481,7 +1771,15 @@ def main() -> None:
             # e.g. the session's context cap: the one-shot path (split to fit) answers instead
             print(f"stream: {error}; one-shot refine", file=sys.stderr)
             stream_reset(lost=True)
-            return run(text, streamed=False, mode=mode)
+            return run(
+                text,
+                streamed=False,
+                mode=mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
         if info.get("capped"):
             print(
                 f"refine: a streamed part stopped at its token budget "
@@ -1489,15 +1787,28 @@ def main() -> None:
                 file=sys.stderr,
             )
             stream_reset(lost=True)
-            return run(text, streamed=False, mode=mode)
+            return run(
+                text,
+                streamed=False,
+                mode=mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
         latency_ms = (time.perf_counter() - started_at) * 1000
         prompt_tokens = len(stream.p.prompt_tokens(text))
         pieces = stream.pieces(ids)
         stream_reset()
-        output = decode_pieces(tokenizer.decode, pieces)
-        output, guard_fired = guard_output(transcript_payload(text), output)
-        output = restore_terms(
-            transcript_payload(text), output, refiner_vocabulary(text)
+        raw_output = decode_pieces(tokenizer.decode, pieces)
+        output, guard_fired, coherence = postprocess_refiner_output(
+            text,
+            raw_output,
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
         )
         return {
             "ok": True,
@@ -1518,6 +1829,7 @@ def main() -> None:
                 "refiner": refiner,
                 "writingMode": mode[0],
                 "guardFired": guard_fired,
+                "coherence": coherence,
                 "engine": "native session" if engine is not None else "mlx",
                 "streamCommits": commits,
                 "streamDraftTokenCount": draft_tokens,
@@ -1529,12 +1841,42 @@ def main() -> None:
             },
         }
 
-    def run(text: str, streamed: bool = True, mode: tuple = (None, "")) -> dict:
+    def run(
+        text: str,
+        streamed: bool = True,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         if streamed and stream is not None and stream.commits:
-            return run_streamed(text, mode)
+            return run_streamed(
+                text,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
         if refiner:
-            return run_parts(text, mode)
-        return run_one(text, mode)
+            return run_parts(
+                text,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
+        return run_one(
+            text,
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
+        )
 
     # Long one-shot requests (no streamed commits: under 16 GB streaming is off by default, or a
     # streamed release fell back). An answer that stops at a cap loses its tail, so a request
@@ -1570,8 +1912,24 @@ def main() -> None:
             start = end
         return groups
 
-    def refine_part(text: str, mode: tuple, depth: int = 0) -> list[dict]:
-        reply = run_one(text, mode)
+    def refine_part(
+        text: str,
+        mode: tuple,
+        depth: int = 0,
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> list[dict]:
+        reply = run_one(
+            text,
+            mode,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=req_meta,
+        )
         d = reply["diagnostics"]
         if not d.get("stoppedAtCap"):
             return [reply]
@@ -1592,11 +1950,37 @@ def main() -> None:
             file=sys.stderr,
         )
         k = split_point(words)
+        left_text = with_transcript(text, words[:k])
+        right_text = with_transcript(text, words[k:])
+        left_meta = dict(req_meta, raw_spoken=transcript_payload(left_text)) if req_meta else None
+        right_meta = dict(req_meta, raw_spoken=transcript_payload(right_text)) if req_meta else None
         return refine_part(
-            with_transcript(text, words[:k]), mode, depth + 1
-        ) + refine_part(with_transcript(text, words[k:]), mode, depth + 1)
+            left_text,
+            mode,
+            depth + 1,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=left_meta,
+        ) + refine_part(
+            right_text,
+            mode,
+            depth + 1,
+            context=context,
+            style_plan=style_plan,
+            prepared=prepared,
+            req_meta=right_meta,
+        )
 
-    def run_parts(text: str, mode: tuple) -> dict:
+    def run_parts(
+        text: str,
+        mode: tuple,
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         groups = sentence_groups(text, mode)
         if len(groups) > 1:
             print(
@@ -1604,17 +1988,31 @@ def main() -> None:
                 f"refining {len(groups)} sentence groups",
                 file=sys.stderr,
             )
-        replies = [
-            r
-            for g in groups
-            for r in refine_part(
-                text if len(groups) == 1 else with_transcript(text, g), mode
+        replies = []
+        for g in groups:
+            part_text = text if len(groups) == 1 else with_transcript(text, g)
+            part_meta = (
+                req_meta
+                if len(groups) == 1
+                else (dict(req_meta, raw_spoken=transcript_payload(part_text)) if req_meta else None)
             )
-        ]
+            replies.extend(
+                refine_part(
+                    part_text,
+                    mode,
+                    context=context,
+                    style_plan=style_plan,
+                    prepared=prepared,
+                    req_meta=part_meta,
+                )
+            )
         if len(replies) == 1:
             return replies[0]
         ds = [r["diagnostics"] for r in replies]
         output = " ".join(o for o in (r["outputText"].strip() for r in replies) if o)
+        vocab = req_meta["orig_vocab"] if (req_meta and "orig_vocab" in req_meta) else refiner_vocabulary(text)
+        screen = (req_meta.get("raw_screen") if req_meta else None) or _context_screen_text(mode, context)
+        coherence = evaluate_coherence(output, screen_text=screen, vocab=vocab)
         latency_ms = sum(d["latencyMilliseconds"] for d in ds)
         generated = sum(d["generatedTokenCount"] for d in ds)
         return {
@@ -1636,13 +2034,29 @@ def main() -> None:
                 "cachedPromptTokenCount": sum(d["cachedPromptTokenCount"] for d in ds),
                 "guardFired": any(d["guardFired"] for d in ds),
                 "stoppedAtCap": any(d.get("stoppedAtCap") for d in ds),
+                "coherence": coherence,
                 "oneShotParts": len(replies),
             },
         }
 
-    def run_one(text: str, mode: tuple = (None, "")) -> dict:
+    def run_one(
+        text: str,
+        mode: tuple = (None, ""),
+        context=None,
+        *,
+        style_plan: StylePlan | None = None,
+        prepared: object | None = None,
+        req_meta: dict | None = None,
+    ) -> dict:
         if engine is not None:
-            return run_engine(text, mode)
+            return run_engine(
+                text,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
+            )
         prompt = build_prompt(text, mode)
         max_tokens = output_budget(text)
         started_at = time.perf_counter()
@@ -1676,11 +2090,27 @@ def main() -> None:
         latency_ms = (time.perf_counter() - started_at) * 1000
         output = clean_output("".join(pieces))
         guard_fired = False
+        vocab = (
+            req_meta["orig_vocab"]
+            if (req_meta and "orig_vocab" in req_meta)
+            else refiner_vocabulary(text)
+        )
+        screen = (
+            (req_meta.get("raw_screen") if req_meta else None)
+            or _context_screen_text(mode, context)
+        )
         if refiner:
-            output, guard_fired = guard_output(transcript_payload(text), output)
-            output = restore_terms(
-                transcript_payload(text), output, refiner_vocabulary(text)
+            output, guard_fired, coherence = postprocess_refiner_output(
+                text,
+                output,
+                mode,
+                context=context,
+                style_plan=style_plan,
+                prepared=prepared,
+                req_meta=req_meta,
             )
+        else:
+            coherence = evaluate_coherence(output, screen_text=screen, vocab=vocab)
         return {
             "ok": True,
             "outputText": output,
@@ -1702,6 +2132,7 @@ def main() -> None:
                 "refiner": refiner,
                 "writingMode": mode[0],
                 "guardFired": guard_fired,
+                "coherence": coherence,
             },
         }
 
@@ -1807,11 +2238,27 @@ def main() -> None:
                         }
                     )
                     return True
-            mode = request_lines(
-                mode_lines, mode_table, request.get("context"), context_lines, text
+            req_context = request.get("context")
+            grounded_text, mode, style_plan, prepared, req_meta = prepare_refiner_request(
+                text,
+                mode_lines,
+                mode_table,
+                req_context,
+                context_lines,
+                refiner=refiner,
+                lexicon=english_lexicon,
             )
             try:
-                emit(run(text, mode=mode))
+                emit(
+                    run(
+                        grounded_text,
+                        mode=mode,
+                        context=req_context,
+                        style_plan=style_plan,
+                        prepared=prepared,
+                        req_meta=req_meta,
+                    )
+                )
             except Exception as error:  # noqa: BLE001
                 stream_reset(lost=True)
                 emit({"ok": False, "error": f"correction failed: {error}"})
@@ -1870,9 +2317,17 @@ def main() -> None:
             return bool(queue)
 
         context = request.get("context")
-        mode = request_lines(mode_lines, mode_table, context, context_lines, text)
+        grounded_text, mode, _style_plan, _prepared, _req_meta = prepare_refiner_request(
+            text,
+            mode_lines,
+            mode_table,
+            context,
+            context_lines,
+            refiner=refiner,
+            lexicon=english_lexicon,
+        )
         try:
-            emit(stream_commit(text, should_abort, mode, draft_request(context)))
+            emit(stream_commit(grounded_text, should_abort, mode, draft_request(context)))
         except Exception as error:  # noqa: BLE001
             # A failed background commit must not surface as a correction error.
             stream_reset(lost=True)

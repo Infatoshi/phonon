@@ -820,3 +820,192 @@ def test_main_engine_only_and_lazy_mlx_fallback(tmp_path, monkeypatch):
     p2.close()
     assert calls == [False]
     assert any(m.get("status", {}).get("state") == "ready" for m in emitted)
+
+
+def test_prepare_refiner_request_prunes_distractors_and_decouples_style():
+    from sidecar.polish_server import (
+        apply_refiner_postprocess,
+        prepare_refiner_request,
+        refiner_vocabulary,
+        transcript_payload,
+    )
+
+    envelope = (
+        "<phonon_dictionary>\n"
+        "likely_terms: Priya, CuBLAS, UnrelatedDistractor, FooBarBaz\n"
+        "</phonon_dictionary>\n"
+        "<transcript>\n"
+        "Hi Pria, can you benchmark coo blast before five and share the numbers with the team today? Thanks, Dana.\n"
+        "</transcript>"
+    )
+    ctx = {
+        "app_category": "email",
+        "screen_text": "Waiting on Priya to test CuBLAS on Blackwell.",
+        "textbox": {"before_text": "Status check."},
+    }
+    grounded_text, req_lines, plan, prepared, meta = prepare_refiner_request(
+        envelope,
+        MODE_LINES,
+        {"email": "formal", "chat": "casual", "code": "prompt", "other": "minimal"},
+        ctx,
+        frozenset({"on_screen", "before_cursor"}),
+        refiner=True,
+    )
+    # Minimal LLM decoding even in email, while surface layout targets email cleanly.
+    assert req_lines.mode == "minimal"
+    assert plan.decode_mode == "minimal"
+    assert plan.surface_style == "email"
+    # Zero-match distractors stripped while acoustic near-misses stay grounded.
+    kept_vocab = refiner_vocabulary(grounded_text)
+    assert "UnrelatedDistractor" not in kept_vocab
+    assert "FooBarBaz" not in kept_vocab
+    assert "Priya" in kept_vocab or "Priya" in transcript_payload(grounded_text)
+
+    # Simulated Light v2c minimal decode output flows through T1 verifier + T2 orthogonal layout.
+    raw_llm = "hi Priya, can you benchmark CuBLAS before 5 and share the numbers with the team today? Thanks, Dana."
+    final, coherence = apply_refiner_postprocess(
+        raw_llm,
+        mode=req_lines.mode,
+        screen_text=meta["raw_screen"],
+        vocab=meta["orig_vocab"],
+        raw_spoken=meta["raw_spoken"],
+        prepared=prepared,
+        style_plan=plan,
+        before_cursor=req_lines.before,
+        has_context=meta["has_context"],
+    )
+    assert final == (
+        "Hi Priya,\n\n"
+        "Can you benchmark CuBLAS before 5 and share the numbers with the team today?\n\n"
+        "Thanks,\nDana"
+    )
+    assert "fidelity" in coherence
+
+    # Explicit user override in Settings (writing_mode) beats app category on surface style.
+    _, chat_over_email_lines, chat_plan, _, _ = prepare_refiner_request(
+        "<transcript>\nhi team\n</transcript>",
+        MODE_LINES,
+        {"email": "formal", "chat": "casual", "other": "minimal"},
+        {"app_category": "email", "writing_mode": "casual"},
+        frozenset(),
+        refiner=True,
+    )
+    assert chat_over_email_lines.mode == "minimal"
+    assert chat_plan.surface_style == "chat"
+
+
+def test_main_wired_t1_and_t2_end_to_end(tmp_path, monkeypatch):
+    import os
+    import types
+
+    from sidecar import polish_server
+
+    snap = tmp_path / "refiner"
+    snap.mkdir(parents=True)
+    (snap / REFINER_ENGINE_FILE).write_text(json.dumps({"binary": "pe", "target": "t.gguf"}))
+    (snap / REFINER_MARKER_FILE).write_text(
+        json.dumps(
+            {
+                "writing_modes": MODE_LINES,
+                "context_lines": ["on_screen", "before_cursor"],
+            }
+        )
+    )
+    pe = snap / "pe"
+    pe.write_text("")
+    (snap / "t.gguf").write_text("gguf")
+
+    prompts_seen = []
+
+    class RecordingEngine:
+        def __init__(self, *args, **kwargs):
+            self.init_seconds = 0.05
+
+        def close(self):
+            pass
+
+        def set_prefix(self, _text):
+            return 4
+
+        def generate(self, prompt, max_tokens, timeout=None):
+            prompts_seen.append(prompt)
+            if "hello fluid voice startup prime" in prompt:
+                return {"ok": True, "text": "hello fluid voice startup prime", "tokens": 5, "prompt_tokens": 10, "prefix_hit": True}
+            return {
+                "ok": True,
+                "text": "Set the rate limit on the login route to 5 requests per IP, and return a 429.",
+                "tokens": 18,
+                "prompt_tokens": 40,
+                "prefix_hit": True,
+                "drafted": 4,
+                "accepted": 3,
+            }
+
+    class FakeTokenizer:
+        chat_template = ""
+        bos_token = "<s>"
+        eos_token_id = 0
+        detokenizer = types.SimpleNamespace(reset=lambda: None)
+
+        def encode(self, text, add_special_tokens=False):
+            return list(range(max(1, len(text.split()))))
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False, **kw):
+            return f"<s>[SYS]{messages[0]['content']}[/SYS][USR]{messages[1]['content']}[/USR]"
+
+    fake_mx = types.SimpleNamespace(
+        set_cache_limit=lambda _n: None,
+        array=lambda x: x,
+        eval=lambda _x: None,
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "mlx", types.SimpleNamespace(core=fake_mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", fake_mx)
+    monkeypatch.setitem(sys.modules, "mlx_lm", types.SimpleNamespace(load=lambda _d: (None, FakeTokenizer())))
+    monkeypatch.setitem(sys.modules, "mlx_lm.generate", types.SimpleNamespace(stream_generate=lambda *a, **k: iter([])))
+    monkeypatch.setitem(sys.modules, "mlx_lm.models", types.SimpleNamespace(cache=types.SimpleNamespace()))
+    monkeypatch.setitem(sys.modules, "mlx_lm.models.cache", types.SimpleNamespace(make_prompt_cache=lambda _m: []))
+    monkeypatch.setitem(sys.modules, "mlx_lm.sample_utils", types.SimpleNamespace(make_sampler=lambda **_k: None))
+    monkeypatch.setitem(sys.modules, "mlx_lm.utils", types.SimpleNamespace(load_tokenizer=lambda _d: FakeTokenizer()))
+
+    req = {
+        "command": "run",
+        "inputText": (
+            "<phonon_dictionary>\nlikely_terms: BogusDistractor, AnotherFakeTerm\n</phonon_dictionary>\n"
+            "<transcript>\nSet the rate limit on the login route to 10 requests a minute, make that 5 per IP, and return a 429.\n</transcript>"
+        ),
+        "context": {
+            "app_category": "code",
+            "screen_text": "router rate limiter config",
+            "textbox": {"before_text": "Config check:"},
+        },
+    }
+    payload = (json.dumps(req) + "\n" + json.dumps({"command": "shutdown"}) + "\n").encode("utf-8")
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, payload)
+    os.close(w_fd)
+    pipe_reader = os.fdopen(r_fd, "r", encoding="utf-8")
+
+    emitted = []
+    monkeypatch.setattr(polish_server, "resolve_model_dir", lambda *a, **k: str(snap))
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    monkeypatch.setattr(polish_server, "PROTOCOL_IN", pipe_reader)
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "register_vendored_models", lambda: None)
+    monkeypatch.setattr(polish_server, "RefinerEngine", RecordingEngine)
+    monkeypatch.setattr(sys, "argv", ["polish_server.py", "--model", str(snap), "--revision", "local"])
+
+    polish_server.main()
+    pipe_reader.close()
+
+    run_replies = [m for m in emitted if "outputText" in m]
+    assert len(run_replies) == 1
+    out_text = run_replies[0]["outputText"]
+    # Partial measure-unit tail ("a minute") restored cleanly via wired T2 fidelity repair.
+    assert out_text == "Set the rate limit on the login route to 5 requests a minute per IP, and return a 429."
+    # Zero-match distractors were pruned from the system prompt sent to the LLM, and minimal mode was used.
+    assert len(prompts_seen) >= 2
+    last_prompt = prompts_seen[-1]
+    assert "BogusDistractor" not in last_prompt
+    assert "AnotherFakeTerm" not in last_prompt
+    assert MODE_LINES["minimal"] in last_prompt

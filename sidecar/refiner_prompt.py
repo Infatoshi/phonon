@@ -24,6 +24,7 @@ Kotlin (android RefinerPrompt.kt) definitions against the same file.
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 INSTRUCTION = (
     "Rewrite the raw dictation transcript into the exact text the speaker intended. "
@@ -124,3 +125,89 @@ def user_turn(transcript: str, before: str | None = None) -> str:
     """The user turn: the transcript, through the join rule when there is a Before-cursor line."""
     raw = transcript.strip()
     return join_rule(before, raw) if before_text(before) else raw
+
+
+class StylePlan(NamedTuple):
+    """Orthogonal decoupling of semantic refiner decoding from surface layout formatting.
+
+    - `decode_mode`: writing mode sent to the refiner LLM for high-fidelity semantic cleanup
+      (`minimal` preserves contractions, sentence casing, and speaker wording; `prompt` is
+      optionally used for code/AI prompts when guarded by semantic fidelity checks).
+    - `surface_style`: deterministic post-decode layout profile (`email`, `notes`, `prompt`,
+      `chat`, `neutral`) that never mutates contractions or semantic content.
+    """
+
+    decode_mode: str = "minimal"
+    surface_style: str = "neutral"
+    allow_email_layout: bool = False
+    allow_list_layout: bool = False
+    strip_ungrounded_code_markup: bool = False
+
+
+_EMAIL_CATEGORIES = frozenset({"email", "mail"})
+_NOTES_CATEGORIES = frozenset({"notes", "docs", "docs_notes", "editor", "long_form"})
+_PROMPT_CATEGORIES = frozenset({"code", "coding", "ai_prompt", "ide", "terminal", "browser"})
+_CHAT_CATEGORIES = frozenset({"chat", "messaging", "personal_messaging", "work_chat"})
+
+
+def plan_orthogonal_style(
+    app_category: str | None = None,
+    *,
+    domain: str | None = None,
+    requested_mode: str | None = None,
+    use_prompt_decode: bool = False,
+) -> StylePlan:
+    """Plan decoupled semantic decode mode and surface layout profile for an app/domain.
+
+    Keeps semantic preservation orthogonal to presentation:
+    - Email/work-chat/personal-messaging decode in `minimal` so contractions, speaker hedges,
+      sentence boundaries, and cursor-join casing are never corrupted by `formal`/`casual`
+      register rewrites.
+    - Structural formatting (email greetings/sign-offs, clearly-cued spoken lists/headings)
+      is routed purely via `surface_style`.
+    """
+    cat = (app_category or "").strip().lower()
+    dom = (domain or "").strip().lower()
+    req = (requested_mode or "").strip().lower()
+
+    target = cat or dom
+    if target in _EMAIL_CATEGORIES or (not target and req == "formal"):
+        return StylePlan(
+            decode_mode="minimal",
+            surface_style="email",
+            allow_email_layout=True,
+            allow_list_layout=True,
+            strip_ungrounded_code_markup=False,
+        )
+    if target in _NOTES_CATEGORIES:
+        return StylePlan(
+            decode_mode="minimal",
+            surface_style="notes",
+            allow_email_layout=True,
+            allow_list_layout=True,
+            strip_ungrounded_code_markup=False,
+        )
+    if target in _PROMPT_CATEGORIES or (not target and req == "prompt"):
+        decode_mode = "prompt" if use_prompt_decode else "minimal"
+        return StylePlan(
+            decode_mode=decode_mode,
+            surface_style="prompt",
+            allow_email_layout=False,
+            allow_list_layout=True,
+            strip_ungrounded_code_markup=use_prompt_decode,
+        )
+    if target in _CHAT_CATEGORIES or (not target and req == "casual"):
+        return StylePlan(
+            decode_mode="minimal",
+            surface_style="chat",
+            allow_email_layout=False,
+            allow_list_layout=False,
+            strip_ungrounded_code_markup=False,
+        )
+    return StylePlan(
+        decode_mode="minimal",
+        surface_style="neutral",
+        allow_email_layout=False,
+        allow_list_layout=False,
+        strip_ungrounded_code_markup=False,
+    )
