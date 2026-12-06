@@ -91,10 +91,14 @@ struct ScreenContextCollection {
     /// About four dense screens of text; the engine only intersects it with
     /// dictionary terms, but the polish request should stay small.
     static let maxCharacters = 24_000
+    /// Default word budget for prompt-ready active screen context.
+    static let defaultPromptMaxWords = 350
 
     private(set) var captures = 0
     private(set) var seenKeys = Set<String>()
     private(set) var lines = [String]()
+    private var focusedLines = [String]()
+    private var backgroundLines = [String]()
     private var lineSet = Set<String>()
     private var characters = 0
     private var truncated = false
@@ -114,7 +118,7 @@ struct ScreenContextCollection {
 
     /// Add one capture's OCR text. Returns how many new lines it contributed.
     @discardableResult
-    mutating func add(keys: [String], text: String) -> Int {
+    mutating func add(keys: [String], text: String, isFocused: Bool = false) -> Int {
         seenKeys.formUnion(keys)
         guard captures < Self.maxCaptures else { return 0 }
         captures += 1
@@ -128,10 +132,64 @@ struct ScreenContextCollection {
             }
             lineSet.insert(line)
             lines.append(line)
+            if isFocused {
+                focusedLines.append(line)
+            } else {
+                backgroundLines.append(line)
+            }
             characters += line.count + 1
             added += 1
         }
         return added
+    }
+
+    /// Prompt-ready screen text capped at `maxWords` words. Focused-window lines
+    /// always precede background-window lines. Whenever a group's lines exceed
+    /// the remaining word budget, the bottom (most recent) lines/words are kept
+    /// rather than truncating from the top.
+    func activePromptText(maxWords: Int = defaultPromptMaxWords) -> String {
+        guard maxWords > 0 else { return "" }
+        var remaining = maxWords
+        var selected = [String]()
+
+        if !focusedLines.isEmpty, remaining > 0 {
+            let (kept, used) = Self.tailLines(focusedLines, maxWords: remaining)
+            selected.append(contentsOf: kept)
+            remaining -= used
+        }
+        if !backgroundLines.isEmpty, remaining > 0 {
+            let (kept, used) = Self.tailLines(backgroundLines, maxWords: remaining)
+            selected.append(contentsOf: kept)
+            remaining -= used
+        }
+
+        return selected.joined(separator: "\n")
+    }
+
+    private static func tailLines(
+        _ lines: [String], maxWords: Int
+    ) -> (lines: [String], wordCount: Int) {
+        guard maxWords > 0, !lines.isEmpty else { return ([], 0) }
+        var keptReversed = [String]()
+        var used = 0
+
+        for line in lines.reversed() {
+            let words = line.split(whereSeparator: \.isWhitespace)
+            guard !words.isEmpty else { continue }
+            if used + words.count <= maxWords {
+                keptReversed.append(line)
+                used += words.count
+                if used == maxWords { break }
+            } else {
+                let remaining = maxWords - used
+                let tailStart = words[words.count - remaining].startIndex
+                keptReversed.append(String(line[tailStart...]))
+                used += remaining
+                break
+            }
+        }
+
+        return (keptReversed.reversed(), used)
     }
 }
 

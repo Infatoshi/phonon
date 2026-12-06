@@ -30,6 +30,9 @@ mod settings;
 mod shortcut;
 mod single;
 mod smoke;
+mod snap;
+#[cfg(any(windows, target_os = "linux"))]
+mod snap_ring;
 mod update;
 #[cfg(any(windows, target_os = "linux"))]
 mod window;
@@ -121,6 +124,12 @@ enum Command {
         key: PathBuf,
         manifest: PathBuf,
     },
+    /// Internal: render the floating click-through snap target highlight overlay.
+    #[command(hide = true)]
+    SnapRing {
+        #[arg(long)]
+        state_file: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -141,6 +150,7 @@ fn main() -> Result<()> {
         }
         Command::Dictate { wav } => dictate(&wav),
         Command::SignBackends { key, manifest } => sign_backends(&key, &manifest),
+        Command::SnapRing { state_file } => run_snap_ring(state_file),
         Command::Run => {
             let Some(_guard) = single::claim(&paths::data_root())? else {
                 // Started again from the Start menu or a launcher: the user wants to see Phonon, and a line on a
@@ -195,6 +205,16 @@ fn settings_window(page: Option<&str>) -> Result<()> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn settings_window(_page: Option<&str>) -> Result<()> {
     bail!("the settings window is for Windows and Linux. On macOS use the Phonon app.")
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn run_snap_ring(state_file: PathBuf) -> Result<()> {
+    snap_ring::run_overlay(state_file)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn run_snap_ring(_state_file: PathBuf) -> Result<()> {
+    bail!("snap-ring overlay subprocess is only used on Windows and Linux.")
 }
 
 #[cfg(target_os = "linux")]

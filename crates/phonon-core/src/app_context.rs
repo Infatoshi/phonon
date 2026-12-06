@@ -801,6 +801,7 @@ mod tests {
                     source: "test".into(),
                     starred: false,
                     usage_count: 0,
+                    last_used_unix_ms: None,
                 })
                 .collect(),
             ..Default::default()

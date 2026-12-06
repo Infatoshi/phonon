@@ -428,6 +428,51 @@ struct TextboxContext: Equatable {
         return result
     }
 
+    /// Known UI placeholder suffixes that Accessibility exposes as field text
+    /// even when the user has not typed anything.
+    private static let knownPlaceholderSuffixes = [
+        "reply to claude...",
+        "reply to claude\u{2026}",
+        "tip: hit ⌘j for ai",
+        "tip: hit ctrl+j for ai",
+    ]
+
+    /// Drop known UI placeholders and fix app-specific caret-affinity quirks
+    /// before sending field context to the refiner or boundary joiner.
+    func sanitized(bundleID: String?) -> TextboxContext? {
+        guard !isEmpty else { return nil }
+        let trimmedBefore = before.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loweredBefore = trimmedBefore.lowercased()
+        if Self.knownPlaceholderSuffixes.contains(where: { loweredBefore.hasSuffix($0) }) {
+            return nil
+        }
+        if before.isEmpty && selected.isEmpty {
+            let loweredAfter = after.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if Self.knownPlaceholderSuffixes.contains(where: { loweredAfter.hasSuffix($0) }) {
+                return nil
+            }
+        }
+        if bundleID?.caseInsensitiveCompare("notion.id") == .orderedSame,
+            selected.isEmpty, after.isEmpty,
+            trimmedBefore.hasSuffix("...") || trimmedBefore.hasSuffix("\u{2026}")
+        {
+            let wordCount = trimmedBefore.split(whereSeparator: \.isWhitespace).count
+            if wordCount <= 2 {
+                return nil
+            }
+        }
+        if bundleID?.caseInsensitiveCompare("com.apple.Notes") == .orderedSame,
+            selected.isEmpty, !after.isEmpty, before.hasSuffix("\n")
+        {
+            return TextboxContext(
+                before: String(before.dropLast()),
+                selected: selected,
+                after: "\n" + after
+            )
+        }
+        return self
+    }
+
 }
 
 /// Whether a field read at key-down may be used: it must belong to the app
@@ -464,7 +509,7 @@ struct KeyDownFieldRead {
         var textbox: TextboxContext?
         if wantTextbox {
             let context = TextboxContext.around(value: value, selection: selection)
-            textbox = context.isEmpty ? nil : context
+            textbox = context.sanitized(bundleID: target.bundleID)
         }
         var editSnapshot: PrePasteSnapshot?
         if wantEditSnapshot, (value as NSString).length <= EditObservationTracker.maxContentsUTF16 {

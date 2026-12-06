@@ -330,7 +330,7 @@ impl Engine {
             if stream_refine { "on" } else { "off" }
         );
         let mut asr = AsrSidecar::spawn_with(root, stream_refine)?;
-        let dictionary = data::DictionaryFile::load()?;
+        let dictionary = data::DictionaryFile::load_with_vocab_md()?;
         if let Err(error) =
             asr.set_term_entries(&dictionary.asr_terms(), &dictionary.asr_term_entries())
         {
@@ -1583,6 +1583,7 @@ fn startup_demo_dictionary() -> data::DictionaryFile {
         source: "startup-demo".into(),
         starred: false,
         usage_count: 0,
+        last_used_unix_ms: None,
     };
     data::DictionaryFile {
         entries: vec![entry("cuBLAS"), entry("cuDNN")],
@@ -1855,7 +1856,7 @@ pub fn run_engine_serve() -> Result<()> {
                             );
                         }
                     }
-                    "reload_dictionary" => match data::DictionaryFile::load() {
+                    "reload_dictionary" => match data::DictionaryFile::load_with_vocab_md() {
                         Ok(dictionary) => {
                             let entries = dictionary.entries.len();
                             eng.set_dictionary(dictionary);
@@ -2296,6 +2297,7 @@ mod tests {
                 source: "test".into(),
                 starred: false,
                 usage_count: 0,
+                last_used_unix_ms: None,
             }],
             ..DictionaryFile::default()
         };
@@ -2484,6 +2486,7 @@ mod tests {
                 source: "test".into(),
                 starred: true,
                 usage_count: 0,
+                last_used_unix_ms: None,
             }],
             ..Default::default()
         };

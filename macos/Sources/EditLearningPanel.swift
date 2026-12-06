@@ -220,7 +220,55 @@ final class EditLearningController {
         let approved = Set(store.settings.stylePreferences[category] ?? [])
         let admitted = filter.admit(
             EditSuggestion.parse(event), category: category, approvedStyles: approved)
-        queue.append(contentsOf: admitted.map { ($0, passID, category) })
+
+        // High-confidence dictionary terms from user edits auto-apply immediately with
+        // one-click Undo (matching Wispr Flow's frictionless learning loop), while style
+        // preferences and lower-confidence terms stay on the explicit approval card.
+        var autoPairs: [(suggestion: EditSuggestion, candidate: AutoLearnCandidate)] = []
+        var manual: [EditSuggestion] = []
+        for suggestion in admitted {
+            if case let .term(term, heardAs, _, _) = suggestion.kind {
+                let candidate = AutoLearnCandidate(
+                    phrase: term, observedSource: heardAs, screenConfirmed: false)
+                if !AutoLearnPolicy.select([candidate]).isEmpty {
+                    autoPairs.append((suggestion, candidate))
+                    continue
+                }
+            }
+            manual.append(suggestion)
+        }
+
+        queue.append(contentsOf: manual.map { ($0, passID, category) })
+
+        if !autoPairs.isEmpty {
+            let batch = store.applyAutoLearned(candidates: autoPairs.map(\.candidate))
+            if !batch.isEmpty {
+                let applied = Set(batch.addedPhrases.map { $0.lowercased() })
+                let appliedSuggestions = autoPairs.filter {
+                    applied.contains($0.candidate.phrase.lowercased())
+                }.map(\.suggestion)
+                for suggestion in appliedSuggestions {
+                    decide(suggestion, passID: passID, "approved")
+                }
+                let label: String =
+                    batch.addedPhrases.count == 1
+                    ? "Auto-added \u{201C}\(batch.addedPhrases[0])\u{201D}"
+                    : "Auto-added \(batch.addedPhrases.count) terms"
+                panel.confirm(
+                    label,
+                    onUndo: { [weak self] in
+                        guard let self else { return }
+                        self.store.undoAutoLearned(batch)
+                        for suggestion in appliedSuggestions {
+                            self.decide(suggestion, passID: passID, "undone")
+                        }
+                        self.panel.dismiss()
+                        self.showNext()
+                    },
+                    onExpire: { [weak self] in self?.showNext() })
+                return
+            }
+        }
         showNext()
     }
 

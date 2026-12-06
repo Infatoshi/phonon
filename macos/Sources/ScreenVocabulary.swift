@@ -387,3 +387,93 @@ struct ScreenVocabularySession {
 
     var isReading: Bool { inFlight != nil }
 }
+
+/// Per-app least-recently-used cache of screen vocabulary terms, strictly
+/// respecting `ContextPolicy` privacy rules so denied apps and hosts are never
+/// stored or recalled.
+struct ScreenVocabularyLRU {
+    let maxTermsPerApp: Int
+    /// Terms stored oldest-to-newest per normalized bundle ID.
+    private var termsByApp: [String: [String]] = [:]
+
+    init(maxTermsPerApp: Int = 50) {
+        self.maxTermsPerApp = max(0, maxTermsPerApp)
+    }
+
+    /// Record terms observed in `bundleID` (and optional browser `host`).
+    /// Denied apps/hosts and missing bundle IDs are ignored completely.
+    mutating func record(
+        terms: [String], bundleID: String?, host: String?, denylist: [String]
+    ) {
+        guard maxTermsPerApp > 0,
+            !ContextPolicy.isDenied(bundleID: bundleID, host: host, denylist: denylist),
+            let appKey = Self.normalizedBundleID(bundleID)
+        else { return }
+
+        var entries = termsByApp[appKey] ?? []
+        for raw in terms {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let lower = trimmed.lowercased()
+            entries.removeAll { $0.lowercased() == lower }
+            entries.append(trimmed)
+        }
+        if entries.count > maxTermsPerApp {
+            entries.removeFirst(entries.count - maxTermsPerApp)
+        }
+        if !entries.isEmpty {
+            termsByApp[appKey] = entries
+        }
+    }
+
+    /// Most-recently-seen terms for `bundleID`, or empty when denied/missing.
+    func terms(for bundleID: String?, host: String?, denylist: [String]) -> [String] {
+        guard !ContextPolicy.isDenied(bundleID: bundleID, host: host, denylist: denylist),
+            let appKey = Self.normalizedBundleID(bundleID),
+            let entries = termsByApp[appKey]
+        else { return [] }
+        return Array(entries.reversed())
+    }
+
+    /// Merge `fresh` terms ahead of cached LRU terms for `bundleID`,
+    /// deduplicated case-insensitively and capped at `limit`.
+    func mergedTerms(
+        fresh: [String],
+        bundleID: String?,
+        host: String?,
+        denylist: [String],
+        limit: Int = ScreenVocabularyExtractor.defaultMaxTerms
+    ) -> [String] {
+        guard limit > 0,
+            !ContextPolicy.isDenied(bundleID: bundleID, host: host, denylist: denylist)
+        else { return [] }
+
+        var result = [String]()
+        result.reserveCapacity(limit)
+        var seen = Set<String>()
+
+        func appendIfNew(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { return false }
+            result.append(trimmed)
+            return result.count >= limit
+        }
+
+        for term in fresh {
+            if appendIfNew(term) { return result }
+        }
+        for term in terms(for: bundleID, host: host, denylist: denylist) {
+            if appendIfNew(term) { return result }
+        }
+        return result
+    }
+
+    private static func normalizedBundleID(_ bundleID: String?) -> String? {
+        guard let raw = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !raw.isEmpty
+        else { return nil }
+        return raw.lowercased()
+    }
+}

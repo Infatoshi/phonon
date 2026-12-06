@@ -8,6 +8,7 @@
 pub mod capture;
 pub mod hook;
 pub mod inject;
+pub mod snap;
 pub mod tray;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,6 +210,7 @@ fn app() -> Result<()> {
     let mut idle = format!("ready. Hold {name} to dictate");
     tray::set_status(&idle);
     READY.store(true, Ordering::Release);
+    snap::start();
     tray::notify(
         "Phonon is ready",
         // one line in a GNOME notification (about 45 characters): the longer
@@ -313,6 +315,7 @@ fn app() -> Result<()> {
         };
         match event {
             Event::Menu(tray::Command::Quit) => {
+                snap::stop();
                 tray::set_last(None);
                 break;
             }
@@ -393,6 +396,8 @@ fn begin(lit: u64) -> Option<capture::Recording> {
         .unwrap_or(0);
     match capture::start(&paths::recordings().join(format!("{stamp}.wav"))) {
         Ok(r) => {
+            snap::set_recording(true);
+            let _ = snap::resolve_for_dictation_start();
             tray::set_status(&format!("recording from {}", r.device()));
             Some(r)
         }
@@ -416,6 +421,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
     // auto-stop, or a key stopping a menu-started dictation did not come through it. Only this
     // dictation's listening can end here, never a newer one's.
     crate::indicator::release(lit);
+    snap::set_recording(false);
     let key_up = std::time::Instant::now();
     let seconds = recording.seconds();
     // The recorder writes this file as it records, so a long dictation survives
@@ -427,6 +433,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
         Ok(result) => {
             eprintln!("phonon: {}", result.summary());
             if result.polished.trim().is_empty() {
+                snap::cancel_pass();
                 crate::indicator::dropped(lit);
                 tray::set_status("nothing was said");
             } else {
@@ -434,13 +441,16 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
                 // including a screen that locked while recording.
                 tray::set_last(Some(result.polished.trim().to_string()));
                 if session_locked() {
+                    snap::cancel_pass();
                     eprintln!("phonon: screen locked while recording; text not inserted");
                     crate::indicator::dropped(lit);
                 } else {
+                    let _snapped = snap::prepare_for_paste();
                     let text = format!("{} ", result.polished.trim());
                     let after = crate::settings::Settings::load().clipboard_after_paste();
                     match inject::insert(&text, after) {
                         Ok(path) => {
+                            snap::did_finish_paste(true);
                             crate::indicator::dropped(lit);
                             eprintln!(
                                 "phonon: {path} {} chars, key-up to insert {} ms",
@@ -449,6 +459,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
                             )
                         }
                         Err(error) => {
+                            snap::did_finish_paste(false);
                             // the error names the step that failed, never the text
                             eprintln!("phonon: could not insert the text: {error:#}");
                             keep_unpasted(result.polished.trim(), lit);
@@ -458,6 +469,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
             }
         }
         Err(error) => {
+            snap::cancel_pass();
             crate::indicator::dropped(lit);
             tray::notify(
                 "Phonon could not transcribe that",

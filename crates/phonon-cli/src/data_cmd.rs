@@ -74,6 +74,7 @@ pub fn import_txt(path: &Path) -> Result<()> {
             source: "phonon-term-list".into(),
             starred: false,
             usage_count: 0,
+            last_used_unix_ms: None,
         });
     let mut dictionary = DictionaryFile::load()?;
     let imported = dictionary.merge(entries);
@@ -117,6 +118,7 @@ pub fn import_wispr(path: &Path) -> Result<()> {
         },
         starred: entry.is_starred != 0,
         usage_count: entry.frequency_used,
+        last_used_unix_ms: None,
     }));
     dictionary.save()?;
     println!(
@@ -163,6 +165,7 @@ pub fn add_dictionary(
         source: "phonon-manual".into(),
         starred: true,
         usage_count: 0,
+        last_used_unix_ms: None,
     }]);
     dictionary.save()?;
     println!(
@@ -190,6 +193,7 @@ pub fn learn_from_recording(id: &str, from: &str, to: &str) -> Result<()> {
         source: format!("phonon-history:{id}"),
         starred: true,
         usage_count: 0,
+        last_used_unix_ms: None,
     }]);
     dictionary.save()?;
     println!("learned {from} -> {to} from {id}");

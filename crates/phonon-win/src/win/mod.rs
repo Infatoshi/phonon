@@ -10,6 +10,7 @@ pub mod capture;
 pub mod hook;
 pub mod inject;
 pub mod load;
+pub mod snap;
 pub mod tray;
 pub mod watchdog;
 
@@ -97,6 +98,7 @@ pub fn run() -> Result<()> {
     });
 
     tray::run_message_loop();
+    snap::stop();
     hook::uninstall();
     tray::destroy();
     let _ = worker.join();
@@ -269,6 +271,7 @@ fn work(inbox: Receiver<Event>) -> Result<()> {
     let (name, _) = hook::current_key();
     tray::set_status(&idle_text());
     READY.store(true, Ordering::Release);
+    snap::start();
     tray::notify(
         "Phonon is ready",
         &format!("Hold {name} to dictate, or tap to toggle."),
@@ -419,6 +422,8 @@ fn startup_check(engine: &Engine) -> Result<String> {
 fn begin(lit: u64) -> Option<capture::Recording> {
     match capture::start() {
         Ok(recording) => {
+            snap::set_recording(true);
+            let _ = snap::resolve_for_dictation_start();
             tray::set_status(&format!("recording from {}", recording.device()));
             Some(recording)
         }
@@ -456,10 +461,16 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64) {
     // an auto-stop, or a key stopping a menu-started dictation did not come through it. Only this
     // dictation's listening can end here, never a newer one's.
     crate::indicator::release(lit);
-    // The window the user was dictating into, at key-up.
-    let target = inject::foreground();
+    snap::set_recording(false);
+    // The window the user was dictating into, at key-up (or remembered snap target).
+    let snapped_target = snap::prepare_for_paste();
+    let target = snapped_target
+        .as_ref()
+        .map(|s| s.window_id)
+        .unwrap_or_else(inject::foreground);
     // A tap, or a recording a starved key-up cut to nothing: no word fits in it.
     if recording.seconds() < 0.25 {
+        snap::cancel_pass();
         crate::indicator::dropped(lit);
         tray::set_status("nothing was said");
         return;
@@ -505,6 +516,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64) {
         Ok(result) => {
             eprintln!("phonon: {}", result.summary());
             if result.polished.trim().is_empty() {
+                snap::cancel_pass();
                 crate::indicator::dropped(lit);
                 tray::set_status("nothing was said");
             } else {
@@ -515,19 +527,23 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64) {
                 let text = format!("{} ", result.polished.trim());
                 use crate::pipeline::KeptBecause;
                 if crate::pipeline::target_closed(target != 0, inject::still_open(target)) {
+                    snap::did_finish_paste(false);
                     eprintln!("phonon: the window dictated into has closed; keeping the text");
                     keep_unpasted(result.polished.trim(), KeptBecause::TargetClosed, lit);
-                } else if inject::nowhere_to_paste() {
+                } else if snapped_target.is_none() && inject::nowhere_to_paste() {
+                    snap::did_finish_paste(false);
                     eprintln!("phonon: no window to paste into; keeping the text");
                     keep_unpasted(result.polished.trim(), KeptBecause::NothingFocused, lit);
                 } else {
                     let after = crate::settings::Settings::load().clipboard_after_paste();
                     match inject::insert(&text, after) {
                         Ok(path) => {
+                            snap::did_finish_paste(true);
                             crate::indicator::dropped(lit);
                             tray::set_status(&format!("inserted ({path})"))
                         }
                         Err(error) => {
+                            snap::did_finish_paste(false);
                             // the error names the step that failed, never the text
                             eprintln!("phonon: could not insert the text: {error:#}");
                             keep_unpasted(result.polished.trim(), KeptBecause::PasteFailed, lit);
@@ -537,6 +553,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64) {
             }
         }
         Err(error) => {
+            snap::cancel_pass();
             eprintln!("phonon: {error:#}");
             crate::indicator::dropped(lit);
             tray::notify(

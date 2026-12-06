@@ -2039,6 +2039,7 @@ mod tests {
                 source: "test".into(),
                 starred: false,
                 usage_count: 0,
+                last_used_unix_ms: None,
             }],
             ..Default::default()
         }
@@ -2561,6 +2562,7 @@ mod tests {
                                 source: "fixture".into(),
                                 starred: false,
                                 usage_count: 0,
+                                last_used_unix_ms: None,
                             })
                             .collect()
                     })
@@ -3027,6 +3029,7 @@ mod tests {
                     source: "test".into(),
                     starred: false,
                     usage_count: 0,
+                    last_used_unix_ms: None,
                 },
                 DictionaryEntry {
                     phrase: "FluidAudio".into(),
@@ -3035,6 +3038,7 @@ mod tests {
                     source: "test".into(),
                     starred: false,
                     usage_count: 0,
+                    last_used_unix_ms: None,
                 },
                 DictionaryEntry {
                     phrase: "Phonon".into(),
@@ -3043,6 +3047,7 @@ mod tests {
                     source: "test".into(),
                     starred: false,
                     usage_count: 0,
+                    last_used_unix_ms: None,
                 },
             ],
             ..Default::default()

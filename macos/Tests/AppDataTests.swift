@@ -61,7 +61,8 @@ final class AppDataTests: XCTestCase {
         XCTAssertTrue(s.showInDock)
         XCTAssertFalse(s.soundFeedback)
         XCTAssertTrue(s.streaming)
-        XCTAssertFalse(s.textboxContext)
+        // Schema 4 enables textbox context by default.
+        XCTAssertTrue(s.textboxContext)
         XCTAssertEqual(s.writingStyle, .app)
 
         // Hardware, runtime, and first-run consent state stay clean on a fresh install.

@@ -95,6 +95,7 @@ fn add(dictionary: &mut DictionaryFile, phrase: &str, replacement: Option<&str>)
         source: SOURCE.to_string(),
         starred: false,
         usage_count: 0,
+        last_used_unix_ms: None,
     }]) > 0
 }
 

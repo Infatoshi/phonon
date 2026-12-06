@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DATA_SCHEMA_VERSION: u32 = 1;
 /// Matches `NativeSettings.currentSchemaVersion` in `macos/Sources/AppData.swift`.
-pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DictionaryEntry {
@@ -24,6 +24,8 @@ pub struct DictionaryEntry {
     pub starred: bool,
     #[serde(default)]
     pub usage_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_unix_ms: Option<u64>,
 }
 
 impl DictionaryEntry {
@@ -48,6 +50,141 @@ pub struct AsrTermEntry {
 /// Most unfamiliar screen terms one dictation carries (ASR biasing and the envelope).
 pub const MAX_SCREEN_TERMS: usize = 24;
 
+/// Top-ranked personal dictionary entries injected unconditionally into `canonical_terms`
+/// so starred, recent, and manual personal terms survive severe ASR mangling.
+pub const MAX_UNCONDITIONAL_PERSONAL_TERMS: usize = 32;
+
+/// Entries used within the last 24 hours occupy the top recency tier after starred entries.
+const PERSONAL_RECENCY_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Whether `entry` is a user-personal vocabulary entry (starred, manually added, learned
+/// from edits/history, imported from Wispr/vocab.md) rather than a stock/bundled term list
+/// or synthetic test fixture. Stock/bundled entries never qualify for unconditional slots.
+pub fn is_personal_entry(entry: &DictionaryEntry) -> bool {
+    let source = entry.source.trim().to_ascii_lowercase();
+    if is_stock_source(&source) {
+        return false;
+    }
+    if entry.starred {
+        return true;
+    }
+    matches!(
+        source.as_str(),
+        "manual"
+            | "phonon-manual"
+            | "phonon-app"
+            | "edit-learning"
+            | "vocab-md"
+            | "import"
+            | "wispr-flow"
+    ) || source.starts_with("auto-learn:")
+        || source.starts_with("phonon-history:")
+        || source.starts_with("wispr-flow:")
+}
+
+fn is_stock_source(source: &str) -> bool {
+    matches!(
+        source,
+        "phonon-term-list" | "bundled" | "stock" | "default" | "term-list"
+    ) || source.starts_with("bundled:")
+        || source.starts_with("stock:")
+}
+
+fn personal_recency_tier(entry: &DictionaryEntry, now_unix_ms: u64) -> u8 {
+    match entry.last_used_unix_ms {
+        Some(ts) if now_unix_ms.saturating_sub(ts) <= PERSONAL_RECENCY_WINDOW_MS => 0,
+        _ => 1,
+    }
+}
+
+/// Short high-frequency English function/clause words that make a 2-word all-English
+/// phrase too collision-prone for blind deterministic replacement (e.g., `phone on`,
+/// `fun on`, `new on`, `key me`, `are sync`). Those aliases remain in `spoken_forms` so
+/// ASR biasing and the refiner's `likely_terms` still resolve them using sentence context.
+fn is_collision_prone_function_word(word: &str) -> bool {
+    matches!(
+        word,
+        "a" | "an"
+            | "the"
+            | "on"
+            | "in"
+            | "to"
+            | "at"
+            | "of"
+            | "for"
+            | "by"
+            | "as"
+            | "or"
+            | "if"
+            | "is"
+            | "are"
+            | "am"
+            | "be"
+            | "was"
+            | "were"
+            | "me"
+            | "my"
+            | "we"
+            | "us"
+            | "it"
+            | "he"
+            | "she"
+            | "you"
+            | "they"
+            | "with"
+            | "from"
+            | "this"
+            | "that"
+            | "new"
+            | "fun"
+            | "key"
+            | "open"
+            | "run"
+    )
+}
+
+/// Whether a `vocab.md` spoken alias is safe to register as a deterministic exact
+/// replacement (never deletes words from a superset like `Andrej Karpathy => Karpathy`,
+/// never replaces ordinary single English words, and never blindly rewrites 2-word
+/// all-English function phrases like `phone on` or `new on`).
+fn is_safe_vocab_alias(alias: &str, canonical: &str) -> bool {
+    let trimmed = alias.trim();
+    let canonical_trimmed = canonical.trim();
+    if trimmed.chars().count() < 3 || trimmed.eq_ignore_ascii_case(canonical_trimmed) {
+        return false;
+    }
+    let norm_alias = normalize(trimmed);
+    let norm_canonical = normalize(canonical_trimmed);
+    if norm_alias.is_empty() || norm_alias == norm_canonical {
+        return false;
+    }
+    let alias_words: Vec<&str> = norm_alias.split_whitespace().collect();
+    let canonical_words: Vec<&str> = norm_canonical.split_whitespace().collect();
+    // Never register an alias that strictly contains the canonical phrase as whole words
+    // (e.g. `Andrej Karpathy => Karpathy` would silently delete the first name).
+    if !canonical_words.is_empty()
+        && alias_words.len() > canonical_words.len()
+        && alias_words
+            .windows(canonical_words.len())
+            .any(|window| window == canonical_words.as_slice())
+    {
+        return false;
+    }
+    if alias_words.len() == 1 {
+        return !is_ordinary_english(trimmed);
+    }
+    let all_ordinary = alias_words.iter().all(|w| is_ordinary_english(w));
+    if all_ordinary
+        && alias_words.len() == 2
+        && alias_words
+            .iter()
+            .any(|w| is_collision_prone_function_word(w))
+    {
+        return false;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DictionaryFile {
     pub schema_version: u32,
@@ -68,6 +205,22 @@ impl Default for DictionaryFile {
 impl DictionaryFile {
     pub fn load() -> Result<Self> {
         Self::load_from(&dictionary_path()?)
+    }
+
+    /// Load `dictionary.json` and, when `profile/vocab.md` is present, merge its
+    /// personal terms and spoken aliases in memory for runtime dictation without
+    /// rewriting `dictionary.json`.
+    pub fn load_with_vocab_md() -> Result<Self> {
+        let mut dictionary = Self::load()?;
+        if let Ok(profile) = profile_dir() {
+            let vocab_path = profile.join("vocab.md");
+            if vocab_path.is_file() {
+                if let Ok(markdown) = fs::read_to_string(&vocab_path) {
+                    dictionary.merge_vocab_md(&markdown);
+                }
+            }
+        }
+        Ok(dictionary)
     }
 
     /// `load` from a file of the caller's choosing (Windows and Linux keep
@@ -120,6 +273,13 @@ impl DictionaryFile {
                 .and_modify(|existing| {
                     existing.starred |= entry.starred;
                     existing.usage_count = existing.usage_count.max(entry.usage_count);
+                    existing.last_used_unix_ms =
+                        match (existing.last_used_unix_ms, entry.last_used_unix_ms) {
+                            (Some(left), Some(right)) => Some(left.max(right)),
+                            (Some(left), None) => Some(left),
+                            (None, Some(right)) => Some(right),
+                            (None, None) => None,
+                        };
                     existing.spoken_forms.extend(entry.spoken_forms.clone());
                     existing.spoken_forms = normalized_unique(existing.spoken_forms.clone());
                     if existing.source.is_empty() {
@@ -130,6 +290,142 @@ impl DictionaryFile {
         }
         self.entries = entries.into_values().collect();
         self.entries.len().saturating_sub(before)
+    }
+
+    /// Parse `profile/vocab.md` bullet lines (`- CanonicalTerm [alias1; alias2]` or
+    /// `- CanonicalTerm`), skipping headings, comments, and prose.
+    pub fn parse_vocab_md(markdown: &str) -> Vec<DictionaryEntry> {
+        let mut entries = Vec::new();
+        for line in markdown.lines() {
+            let trimmed = line.trim();
+            let Some(body) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+            else {
+                continue;
+            };
+            let body = body.trim();
+            if body.is_empty() {
+                continue;
+            }
+            let (phrase, spoken_forms) = if let Some((term_part, rest)) = body.split_once('[') {
+                if let Some(alias_block) = rest.trim_end().strip_suffix(']') {
+                    let phrase = term_part.trim();
+                    let mut aliases = Vec::new();
+                    for raw in alias_block.split(';') {
+                        let alias = raw.trim();
+                        if alias.is_empty() || alias.eq_ignore_ascii_case(phrase) {
+                            continue;
+                        }
+                        if !aliases.iter().any(|seen: &String| seen == alias) {
+                            aliases.push(alias.to_string());
+                        }
+                    }
+                    (phrase, aliases)
+                } else {
+                    (body, Vec::new())
+                }
+            } else {
+                (body, Vec::new())
+            };
+            if phrase.is_empty() {
+                continue;
+            }
+            entries.push(DictionaryEntry {
+                phrase: phrase.to_string(),
+                replacement: None,
+                spoken_forms,
+                source: "vocab-md".to_string(),
+                starred: false,
+                usage_count: 0,
+                last_used_unix_ms: None,
+            });
+        }
+        entries
+    }
+
+    /// Merge `vocab.md` entries and safe, unambiguous deterministic spoken-alias
+    /// replacements into this dictionary without touching ordinary English phrases
+    /// or colliding aliases (which stay in `spoken_forms` for the refiner).
+    pub fn merge_vocab_md(&mut self, markdown: &str) -> usize {
+        let parsed = Self::parse_vocab_md(markdown);
+        let mut alias_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for entry in &parsed {
+            let target = entry.phrase.trim().to_ascii_lowercase();
+            for alias in &entry.spoken_forms {
+                let key = normalize(alias);
+                if !key.is_empty() {
+                    alias_targets.entry(key).or_default().insert(target.clone());
+                }
+            }
+        }
+        let mut to_merge = Vec::with_capacity(parsed.len());
+        for entry in parsed {
+            for alias in &entry.spoken_forms {
+                let key = normalize(alias);
+                let unambiguous = alias_targets
+                    .get(&key)
+                    .is_some_and(|targets| targets.len() == 1);
+                if unambiguous && is_safe_vocab_alias(alias, &entry.phrase) {
+                    to_merge.push(DictionaryEntry {
+                        phrase: alias.clone(),
+                        replacement: Some(entry.phrase.clone()),
+                        spoken_forms: Vec::new(),
+                        source: "vocab-md".to_string(),
+                        starred: false,
+                        usage_count: 0,
+                        last_used_unix_ms: None,
+                    });
+                }
+            }
+            to_merge.push(entry);
+        }
+        self.merge(to_merge)
+    }
+
+    /// Top-ranked personal canonical terms to include unconditionally in the refiner
+    /// envelope: starred first, then used within 24 hours of `now_unix_ms`, then highest
+    /// `usage_count`, then alphabetical case-insensitive tie-breaker. Stock/bundled entries
+    /// are excluded and results are deduplicated case-insensitively up to `limit`.
+    pub fn unconditional_personal_terms(&self, now_unix_ms: u64, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut personal: Vec<&DictionaryEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| is_personal_entry(entry) && !entry.canonical().trim().is_empty())
+            .collect();
+        personal.sort_by(|a, b| {
+            b.starred
+                .cmp(&a.starred)
+                .then_with(|| {
+                    personal_recency_tier(a, now_unix_ms)
+                        .cmp(&personal_recency_tier(b, now_unix_ms))
+                })
+                .then_with(|| b.usage_count.cmp(&a.usage_count))
+                .then_with(|| {
+                    a.canonical()
+                        .to_ascii_lowercase()
+                        .cmp(&b.canonical().to_ascii_lowercase())
+                })
+                .then_with(|| a.canonical().cmp(b.canonical()))
+        });
+        let mut out = Vec::with_capacity(limit.min(personal.len()));
+        for entry in personal {
+            let term = entry.canonical().trim();
+            if out
+                .iter()
+                .any(|seen: &String| seen.eq_ignore_ascii_case(term))
+            {
+                continue;
+            }
+            out.push(term.to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
     }
 
     pub fn relevant_entries(&self, transcript: &str) -> Vec<&DictionaryEntry> {
@@ -300,11 +596,21 @@ impl DictionaryFile {
         for (spoken, canonical) in &phonetic_matches {
             pre_corrected = replace_ascii_phrase(&pre_corrected, spoken, canonical).0;
         }
-        let terms = likely_entries
+        let mut terms = likely_entries
             .iter()
             .filter(|entry| entry.replacement.is_none())
-            .map(|entry| entry.canonical())
+            .map(|entry| entry.canonical().to_string())
             .collect::<Vec<_>>();
+        for personal in self
+            .unconditional_personal_terms(now_unix_ms() as u64, MAX_UNCONDITIONAL_PERSONAL_TERMS)
+        {
+            if !terms
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&personal))
+            {
+                terms.push(personal);
+            }
+        }
         let likely_terms = likely_entries
             .iter()
             .map(|entry| entry.canonical())
@@ -1863,6 +2169,7 @@ mod tests {
             source: "test".into(),
             starred: false,
             usage_count: 0,
+            last_used_unix_ms: None,
         }
     }
 
@@ -2382,3 +2689,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "context_vocab_tests.rs"]
+mod context_vocab_tests;

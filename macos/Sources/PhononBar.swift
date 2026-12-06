@@ -2221,7 +2221,10 @@ enum Typer {
     }
 
     @MainActor
-    static func emit(_ text: String, target: NSRunningApplication?, restoreClipboard: Bool = false)
+    static func emit(
+        _ text: String, target: NSRunningApplication?, restoreClipboard: Bool = false,
+        windowTitle: String? = nil
+    )
         throws
     {
         // A delivered capture's text goes back over capture.sock: no clipboard, no paste.
@@ -2247,12 +2250,6 @@ enum Typer {
                 }
                 return copy
             } : []
-        pasteboard.clearContents()
-        guard pasteboard.writeObjects([dictationItem(text, temporary: restoreClipboard)]) else {
-            throw NSError(
-                domain: "PhononBar", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Could not copy dictation to the pasteboard"])
-        }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID,
@@ -2262,16 +2259,43 @@ enum Typer {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
 
-        guard let (down, up) = makePasteEvents() else {
-            throw NSError(
-                domain: "PhononBar", code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Could not create paste keyboard events"])
+        let chunks: [String]
+        if let cli = PasteDeliveryPolicy.codingCLI(
+            bundleID: target?.bundleIdentifier, windowTitle: windowTitle)
+        {
+            chunks = PasteDeliveryPolicy.chunks(for: text, cli: cli)
+        } else {
+            chunks = [text]
         }
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
+        for (index, chunk) in chunks.enumerated() {
+            pasteboard.clearContents()
+            guard pasteboard.writeObjects([dictationItem(chunk, temporary: restoreClipboard)])
+            else {
+                throw NSError(
+                    domain: "PhononBar", code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Could not copy dictation to the pasteboard"
+                    ])
+            }
+            guard let (down, up) = makePasteEvents() else {
+                throw NSError(
+                    domain: "PhononBar", code: 3,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Could not create paste keyboard events"
+                    ])
+            }
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            if index + 1 < chunks.count {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+            }
+        }
         guard restoreClipboard, !previous.isEmpty else { return }
         let ours = pasteboard.changeCount
-        DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
+        let effectiveRestoreDelay =
+            PasteDeliveryPolicy.usesChromePasteWorkaround(bundleID: target?.bundleIdentifier)
+            ? max(restoreDelay, 1.2) : restoreDelay
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveRestoreDelay) {
             guard pasteboard.changeCount == ours else { return }
             pasteboard.clearContents()
             pasteboard.writeObjects(previous)
@@ -2652,6 +2676,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// The engine holds terms from this dictation and must be told to drop them.
     private var screenTermsSent = false
     private var screenVocabulary = ScreenVocabularySession()
+    /// Rolling per-app entity LRU cache for immediate key-down ASR/refiner biasing.
+    private var screenVocabularyLRU = ScreenVocabularyLRU()
     /// Keeps the Ctrl+Space Carbon hotkey armed while another app holds Secure Event Input.
     private let secureInput = SecureInputMonitor()
     /// `PHONON_AUDIO_FIXTURE` / `PHONON_NO_PASTE` (headless benchmark harness).
@@ -2667,6 +2693,20 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var dictationTargetTask: Task<Void, Never>?
     /// The text around the cursor at key-down (setting `textbox_context`).
     private var dictationTextbox: TextboxContext?
+    /// Remembers the last active textbox so clicking onto a non-editable browser
+    /// auto-snaps and draws an orbiting ember ring around the destination box.
+    private lazy var targetSnap: TargetSnapController = {
+        let controller = TargetSnapController { [weak self] bundleID, host in
+            ContextPolicy.isDenied(
+                bundleID: bundleID, host: host,
+                denylist: self?.appStore.settings.screenContextDenylist ?? [])
+        }
+        controller.isDictating = { [weak self] in
+            guard let self else { return false }
+            return self.isRecording || self.processing
+        }
+        return controller
+    }()
     private lazy var competitors = CompetitorCoordinator(store: appStore)
     /// True while edit learning watches a field; read on the event-tap thread.
     nonisolated private let editKeyWatch = OSAllocatedUnfairLock(initialState: false)
@@ -2848,6 +2888,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         appStore.onShowUpdate = { [weak self] in self?.updates.showAvailable() }
         appStore.onCheckForUpdates = { [weak self] in self?.updates.check(manual: true) }
         updates.start()
+        targetSnap.startObserving()
     }
 
     /// The dictation-start scan defers its prompt; show it once the pipeline is
@@ -3359,6 +3400,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 if text.isEmpty {
                     // Empty ASR — don't hang the loader forever.
                     NSLog("phonon: empty ASR for \(pid)")
+                    targetSnap.cancelActivePassSnap()
                     clearScreenTerms()
                     processing = false
                     finishRecordingRetention()
@@ -3412,9 +3454,38 @@ final class AppController: NSObject, NSApplicationDelegate {
                     // The field as read while the correction ran (never in a
                     // private app or site), so the dictation can be told apart
                     // from the text around it after the paste.
-                    let editSnapshot = id.flatMap { editLearning.takeSnapshot(passID: $0) }
+                    let snapPrep =
+                        audioFixture.noPaste
+                        ? (targetApp: nil, textbox: nil, editSnapshot: nil, snappedRectAX: nil)
+                        : targetSnap.prepareForPaste()
+                    let editSnapshot =
+                        snapPrep.editSnapshot
+                        ?? id.flatMap { editLearning.takeSnapshot(passID: $0) }
                     var insertionSucceeded = false
-                    let target = insertionTarget ?? NSWorkspace.shared.frontmostApplication
+                    let effectiveInsertionTarget = snapPrep.targetApp ?? insertionTarget
+                    let target =
+                        effectiveInsertionTarget ?? NSWorkspace.shared.frontmostApplication
+                    let activeTextbox =
+                        snapPrep.textbox
+                        ?? (appStore.settings.textboxContext ? dictationTextbox : nil)
+                    let knownProperNouns = appStore.dictionaryEntries.map {
+                        $0.replacement ?? $0.phrase
+                    }
+                    let joinedFinal = PasteBoundaryJoin.join(
+                        text: final, textbox: activeTextbox, knownProperNouns: knownProperNouns)
+                    let spacedFinal =
+                        (activeTextbox?.after.isEmpty ?? true)
+                        ? Typer.spaced(joinedFinal) : joinedFinal
+                    let pastedText =
+                        PasteDeliveryPolicy.usesChromePasteWorkaround(
+                            bundleID: target?.bundleIdentifier)
+                        ? PasteDeliveryPolicy.protectBoundarySpaces(
+                            spacedFinal, before: activeTextbox?.before ?? "",
+                            after: activeTextbox?.after ?? "")
+                        : spacedFinal
+                    let frontTitle = target.flatMap {
+                        ScreenContextCapture.frontWindow(of: $0.processIdentifier)?.title
+                    }
                     if audioFixture.noPaste {
                         // Benchmark harness: no clipboard, no ⌘V; the text goes to a file.
                         do {
@@ -3430,6 +3501,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                             NSLog("phonon no-paste write failed: \(error.localizedDescription)")
                         }
                     } else if let target,
+                        snapPrep.targetApp == nil,
                         TextboxAccess.pasteHasNoTarget(
                             pid: target.processIdentifier, bundleID: target.bundleIdentifier)
                     {
@@ -3441,8 +3513,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                     } else {
                         do {
                             try Typer.emit(
-                                Typer.spaced(final), target: insertionTarget,
-                                restoreClipboard: appStore.settings.clipboardAfterPaste == .restore)
+                                pastedText, target: effectiveInsertionTarget,
+                                restoreClipboard: appStore.settings.clipboardAfterPaste == .restore,
+                                windowTitle: frontTitle ?? dictationTarget?.name)
                             insertionSucceeded = true
                         } catch {
                             NSLog("phonon insertion failed: \(error.localizedDescription)")
@@ -3454,6 +3527,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                             }
                         }
                     }
+                    targetSnap.didFinishPaste(succeeded: insertionSucceeded)
                     e2eTrace?.insertionCompletedNs = DispatchTime.now().uptimeNanoseconds
                     // Live text ends on the pasted text itself, so a last-second revision
                     // ("scratch that") shows as the paste lands and a pending tail resolves
@@ -3473,7 +3547,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     }
                     if insertionSucceeded, !audioFixture.noPaste, let editSnapshot, let id {
                         editLearning.didPaste(
-                            editSnapshot, passID: id, pasted: Typer.spaced(final),
+                            editSnapshot, passID: id, pasted: pastedText,
                             record: appStore.settings.localHistory)
                     }
                     if var record = e2eTrace?.finish(
@@ -3494,6 +3568,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                         !insertionSucceeded && state.streamingPreviewEnabled
                             ? max(0.55, BarStages.fadeOutSeconds) : BarStages.fadeOutSeconds)
                 } else {
+                    targetSnap.cancelActivePassSnap()
                     state.fadeOut()  // an empty result: the core fades
                     hideAfter(BarStages.fadeOutSeconds)
                 }
@@ -3780,7 +3855,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         clearScreenTerms()  // nothing from the previous dictation carries over
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        if let frontmost = NSWorkspace.shared.frontmostApplication,
+        if delivered == nil,
+            let snapped = targetSnap.resolveForDictationStart(),
+            let snappedApp = NSRunningApplication(processIdentifier: snapped.remembered.pid),
+            !snappedApp.isTerminated
+        {
+            insertionTarget = snappedApp
+        } else if let frontmost = NSWorkspace.shared.frontmostApplication,
             frontmost.processIdentifier != ownPID
         {
             insertionTarget = frontmost
@@ -4155,7 +4236,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         let target = dictationTarget
         let textbox = appStore.settings.textboxContext ? dictationTextbox : nil
-        let screen = screenCollection.text
+        let screen = screenCollection.activePromptText()
         let history = appStore.settings.localHistory
         let terms = activeScreenTerms
         run(
@@ -4256,7 +4337,26 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.engine.send(["cmd": "stream_app", "id": pass, "app": target.enginePayload])
             }
             self.dictationTextbox = field.textbox
-            self.editLearning.store(field.editSnapshot, passID: pass)
+            if field.textbox == nil, readTextbox, let snapped = self.targetSnap.snappedTargetForActivePass,
+                let value = snapped.snapshot.value, let selection = snapped.snapshot.selection
+            {
+                self.dictationTextbox = TextboxContext.around(value: value, selection: selection)
+                    .sanitized(bundleID: snapped.remembered.bundleID)
+            }
+            if let snapshot = field.editSnapshot {
+                self.editLearning.store(snapshot, passID: pass)
+            } else if watchEdits, let snapped = self.targetSnap.snappedTargetForActivePass,
+                let value = snapped.snapshot.value
+            {
+                self.editLearning.store(
+                    PrePasteSnapshot(
+                        element: snapped.element, pid: snapped.remembered.pid, value: value,
+                        selection: snapped.snapshot.selection
+                            ?? NSRange(location: (value as NSString).length, length: 0)),
+                    passID: pass)
+            } else {
+                self.editLearning.store(nil, passID: pass)
+            }
             if target.denied {
                 self.dropScreenContext()
             } else if self.screenStartAwaitsTarget {
@@ -4288,7 +4388,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         else { return }
         let token = screenVocabulary.begin()
         let bundleID = target.bundleID
+        let urlHost = target.urlHost
         let denylist = appStore.settings.screenContextDenylist
+        let cachedTerms = screenVocabularyLRU.terms(
+            for: bundleID, host: urlHost, denylist: denylist)
+        if !cachedTerms.isEmpty {
+            activeScreenTerms = cachedTerms
+            screenTermsSent = true
+            engine.send(["cmd": "screen_terms", "terms": cachedTerms])
+        }
         let known = Set(
             appStore.dictionaryEntries.flatMap { [$0.phrase] + ($0.replacement.map { [$0] } ?? []) })
         Task { [weak self] in
@@ -4299,19 +4407,28 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let terms = text.map { ScreenVocabularyExtractor.extract(from: $0, known: known) }
                 return (terms ?? [], Int(Date().timeIntervalSince(started) * 1_000))
             }.value
-            self?.applyScreenTerms(terms, token: token, elapsedMs: elapsedMs)
+            self?.applyScreenTerms(
+                terms, token: token, elapsedMs: elapsedMs, bundleID: bundleID, host: urlHost,
+                denylist: denylist)
         }
     }
 
-    private func applyScreenTerms(_ terms: [String], token: Int, elapsedMs: Int) {
+    private func applyScreenTerms(
+        _ terms: [String], token: Int, elapsedMs: Int, bundleID: String?, host: String?,
+        denylist: [String]
+    ) {
         // A read from a dictation that already ended, or was superseded, is dropped.
         guard screenVocabulary.accept(token) else { return }
         // Counts only: window text and terms never reach the log.
         NSLog("phonon screen vocabulary: \(terms.count) terms in \(elapsedMs) ms")
-        guard !terms.isEmpty else { return }
-        activeScreenTerms = terms
+        screenVocabularyLRU.record(
+            terms: terms, bundleID: bundleID, host: host, denylist: denylist)
+        let merged = screenVocabularyLRU.mergedTerms(
+            fresh: terms, bundleID: bundleID, host: host, denylist: denylist)
+        guard !merged.isEmpty else { return }
+        activeScreenTerms = merged
         screenTermsSent = true
-        engine.send(["cmd": "screen_terms", "terms": terms])
+        engine.send(["cmd": "screen_terms", "terms": merged])
     }
 
     /// The dictation is over (pasted, cancelled, dropped, superseded): its terms must never
@@ -4414,8 +4531,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }.value
                 reads = ScreenContextCapture.keptReads(reads, allowed: focusedPage, now: after)
             }
+            let frontWindowID = frontPID.flatMap { ScreenContextCapture.frontWindow(of: $0)?.id }
             guard !Task.isCancelled, let self, self.screenReads.isCurrent(token) else { return }
-            for read in reads { self.screenCollection.add(keys: read.keys, text: read.text) }
+            for read in reads {
+                let focused = frontWindowID.map { read.windowIDs.contains($0) } ?? false
+                self.screenCollection.add(keys: read.keys, text: read.text, isFocused: focused)
+            }
             self.screenInitialDone = true
             self.screenContextUpdated()
         }
@@ -4477,7 +4598,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             // A read from before a reset (new dictation, private target) is
             // dropped whole: its text must never reach the correction.
             guard let self, self.screenReads.finish(token), !Task.isCancelled else { return }
-            if let text { self.screenCollection.add(keys: [window.captureKey], text: text) }
+            if let text {
+                self.screenCollection.add(keys: [window.captureKey], text: text, isFocused: true)
+            }
             self.screenContextUpdated()
         }
         screenSwitchTasks.append(task)
@@ -4509,7 +4632,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func sendStreamScreenContext() {
         guard engineStreamRefine, isRecording else { return }
         let id = activeId ?? "p\(pass)"  // the stream's id (startAsrStream)
-        let text = screenCollection.text
+        let text = screenCollection.activePromptText()
         guard !text.isEmpty, text != streamScreenTextSent else { return }
         streamScreenTextSent = text
         engine.send(withScreenTerms(["cmd": "screen_context", "id": id, "text": text]))
@@ -4562,7 +4685,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             e2eTrace?.polishSubmittedNs = DispatchTime.now().uptimeNanoseconds
         }
         if delivered?.passID == id { delivered?.polishSubmittedNs = DispatchTime.now().uptimeNanoseconds }
-        engine.send(withScreenTerms(polishCommand(text: text, id: id, context: screenCollection.text)))
+        engine.send(
+            withScreenTerms(
+                polishCommand(text: text, id: id, context: screenCollection.activePromptText())))
         // The terms are in the correction now; a read finishing later is no use.
         screenVocabulary.cancel()
     }
