@@ -34,6 +34,10 @@ const LIVE_HOLD_AFTER_FINISH: Duration = Duration::from_millis(320);
 const EMBER_R: f32 = BASE[0] / 255.0;
 const EMBER_G: f32 = BASE[1] / 255.0;
 const EMBER_B: f32 = BASE[2] / 255.0;
+const GLOW_R: f32 = 0.55;
+const GLOW_G: f32 = 0.16;
+const GLOW_B: f32 = 0.04;
+const CAPSULE_SHADOW_PAD_LOGICAL: f32 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrimaryMonitor {
@@ -239,12 +243,14 @@ pub fn target_shell_size(stage: Option<Stage>, energy: f32, meeting_recording: b
 }
 
 /// Compute bottom-center X11 overlay rectangle for the fixed capsule backing window.
+/// Positions the capsule pill itself `BOTTOM_INSET_LOGICAL` (14 pt) above the screen bottom.
 pub fn capsule_window_rect(mon: PrimaryMonitor) -> (i32, i32, u32, u32) {
     let w = (CAPSULE_BUF_W_LOGICAL * mon.scale).round().max(32.0) as i32;
     let h = (CAPSULE_BUF_H_LOGICAL * mon.scale).round().max(16.0) as i32;
     let inset = (BOTTOM_INSET_LOGICAL * mon.scale).round() as i32;
+    let shadow_pad = (CAPSULE_SHADOW_PAD_LOGICAL * mon.scale).round() as i32;
     let x = mon.x + (mon.width - w) / 2;
-    let y = mon.y + mon.height - inset - h;
+    let y = mon.y + mon.height - inset - h + shadow_pad;
     (x, y, w as u32, h as u32)
 }
 
@@ -258,66 +264,51 @@ pub fn live_card_window_rect(mon: PrimaryMonitor, card_h_px: i32) -> (i32, i32, 
     (x, y, w as u32, card_h_px.max(24) as u32)
 }
 
-/// Parse primary output `(x, y, width, height)` from `xrandr --query`.
-pub fn parse_xrandr_primary(text: &str) -> Option<(i32, i32, i32, i32)> {
-    let mut fallback: Option<(i32, i32, i32, i32)> = None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutputRect {
+    primary: bool,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// Parse all connected outputs from `xrandr --query`.
+fn parse_xrandr_outputs(text: &str) -> Vec<OutputRect> {
+    let mut out = Vec::new();
     for line in text.lines() {
         if !line.contains(" connected") {
             continue;
         }
-        let is_primary = line.split_whitespace().any(|tok| tok == "primary");
+        let primary = line.split_whitespace().any(|tok| tok == "primary");
         for tok in line.split_whitespace() {
-            if let Some(geom) = parse_geometry_token(tok) {
-                if is_primary {
-                    return Some(geom);
-                }
-                if fallback.is_none() {
-                    fallback = Some(geom);
-                }
+            if let Some((x, y, width, height)) = parse_geometry_token(tok) {
+                out.push(OutputRect {
+                    primary,
+                    x,
+                    y,
+                    width,
+                    height,
+                });
                 break;
             }
         }
     }
-    fallback
+    out
 }
 
-fn parse_geometry_token(tok: &str) -> Option<(i32, i32, i32, i32)> {
-    let (wh, xy) = tok.split_once('+')?;
-    let (w, h) = wh.split_once('x')?;
-    let (x, y) = xy.split_once('+')?;
-    Some((
-        x.parse().ok()?,
-        y.parse().ok()?,
-        w.parse().ok()?,
-        h.parse().ok()?,
-    ))
+/// Parse primary output `(x, y, width, height)` from `xrandr --query`.
+pub fn parse_xrandr_primary(text: &str) -> Option<(i32, i32, i32, i32)> {
+    let outputs = parse_xrandr_outputs(text);
+    outputs
+        .iter()
+        .find(|o| o.primary)
+        .or_else(|| outputs.first())
+        .map(|o| (o.x, o.y, o.width, o.height))
 }
 
-/// Detect X11 -> logical point scale ratio using GNOME Mutter DisplayConfig when available,
-/// matching XWayland's native scaling cleanly (e.g. 6880 X11 px on 3440 logical -> 2.0).
-pub fn infer_x11_scale(xrandr_rect: (i32, i32, i32, i32), mutter_state: Option<&str>) -> f32 {
-    if let Some(state) = mutter_state {
-        // Primary logical monitor tuple in Mutter DisplayConfig matches x*s == xrandr_x, w*s == xrandr_w.
-        // Fast text extraction without pulling extra parser deps: match `, true, [('` entries and
-        // preceding `(x, y, scale, transform, true, ...)` or find physical mode of primary.
-        for candidate_scale in [1.0_f32, 2.0, 3.0, 4.0] {
-            let lx = (xrandr_rect.0 as f32 / candidate_scale).round() as i32;
-            let ly = (xrandr_rect.1 as f32 / candidate_scale).round() as i32;
-            let needle = format!("({lx}, {ly}, ");
-            if state.contains(&needle) {
-                return candidate_scale;
-            }
-        }
-    }
-    // Heuristic fallback for 4K/5K X11 screens without DisplayConfig.
-    if xrandr_rect.2 >= 5000 || xrandr_rect.3 >= 2800 {
-        2.0
-    } else {
-        1.0
-    }
-}
-
-pub fn probe_primary_monitor() -> PrimaryMonitor {
+/// Pick the monitor containing `pointer` if provided, falling back to primary monitor.
+pub fn probe_monitor_at(pointer: Option<(i32, i32)>) -> PrimaryMonitor {
     let xrandr_out = Command::new("xrandr")
         .arg("--query")
         .output()
@@ -325,9 +316,26 @@ pub fn probe_primary_monitor() -> PrimaryMonitor {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
 
-    let Some(rect) = xrandr_out.as_deref().and_then(parse_xrandr_primary) else {
+    let Some(outputs) = xrandr_out.as_deref().map(parse_xrandr_outputs) else {
         return PrimaryMonitor::default();
     };
+    if outputs.is_empty() {
+        return PrimaryMonitor::default();
+    }
+    let primary_rect = outputs
+        .iter()
+        .find(|o| o.primary)
+        .or_else(|| outputs.first())
+        .copied()
+        .unwrap();
+    let chosen = pointer
+        .and_then(|(px, py)| {
+            outputs
+                .iter()
+                .find(|o| px >= o.x && px < o.x + o.width && py >= o.y && py < o.y + o.height)
+                .copied()
+        })
+        .unwrap_or(primary_rect);
 
     let mutter_state = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         Command::new("gdbus")
@@ -349,13 +357,57 @@ pub fn probe_primary_monitor() -> PrimaryMonitor {
         None
     };
 
-    let scale = infer_x11_scale(rect, mutter_state.as_deref());
+    let scale = infer_x11_scale(
+        (
+            primary_rect.x,
+            primary_rect.y,
+            primary_rect.width,
+            primary_rect.height,
+        ),
+        mutter_state.as_deref(),
+    );
     PrimaryMonitor {
-        x: rect.0,
-        y: rect.1,
-        width: rect.2,
-        height: rect.3,
+        x: chosen.x,
+        y: chosen.y,
+        width: chosen.width,
+        height: chosen.height,
         scale,
+    }
+}
+
+pub fn probe_primary_monitor() -> PrimaryMonitor {
+    probe_monitor_at(None)
+}
+
+fn parse_geometry_token(tok: &str) -> Option<(i32, i32, i32, i32)> {
+    let (wh, xy) = tok.split_once('+')?;
+    let (w, h) = wh.split_once('x')?;
+    let (x, y) = xy.split_once('+')?;
+    Some((
+        x.parse().ok()?,
+        y.parse().ok()?,
+        w.parse().ok()?,
+        h.parse().ok()?,
+    ))
+}
+
+/// Detect X11 -> logical point scale ratio using GNOME Mutter DisplayConfig when available,
+/// matching XWayland's native scaling cleanly (e.g. 6880 X11 px on 3440 logical -> 2.0).
+pub fn infer_x11_scale(xrandr_rect: (i32, i32, i32, i32), mutter_state: Option<&str>) -> f32 {
+    if let Some(state) = mutter_state {
+        for candidate_scale in [1.0_f32, 2.0, 3.0, 4.0] {
+            let lx = (xrandr_rect.0 as f32 / candidate_scale).round() as i32;
+            let ly = (xrandr_rect.1 as f32 / candidate_scale).round() as i32;
+            let needle = format!("({lx}, {ly}, ");
+            if state.contains(&needle) {
+                return candidate_scale;
+            }
+        }
+    }
+    if xrandr_rect.2 >= 5000 || xrandr_rect.3 >= 2800 {
+        2.0
+    } else {
+        1.0
     }
 }
 
@@ -479,6 +531,17 @@ struct X11Api {
         c_int,
     ) -> c_int,
     set_wm_hints: unsafe extern "C" fn(*mut c_void, c_ulong, *mut XWMHints) -> c_int,
+    query_pointer: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+    ) -> c_int,
     xfixes_create_region:
         Option<unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_ulong>,
     xfixes_set_window_shape_region:
@@ -529,6 +592,7 @@ impl X11Api {
             intern_atom: sym!(x11, b"XInternAtom\0", _),
             change_property: sym!(x11, b"XChangeProperty\0", _),
             set_wm_hints: sym!(x11, b"XSetWMHints\0", _),
+            query_pointer: sym!(x11, b"XQueryPointer\0", _),
             _x11: x11,
             _xfixes: xfixes,
             xfixes_create_region,
@@ -834,13 +898,13 @@ fn write_premul_bgra(dst: &mut [u8], idx: usize, r: f32, g: f32, b: f32, a: f32)
     dst[idx + 3] = (a * 255.0 + 0.5) as u8;
 }
 
-/// Signed distance to an axis-aligned capsule centered at `(cx, cy)` with size `(w, h)`.
+/// Signed distance to an axis-aligned stadium capsule centered at `(cx, cy)` with size `(w, h)`.
 fn sd_pill(px: f32, py: f32, cx: f32, cy: f32, w: f32, h: f32) -> f32 {
     let r = (h * 0.5).min(w * 0.5);
     let half_w = (w * 0.5 - r).max(0.0);
     let dx = (px - cx).abs() - half_w;
     let dy = (py - cy).abs();
-    dx.max(0.0).hypot(dy) + dx.min(0.0) - r
+    dx.max(0.0).hypot(dy) - r
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -861,14 +925,13 @@ fn draw_capsule_argb(
     let w = pill_w_logical * scale;
     let h = pill_h_logical * scale;
     let cx = bw as f32 * 0.5;
-    // Align bottom edge inside buffer cleanly with room above and 4*scale shadow below
-    let shadow_pad = 5.0 * scale;
+    // Pin pill bottom inside buffer above shadow_pad so expansions grow upward from bottom.
+    let shadow_pad = CAPSULE_SHADOW_PAD_LOGICAL * scale;
     let cy = bh as f32 - shadow_pad - h * 0.5;
     let shadow_r = 4.0 * scale;
     let shadow_y = 1.0 * scale;
     let aa = 0.85 * scale.max(1.0);
 
-    // Meeting dot parameters (matches Mac RecordLight: 5.5pt diameter red pulse).
     let dot_r = 2.8 * scale;
     let dot_cx = if dictating {
         cx - w * 0.5 + 4.0 * scale + dot_r
@@ -888,68 +951,71 @@ fn draw_capsule_argb(
             let px = px_i as f32 + 0.5;
             let d = sd_pill(px, py, cx, cy, w, h);
 
-            // Soft ember outer glow shadow
-            let mut out_r = 0.0_f32;
-            let mut out_g = 0.0_f32;
-            let mut out_b = 0.0_f32;
+            // Soft outer glow under active states (`PillTint.glow`: 0.55, 0.16, 0.04).
+            let mut out_pr = 0.0_f32;
+            let mut out_pg = 0.0_f32;
+            let mut out_pb = 0.0_f32;
             let mut out_a = 0.0_f32;
 
             if glow_opacity > 0.002 {
                 let ds = sd_pill(px, py - shadow_y, cx, cy, w, h);
                 if ds > -aa && ds < shadow_r {
                     let t = (1.0 - ds.max(0.0) / shadow_r).powf(2.0);
-                    out_r = EMBER_R;
-                    out_g = EMBER_G;
-                    out_b = EMBER_B;
-                    out_a = glow_opacity * 0.55 * t;
+                    out_a = glow_opacity * 0.65 * t;
+                    out_pr = GLOW_R * out_a;
+                    out_pg = GLOW_G * out_a;
+                    out_pb = GLOW_B * out_a;
                 }
             }
 
-            // Inside capsule pill
+            // Inside capsule pill: exact match to Swift LinearGradient
+            // stops: (0, 0,0,0,1) -> (0.5, EMBER, strength) -> (1, 0,0,0,1).
             let fill_cov = (0.5 - d / aa).clamp(0.0, 1.0);
             if fill_cov > 0.0 {
-                // Horizontal linear gradient matching `BarStages`: black ends -> ember center (`u = 0.5`)
                 let u = ((px - (cx - w * 0.5)) / w).clamp(0.0, 1.0);
                 let hw = look.half_width.max(0.01);
                 let dist_center = ((u - 0.5).abs() / hw).min(1.0);
-                // Linear interpolation in RGB, matching Swift LinearGradient from (0,0,0,1) to (ember*strength)
-                let center_weight = (1.0 - dist_center) * look.strength;
-                let mut pr = EMBER_R * center_weight;
-                let mut pg = EMBER_G * center_weight;
-                let mut pb = EMBER_B * center_weight;
+                let center_w = 1.0 - dist_center;
+                let edge_w = 1.0 - center_w;
 
-                // Subtle 1px rim highlight on dark surface so resting pill stays crisp
-                let rim = ((d + 1.1 * scale) / (0.85 * scale)).clamp(0.0, 1.0);
-                let rim_boost = rim * 0.14;
-                pr += rim_boost * 0.90;
-                pg += rim_boost * 0.52;
-                pb += rim_boost * 0.36;
+                // Interpolate in premultiplied color space just like CoreGraphics/SwiftUI gradients
+                let mut pr = EMBER_R * center_w * look.strength;
+                let mut pg = EMBER_G * center_w * look.strength;
+                let mut pb = EMBER_B * center_w * look.strength;
+                let mut pa = center_w * look.strength + edge_w;
 
-                // Meeting recording pulse red dot
+                // Meeting recording red light
                 if dot_alpha > 0.0 {
                     let dd = (px - dot_cx).hypot(py - dot_cy) - dot_r;
                     let dc = (0.5 - dd / aa).clamp(0.0, 1.0) * dot_alpha;
                     if dc > 0.0 {
-                        pr = pr * (1.0 - dc) + 0.96 * dc;
-                        pg = pg * (1.0 - dc) + 0.25 * dc;
-                        pb = pb * (1.0 - dc) + 0.20 * dc;
+                        let inv_d = 1.0 - dc;
+                        pr = 0.96 * dc + pr * inv_d;
+                        pg = 0.25 * dc + pg * inv_d;
+                        pb = 0.20 * dc + pb * inv_d;
+                        pa = dc + pa * inv_d;
                     }
                 }
 
-                // Porter-Duff over onto glow
-                let inv = 1.0 - fill_cov;
-                let total_a = fill_cov + out_a * inv;
-                if total_a > 1e-5 {
-                    out_r = (pr * fill_cov + out_r * out_a * inv) / total_a;
-                    out_g = (pg * fill_cov + out_g * out_a * inv) / total_a;
-                    out_b = (pb * fill_cov + out_b * out_a * inv) / total_a;
-                    out_a = total_a;
-                }
+                // Scale by SDF coverage and composite premul over shadow
+                pr *= fill_cov;
+                pg *= fill_cov;
+                pb *= fill_cov;
+                pa *= fill_cov;
+
+                let inv = 1.0 - pa;
+                out_pr = pr + out_pr * inv;
+                out_pg = pg + out_pg * inv;
+                out_pb = pb + out_pb * inv;
+                out_a = pa + out_a * inv;
             }
 
             if out_a > 0.002 {
                 let idx = ((py_i * bw + px_i) * 4) as usize;
-                write_premul_bgra(buf, idx, out_r, out_g, out_b, out_a);
+                buf[idx] = (out_pb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                buf[idx + 1] = (out_pg.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                buf[idx + 2] = (out_pr.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                buf[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             }
         }
     }
@@ -1184,6 +1250,84 @@ fn draw_snap_ring_argb(target: ScreenRect, bounds: ScreenRect, beads: &BeadFrame
     buf
 }
 
+struct SizeSpring {
+    w: f32,
+    vw: f32,
+    h: f32,
+    vh: f32,
+}
+
+impl SizeSpring {
+    fn new(w: f32, h: f32) -> Self {
+        Self {
+            w,
+            vw: 0.0,
+            h,
+            vh: 0.0,
+        }
+    }
+
+    /// SwiftUI `.spring(response: 0.11, dampingFraction: 0.90)` integrated cleanly.
+    fn step(&mut self, tw: f32, th: f32, dt: f32) {
+        let omega = std::f32::consts::TAU / 0.11;
+        let damping = 0.90;
+        let sub_dt = (dt * 0.5).min(0.012);
+        for _ in 0..2 {
+            let aw = omega * omega * (tw - self.w) - 2.0 * damping * omega * self.vw;
+            let ah = omega * omega * (th - self.h) - 2.0 * damping * omega * self.vh;
+            self.vw += aw * sub_dt;
+            self.vh += ah * sub_dt;
+            self.w += self.vw * sub_dt;
+            self.h += self.vh * sub_dt;
+        }
+        if (self.w - tw).abs() < 0.05 && self.vw.abs() < 0.5 {
+            self.w = tw;
+            self.vw = 0.0;
+        }
+        if (self.h - th).abs() < 0.05 && self.vh.abs() < 0.5 {
+            self.h = th;
+            self.vh = 0.0;
+        }
+    }
+
+    fn snap(&mut self, tw: f32, th: f32) {
+        self.w = tw;
+        self.h = th;
+        self.vw = 0.0;
+        self.vh = 0.0;
+    }
+
+    fn settled(&self, tw: f32, th: f32) -> bool {
+        (self.w - tw).abs() <= 0.05 && (self.h - th).abs() <= 0.05
+    }
+}
+
+unsafe fn query_pointer_pos(x11: &X11Api, dpy: *mut c_void, root: c_ulong) -> Option<(i32, i32)> {
+    let mut root_ret = 0;
+    let mut child_ret = 0;
+    let mut rx = 0;
+    let mut ry = 0;
+    let mut wx = 0;
+    let mut wy = 0;
+    let mut mask = 0;
+    if (x11.query_pointer)(
+        dpy,
+        root,
+        &mut root_ret,
+        &mut child_ret,
+        &mut rx,
+        &mut ry,
+        &mut wx,
+        &mut wy,
+        &mut mask,
+    ) != 0
+    {
+        Some((rx, ry))
+    } else {
+        None
+    }
+}
+
 fn run_loop(hub: Arc<OverlayHub>) {
     let Some(x11) = (unsafe { X11Api::load() }) else {
         return;
@@ -1206,7 +1350,8 @@ fn run_loop(hub: Arc<OverlayHub>) {
     }
     let cmap = unsafe { (x11.create_colormap)(dpy, root, vinfo.visual, 0) };
 
-    let mut mon = probe_primary_monitor();
+    let initial_ptr = unsafe { query_pointer_pos(&x11, dpy, root) };
+    let mut mon = probe_monitor_at(initial_ptr);
     let mut last_mon_probe = Instant::now();
     let cap_rect = capsule_window_rect(mon);
     let mut capsule_win =
@@ -1217,10 +1362,11 @@ fn run_loop(hub: Arc<OverlayHub>) {
         unsafe { OverlaySurface::new(&x11, dpy, root, vinfo.visual, cmap, (0, 0, 64, 64)) };
 
     let mut cap_buf = vec![0u8; (cap_rect.2 as usize) * (cap_rect.3 as usize) * 4];
-    let mut smooth_w = 40.0_f32;
-    let mut smooth_h = 8.0_f32;
+    let mut spring = SizeSpring::new(40.0, 8.0);
+    let mut smoother = indicator::Smoother::new();
+    let mut was_listening = false;
     let mut last_tick = Instant::now();
-    let mut last_static_sig: Option<(bool, bool, i32, u32)> = None;
+    let mut last_static_sig: Option<(bool, bool, i32, i32, i32)> = None;
     let mut last_live_sig: Option<(String, bool, u8, i32)> = None;
     let started = Instant::now();
 
@@ -1229,21 +1375,8 @@ fn run_loop(hub: Arc<OverlayHub>) {
         let dt = now
             .duration_since(last_tick)
             .as_secs_f32()
-            .clamp(0.001, 0.1);
+            .clamp(0.001, 0.05);
         last_tick = now;
-
-        if last_mon_probe.elapsed() >= Duration::from_secs(6) {
-            mon = probe_primary_monitor();
-            last_mon_probe = now;
-            let want_len = {
-                let r = capsule_window_rect(mon);
-                (r.2 as usize) * (r.3 as usize) * 4
-            };
-            if cap_buf.len() != want_len {
-                cap_buf.resize(want_len, 0);
-            }
-            last_static_sig = None;
-        }
 
         let snapshot = {
             let mut s = hub.state.lock().unwrap();
@@ -1262,24 +1395,55 @@ fn run_loop(hub: Arc<OverlayHub>) {
             s.clone()
         };
 
+        let listening_now = snapshot.stage == Some(Stage::Listening);
+        let became_listening = listening_now && !was_listening;
+        if became_listening {
+            smoother = indicator::Smoother::new();
+        }
+        was_listening = listening_now;
+
+        if became_listening || last_mon_probe.elapsed() >= Duration::from_secs(3) {
+            let ptr_pos = unsafe { query_pointer_pos(&x11, dpy, root) };
+            mon = probe_monitor_at(ptr_pos);
+            last_mon_probe = now;
+            let want_len = {
+                let r = capsule_window_rect(mon);
+                (r.2 as usize) * (r.3 as usize) * 4
+            };
+            if cap_buf.len() != want_len {
+                cap_buf.resize(want_len, 0);
+            }
+            last_static_sig = None;
+        }
+
+        let smoothed_level = if listening_now {
+            smoother.step(snapshot.level, dt)
+        } else {
+            0.0
+        };
         let animating_capsule = snapshot.stage.is_some() || snapshot.meeting_recording;
         let show_capsule = snapshot.show_idle || animating_capsule;
 
         // Update Capsule
+        let (tw, th) = target_shell_size(
+            snapshot.stage,
+            match snapshot.stage {
+                None | Some(Stage::Dropped { .. }) => 0.0,
+                Some(Stage::Listening) => smoothed_level.clamp(0.08, 1.0),
+                Some(Stage::Processing) => 0.27,
+            },
+            snapshot.meeting_recording,
+        );
         if show_capsule {
             let energy = match snapshot.stage {
                 None | Some(Stage::Dropped { .. }) => 0.0,
-                Some(Stage::Listening) => snapshot.level.clamp(0.08, 1.0),
+                Some(Stage::Listening) => smoothed_level.clamp(0.08, 1.0),
                 Some(Stage::Processing) => 0.27,
             };
-            let (tw, th) = target_shell_size(snapshot.stage, energy, snapshot.meeting_recording);
             if snapshot.reduced_motion {
-                smooth_w = tw;
-                smooth_h = th;
+                spring.snap(tw, th);
             } else {
-                let alpha = 1.0 - (-dt * 28.0).exp();
-                smooth_w += (tw - smooth_w) * alpha;
-                smooth_h += (th - smooth_h) * alpha;
+                spring.step(tw, th, dt);
             }
             let elapsed = snapshot.stage_since.elapsed().as_secs_f32();
             let look = match snapshot.stage {
@@ -1292,7 +1456,7 @@ fn run_loop(hub: Arc<OverlayHub>) {
                         0.0
                     },
                 },
-                Some(st) => indicator::look(st, elapsed, snapshot.level, snapshot.reduced_motion),
+                Some(st) => indicator::look(st, elapsed, smoothed_level, snapshot.reduced_motion),
             };
             let glow_opacity = match snapshot.stage {
                 None | Some(Stage::Dropped { .. }) => {
@@ -1308,12 +1472,12 @@ fn run_loop(hub: Arc<OverlayHub>) {
             let static_sig = (
                 snapshot.meeting_recording,
                 snapshot.stage.is_none(),
-                (smooth_w * 10.0) as i32,
-                rect.2,
+                (spring.w * 20.0) as i32,
+                rect.0,
+                rect.1,
             );
-            let need_redraw = animating_capsule
-                || last_static_sig != Some(static_sig)
-                || (smooth_w - tw).abs() > 0.15;
+            let need_redraw =
+                animating_capsule || last_static_sig != Some(static_sig) || !spring.settled(tw, th);
             if need_redraw {
                 let dictating =
                     matches!(snapshot.stage, Some(Stage::Listening | Stage::Processing));
@@ -1322,8 +1486,8 @@ fn run_loop(hub: Arc<OverlayHub>) {
                     rect.2,
                     rect.3,
                     mon.scale,
-                    smooth_w,
-                    smooth_h,
+                    spring.w,
+                    spring.h,
                     look,
                     glow_opacity,
                     snapshot.meeting_recording,
@@ -1334,7 +1498,10 @@ fn run_loop(hub: Arc<OverlayHub>) {
                     capsule_win.show(&x11, dpy, rect);
                     capsule_win.blit_argb(&x11, dpy, vinfo.visual, rect.2, rect.3, &cap_buf);
                 }
-                last_static_sig = if snapshot.stage.is_none() && !snapshot.meeting_recording {
+                last_static_sig = if snapshot.stage.is_none()
+                    && !snapshot.meeting_recording
+                    && spring.settled(tw, th)
+                {
                     Some(static_sig)
                 } else {
                     None
@@ -1349,16 +1516,20 @@ fn run_loop(hub: Arc<OverlayHub>) {
         let live_visible = snapshot.live_enabled && !snapshot.live_text.is_empty();
         if live_visible {
             if let Some(pc) = pango_cairo.as_ref() {
-                let dot_bucket = (snapshot.level * 12.0) as u8;
-                let listening = snapshot.stage == Some(Stage::Listening);
-                let sig = (snapshot.live_text.clone(), listening, dot_bucket, mon.width);
+                let dot_bucket = (smoothed_level * 12.0) as u8;
+                let sig = (
+                    snapshot.live_text.clone(),
+                    listening_now,
+                    dot_bucket,
+                    mon.width,
+                );
                 if last_live_sig.as_ref() != Some(&sig) {
                     if let Some((cw, ch, buf)) = draw_live_card_argb(
                         pc,
                         &snapshot.live_text,
                         mon.scale,
-                        snapshot.level,
-                        listening,
+                        smoothed_level,
+                        listening_now,
                     ) {
                         let lrect = live_card_window_rect(mon, ch as i32);
                         unsafe {
@@ -1402,11 +1573,11 @@ fn run_loop(hub: Arc<OverlayHub>) {
 
         unsafe { (x11.flush)(dpy) };
 
-        // Determine sleep duration: 60Hz while animating, 5s parked when completely idle.
+        // Determine sleep duration: 60Hz while animating or settling spring, 5s parked at rest.
         let active_anim = animating_capsule
             || snapshot.snap_rect.is_some()
             || snapshot.live_clear_at.is_some()
-            || (smooth_w - 40.0).abs() > 0.2;
+            || !spring.settled(tw, th);
         let wait_dur = if active_anim {
             Duration::from_millis(16)
         } else {
@@ -1465,13 +1636,66 @@ DP-3 connected 3456x6144+0+0 left (normal left) 700mm x 400mm
         assert_eq!(cw, 196);
         assert_eq!(ch, 60);
         assert_eq!(cx, 3456 + (6880 - 196) / 2);
-        assert_eq!(cy, 2036 + 2880 - 28 - 60);
+        // Bottom of pill (h-shadow_pad) sits exact 14*2 = 28 px above monitor bottom
+        assert_eq!(cy, 2036 + 2880 - 28 - 60 + 10);
 
         let (lx, ly, lw, lh) = live_card_window_rect(mon, 100);
         assert_eq!(lw, 1040);
         assert_eq!(lh, 100);
         assert_eq!(lx, 3456 + (6880 - 1040) / 2);
         assert_eq!(ly, cy - 20 - 100);
+    }
+
+    #[test]
+    fn capsule_sdf_is_flat_in_middle_and_matches_mac_rest_gradient() {
+        // Middle top edge of 80x16 pill centered at (98, 42) has radius 8, so y=34..50 stays flat (no diamond spike)
+        let d_top_mid = sd_pill(98.0, 34.0, 98.0, 42.0, 80.0, 16.0);
+        assert!(
+            d_top_mid.abs() < 1e-4,
+            "top mid edge should be zero: {d_top_mid}"
+        );
+        let d_above_mid = sd_pill(98.0, 26.0, 98.0, 42.0, 80.0, 16.0);
+        assert!(
+            (d_above_mid - 8.0).abs() < 1e-4,
+            "must stay rectangular/stadium above middle: {d_above_mid}"
+        );
+
+        // Render resting capsule at 2x scale (80x16 px) inside 196x60 buffer
+        let mut buf = vec![0u8; 196 * 60 * 4];
+        let look = Look {
+            half_width: 0.5,
+            heat: 0.0,
+            strength: 0.0,
+        };
+        draw_capsule_argb(
+            &mut buf, 196, 60, 2.0, 40.0, 8.0, look, 0.0, false, false, 0.0,
+        );
+        let cy = (60.0 - 10.0 - 8.0) as usize; // 42
+        let center_idx = (cy * 196 + 98) * 4;
+        assert!(
+            buf[center_idx + 3] <= 5,
+            "resting capsule center should be nearly transparent: {}",
+            buf[center_idx + 3]
+        );
+        let left_cap_idx = (cy * 196 + 60) * 4;
+        assert!(
+            buf[left_cap_idx + 3] > 230,
+            "left end cap should be opaque black: {}",
+            buf[left_cap_idx + 3]
+        );
+        assert_eq!(buf[left_cap_idx], 0);
+        assert_eq!(buf[left_cap_idx + 1], 0);
+        assert_eq!(buf[left_cap_idx + 2], 0);
+
+        // Verify Listening ignite look renders warm ember center and dark end caps
+        let ignite = indicator::look(Stage::Listening, 0.0, 0.0, false);
+        draw_capsule_argb(
+            &mut buf, 196, 60, 2.0, 72.0, 14.0, ignite, 0.30, false, true, 0.0,
+        );
+        let center_ember = (cy * 196 + 98) * 4;
+        assert!(buf[center_ember + 3] > 210);
+        assert!(buf[center_ember + 2] > buf[center_ember + 1]); // R > G > B (warm ember)
+        assert!(buf[center_ember + 1] > buf[center_ember]);
     }
 
     #[test]

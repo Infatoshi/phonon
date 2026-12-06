@@ -240,14 +240,14 @@ impl Settings {
         self.get_bool(SHOW_IDLE_CAPSULE).unwrap_or(true)
     }
 
-    /// Stream interim recognized words in a card above the floating capsule while holding the key.
+    /// Stream interim recognized words in a card above the floating capsule; off by default matching macOS.
     pub fn live_text(&self) -> bool {
-        self.get_bool(LIVE_TEXT).unwrap_or(true)
+        self.get_bool(LIVE_TEXT).unwrap_or(false)
     }
 
-    /// Subtle rising/falling chime on dictation start and stop.
+    /// Subtle rising/falling chime on dictation start and stop; off by default matching macOS.
     pub fn sound_feedback(&self) -> bool {
-        self.get_bool(SOUND_FEEDBACK).unwrap_or(true)
+        self.get_bool(SOUND_FEEDBACK).unwrap_or(false)
     }
 
     /// Snap focus back to the remembered text field when scrolling in a browser view.

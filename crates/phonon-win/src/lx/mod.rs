@@ -41,8 +41,8 @@ enum Event {
 static READY: AtomicBool = AtomicBool::new(false);
 
 /// While recording, the worker reads the recorder's file this often: the indicator's voice level
-/// and the latched auto-stop both follow it.
-const LEVEL_POLL: Duration = Duration::from_millis(40);
+/// and the latched auto-stop both follow it. 20 ms matches PipeWire's audio chunks smoothly.
+const LEVEL_POLL: Duration = Duration::from_millis(20);
 /// Between dictations (and for the tray's "recording 3.5 s"), the worker's slower beat.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 

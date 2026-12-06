@@ -483,13 +483,13 @@ pub fn push_level(rms: f32) {
     let s = shared();
     s.heard.store(now().to_bits(), Ordering::Relaxed);
     let level = level_from_rms(rms);
+    #[cfg(target_os = "linux")]
+    crate::lx::overlay::set_level(level);
     let old = f32::from_bits(s.level.load(Ordering::Relaxed));
     if (level - old).abs() < LEVEL_STEP {
         return;
     }
     s.level.store(level.to_bits(), Ordering::Relaxed);
-    #[cfg(target_os = "linux")]
-    crate::lx::overlay::set_level(level);
     // through the lock, so a drawing thread about to sleep either sees the new level or this wake-up
     drop(s.state.lock());
     s.wake.notify_all();

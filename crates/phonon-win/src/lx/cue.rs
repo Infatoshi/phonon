@@ -19,7 +19,7 @@ const STOP_WAV: &[u8] = include_bytes!("../../../../assets/record_stop.wav");
 const PAPLAY_VOLUME: &str = "36045";
 const PWPLAY_VOLUME: &str = "0.55";
 
-static ENABLED: AtomicBool = AtomicBool::new(true);
+static ENABLED: AtomicBool = AtomicBool::new(false);
 static CUES: OnceLock<Option<CueFiles>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
