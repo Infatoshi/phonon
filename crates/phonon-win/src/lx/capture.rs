@@ -25,6 +25,8 @@ pub struct Recording {
     auto: AutoStop,
     /// Where the samples start in the file, once its header has been read.
     data_offset: Option<u64>,
+    /// Samples the meter read that the streaming recogniser has not taken yet (`take_new`).
+    unstreamed: Vec<i16>,
 }
 
 /// Where the sample data begins in a WAV file's first bytes: after the `data` chunk's
@@ -48,7 +50,18 @@ fn wav_data_offset(head: &[u8]) -> Option<u64> {
 fn command(tool: &str, path: &Path) -> Command {
     let mut c = Command::new(tool);
     match tool {
-        "pw-record" => c.args(["--rate", "16000", "--channels", "1", "--format", "s16"]),
+        // 20 ms buffers instead of the default 100 ms: the stream (`lx::live`) and the meter see
+        // audio sooner, and less of the end is still in flight at key-up
+        "pw-record" => c.args([
+            "--rate",
+            "16000",
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            "20ms",
+        ]),
         "parecord" => c.args([
             "--rate=16000",
             "--channels=1",
@@ -86,6 +99,7 @@ pub fn start(path: &Path) -> Result<Recording> {
             started: Instant::now(),
             auto: AutoStop::new(RATE),
             data_offset: None,
+            unstreamed: Vec::new(),
         });
     }
     bail!("no recorder could open the microphone (tried pw-record, parecord, arecord)")
@@ -118,7 +132,24 @@ impl Recording {
             crate::indicator::push_level((energy / fresh.len() as f32).sqrt());
         }
         self.auto.feed(&fresh);
+        self.unstreamed.extend_from_slice(&fresh);
         self.auto.decision(latched, self.seconds())
+    }
+
+    /// The samples read since the last call (by `auto_stop`, every `LEVEL_POLL`), for the stream.
+    pub fn take_new(&mut self) -> Vec<i16> {
+        std::mem::take(&mut self.unstreamed)
+    }
+
+    /// Stop as `finish` does, and return the samples the stream has not taken yet: those read
+    /// before the stop plus whatever the recorder wrote until it exited.
+    pub fn finish_with_tail(mut self) -> Result<(PathBuf, Vec<i16>)> {
+        self.stop();
+        let mut tail = std::mem::take(&mut self.unstreamed);
+        let rest = self.appended().unwrap_or_default();
+        self.auto.feed(&rest);
+        tail.extend_from_slice(&rest);
+        Ok((self.checked()?, tail))
     }
 
     /// The samples the recorder wrote after the ones already fed to the meter.
@@ -149,30 +180,6 @@ impl Recording {
         )
     }
 
-    /// Read all 16-bit mono samples captured so far into memory for incremental live preview.
-    pub fn snapshot_samples(&self) -> Option<Vec<i16>> {
-        let mut file = File::open(&self.path).ok()?;
-        let offset = match self.data_offset {
-            Some(o) => o,
-            None => {
-                let mut head = Vec::with_capacity(4096);
-                (&mut file).take(4096).read_to_end(&mut head).ok()?;
-                wav_data_offset(&head)?
-            }
-        };
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).ok()?;
-        Some(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| i16::from_le_bytes(*pair))
-                .collect(),
-        )
-    }
-
     /// Stop the recorder and delete its file: no transcription, no paste, nothing kept.
     pub fn discard(mut self) {
         let _ = self.child.kill();
@@ -182,10 +189,15 @@ impl Recording {
 
     /// Stop with SIGINT, so the recorder writes the final WAV header.
     pub fn finish(mut self) -> Result<PathBuf> {
+        self.stop();
+        self.checked()
+    }
+
+    fn stop(&mut self) {
         unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) };
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if self.child.try_wait()?.is_some() {
+            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
                 break;
             }
             if Instant::now() > deadline {
@@ -193,15 +205,19 @@ impl Recording {
                 let _ = self.child.wait();
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// The stopped recorder's file, if it holds any audio.
+    fn checked(&self) -> Result<PathBuf> {
         let size = std::fs::metadata(&self.path)
             .with_context(|| format!("{} wrote nothing", self.tool))?
             .len();
         if size <= 44 {
             bail!("{} recorded no audio", self.tool);
         }
-        Ok(self.path)
+        Ok(self.path.clone())
     }
 }
 

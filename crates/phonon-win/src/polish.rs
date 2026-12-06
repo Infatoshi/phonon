@@ -820,6 +820,26 @@ impl Server {
         match gpu {
             Some(device) => {
                 command.arg("--device").arg(device).arg("-ngl").arg("99");
+                // Prompt-lookup drafts: the refiner mostly copies its transcript, so 2-token
+                // n-grams from the prompt propose up to 16 tokens that one batched pass verifies.
+                // Greedy output is unchanged. 17 of the owner's dictations replayed on an RTX 3090
+                // through Vulkan (b12132, warm, 2 passes each): decode 4.25-4.45 -> 2.57-2.72 ms per
+                // token, total 2.35-2.46 -> 1.43-1.51 s, outputs identical 17/17 in every pass.
+                // One slot: the streamed dictation (lx::live) aborts its background refine before
+                // the correction it waits for, so nothing needs a second one, and a second slot's
+                // first request compiled new GPU kernels for 3.1 s. Linux only: the Windows builds
+                // are unmeasured with these.
+                #[cfg(target_os = "linux")]
+                command.args([
+                    "--spec-type",
+                    "ngram-simple",
+                    "--spec-ngram-simple-size-n",
+                    "2",
+                    "--spec-ngram-simple-size-m",
+                    "16",
+                    "-np",
+                    "1",
+                ]);
             }
             // Nothing leaves the CPU: no layers, and no ops offloaded for big batches.
             None => {
@@ -918,10 +938,55 @@ impl Server {
         };
         // warm-up, as on the iPhone and Android: loads the weights' pages and caches the prompt head
         if !limits.warm_up.is_zero() {
-            let _ = correct_one_within(&server.base, "warm up", DEFAULT_MODE, &[], limits.warm_up);
+            let _ = correct_one_within(
+                &server.base,
+                "warm up",
+                DEFAULT_MODE,
+                &[],
+                limits.warm_up,
+                None,
+            );
+            #[cfg(target_os = "linux")]
+            if gpu.is_some() {
+                warm_draft_shapes(&server.base, limits.warm_up);
+            }
         }
         Ok(server)
     }
+}
+
+/// Run every batch size a draft verification can use (1 to 17 tokens) once, plus two corrections
+/// that draft, so the GPU kernels they need are built before the first dictation. Vulkan builds a
+/// kernel the first time a shape runs, and until the driver has cached it that took 0.4 to 1.3 s
+/// per size on an RTX 3090 (and 3.1 s for one cold prompt); afterwards the driver's disk cache
+/// makes this pass take about 0.3 s.
+#[cfg(target_os = "linux")]
+fn warm_draft_shapes(base: &str, timeout: Duration) {
+    let started = Instant::now();
+    let filler = "one two three four five six seven eight nine ten eleven twelve thirteen \
+                  fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+    let Ok(tokens) = tokenize(base, filler) else {
+        return;
+    };
+    for k in 1..=tokens.len().min(17) {
+        let _ = http::agent()
+            .post(&format!("{base}/completion"))
+            .timeout(timeout)
+            .send_json(serde_json::json!({
+                "prompt": &tokens[..k], "n_predict": 1, "temperature": 0.0,
+                "cache_prompt": false, "stream": false,
+            }));
+    }
+    for text in [
+        "so I think we should move the meeting to thursday because the build is still failing",
+        "Okay, can you check whether the server is up and send me the logs when you get a chance?",
+    ] {
+        let _ = correct_one_within(base, text, DEFAULT_MODE, &[], timeout, None);
+    }
+    eprintln!(
+        "phonon: correction kernels warmed in {} ms",
+        started.elapsed().as_millis()
+    );
 }
 
 impl Drop for Server {
@@ -962,6 +1027,7 @@ fn correct_at(
     mode: &str,
     dictionary: Option<&crate::dictionary::DictionaryFile>,
     timeout: Duration,
+    abort: Option<&AtomicBool>,
 ) -> Result<String> {
     if raw.trim().is_empty() {
         return Ok(String::new());
@@ -978,7 +1044,7 @@ fn correct_at(
     let mut parts = Vec::new();
     let mut guard_fired = false;
     for group in sentence_groups(input, GROUP_WORDS) {
-        let (text, fired) = correct_one_within(base, &group, mode, vocabulary, timeout)?;
+        let (text, fired) = correct_one_within(base, &group, mode, vocabulary, timeout, abort)?;
         guard_fired |= fired;
         parts.push(text);
     }
@@ -1109,16 +1175,76 @@ fn complete_tokens(
     parse_reply(&value)
 }
 
+/// The reply was abandoned because `abort` was set (a background refine a newer one replaced).
+#[derive(Debug)]
+pub struct Aborted;
+
+impl std::fmt::Display for Aborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("correction aborted")
+    }
+}
+
+impl std::error::Error for Aborted {}
+
+/// `complete_tokens` with the reply streamed, checking `abort` after every token: closing the
+/// connection makes llama-server stop the task, so an abandoned background refine frees the GPU
+/// within a token instead of competing with the correction the user waits for. The text is the
+/// same greedy output.
+fn complete_tokens_abortable(
+    base: &str,
+    tokens: &[serde_json::Value],
+    budget: u32,
+    timeout: Duration,
+    abort: &AtomicBool,
+) -> Result<String> {
+    use std::io::BufRead;
+    let reply = http::agent()
+        .post(&format!("{base}/completion"))
+        .timeout(timeout)
+        .send_json(serde_json::json!({
+            "prompt": tokens,
+            "n_predict": budget,
+            "temperature": 0.0,
+            "top_k": 1,
+            "repeat_penalty": 1.0,
+            "cache_prompt": true,
+            "stream": true,
+        }))
+        .context("correction request failed")?;
+    let mut text = String::new();
+    for line in std::io::BufReader::new(reply.into_reader()).lines() {
+        if abort.load(Ordering::Acquire) {
+            return Err(Aborted.into());
+        }
+        let line = line.context("read correction reply")?;
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(data).context("parse correction reply")?;
+        text.push_str(&parse_reply(&value)?);
+        if value.get("stop").and_then(|s| s.as_bool()) == Some(true) {
+            return Ok(text);
+        }
+    }
+    bail!("the correction reply ended early")
+}
+
 fn correct_one_within(
     base: &str,
     raw: &str,
     mode: &str,
     vocabulary: &[String],
     timeout: Duration,
+    abort: Option<&AtomicBool>,
 ) -> Result<(String, bool)> {
     let tokens = tokenize(base, &prompt_with(raw, mode, vocabulary))?;
     let budget = output_budget(tokenize(base, raw.trim())?.len() as u32);
-    let reply = complete_tokens(base, &tokens, budget, timeout)?;
+    let reply = match abort {
+        Some(abort) => complete_tokens_abortable(base, &tokens, budget, timeout, abort)?,
+        None => complete_tokens(base, &tokens, budget, timeout)?,
+    };
     let (text, fired) = guarded(raw, &reply);
     if fired {
         eprintln!("phonon: length guard kept the raw transcript");
@@ -1546,6 +1672,26 @@ impl Corrector {
         self.correct_recovering(raw, mode, Some(dictionary))
     }
 
+    /// `correct_with` for a background refine (`lx::live`): stops early with `Aborted` when `abort`
+    /// is set, and never moves correction to the CPU (the dictation's own correction does that).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn correct_abortable(
+        &self,
+        raw: &str,
+        mode: &str,
+        dictionary: &crate::dictionary::DictionaryFile,
+        abort: &AtomicBool,
+    ) -> Result<String> {
+        correct_at(
+            &self.base(),
+            raw,
+            mode,
+            Some(dictionary),
+            self.gpu_timeout,
+            Some(abort),
+        )
+    }
+
     /// One correction. When it fails because the main server is gone
     /// (`main_is_gone`: exited, or a GPU server that hangs), correction moves to a
     /// new CPU server and this correction is tried once more there; without that,
@@ -1564,7 +1710,7 @@ impl Corrector {
             CORRECTION_TIMEOUT
         };
         let started = Instant::now();
-        let error = match correct_at(&base, raw, mode, dictionary, timeout) {
+        let error = match correct_at(&base, raw, mode, dictionary, timeout, None) {
             Ok(text) => return Ok(text),
             Err(error) => error,
         };
@@ -1582,7 +1728,14 @@ impl Corrector {
         self.route_changed.store(true, Ordering::Release);
         // on Windows a CPU route gets its one-thread fallback for saturated moments
         self.start_lean();
-        correct_at(&self.base(), raw, mode, dictionary, CORRECTION_TIMEOUT)
+        correct_at(
+            &self.base(),
+            raw,
+            mode,
+            dictionary,
+            CORRECTION_TIMEOUT,
+            None,
+        )
     }
 }
 

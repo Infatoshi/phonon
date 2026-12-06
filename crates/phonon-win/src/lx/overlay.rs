@@ -1250,6 +1250,75 @@ fn draw_snap_ring_argb(target: ScreenRect, bounds: ScreenRect, beads: &BeadFrame
     buf
 }
 
+/// The capsule's show/hide fade: `PhononBar.swift` animates `.opacity(capsuleVisible ? 1 : 0)` with
+/// `.easeOut(duration: 0.09)`, so the bar never pops in or out.
+const CAPSULE_FADE_SECONDS: f32 = 0.09;
+
+/// SwiftUI's `.easeOut`, the CSS `cubic-bezier(0, 0, 0.58, 1)`, at progress `x` in 0..=1.
+fn ease_out(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    // control points (0,0) (0,0) (0.58,1) (1,1): solve bx(t) = x by bisection, return by(t)
+    let bx = |t: f32| 3.0 * (1.0 - t) * t * t * 0.58 + t * t * t;
+    let by = |t: f32| 3.0 * (1.0 - t) * t * t + t * t * t;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if bx(mid) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    by(0.5 * (lo + hi))
+}
+
+/// The capsule's opacity, eased from wherever it was toward 0 or 1.
+struct Fade {
+    from: f32,
+    visible: bool,
+    since: Instant,
+}
+
+impl Fade {
+    fn hidden() -> Self {
+        Self {
+            from: 0.0,
+            visible: false,
+            since: Instant::now(),
+        }
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        let to = if self.visible { 1.0 } else { 0.0 };
+        let t = now.duration_since(self.since).as_secs_f32() / CAPSULE_FADE_SECONDS;
+        self.from + (to - self.from) * ease_out(t)
+    }
+
+    /// Head for `visible` from the current opacity, so a reversal mid-fade does not jump.
+    fn retarget(&mut self, visible: bool, now: Instant) {
+        if visible != self.visible {
+            self.from = self.value(now);
+            self.visible = visible;
+            self.since = now;
+        }
+    }
+
+    fn settled(&self, now: Instant) -> bool {
+        now.duration_since(self.since).as_secs_f32() >= CAPSULE_FADE_SECONDS
+    }
+}
+
+/// Scale a premultiplied BGRA buffer by `opacity` (every channel, as premultiplied alpha requires).
+fn apply_opacity(buf: &mut [u8], opacity: f32) {
+    if opacity >= 0.999 {
+        return;
+    }
+    let k = (opacity.clamp(0.0, 1.0) * 256.0) as u32;
+    for byte in buf.iter_mut() {
+        *byte = ((*byte as u32 * k) >> 8) as u8;
+    }
+}
+
 struct SizeSpring {
     w: f32,
     vw: f32,
@@ -1363,6 +1432,7 @@ fn run_loop(hub: Arc<OverlayHub>) {
 
     let mut cap_buf = vec![0u8; (cap_rect.2 as usize) * (cap_rect.3 as usize) * 4];
     let mut spring = SizeSpring::new(40.0, 8.0);
+    let mut fade = Fade::hidden();
     let mut smoother = indicator::Smoother::new();
     let mut was_listening = false;
     let mut last_tick = Instant::now();
@@ -1434,7 +1504,24 @@ fn run_loop(hub: Arc<OverlayHub>) {
             },
             snapshot.meeting_recording,
         );
-        if show_capsule {
+        if show_capsule && !fade.visible && fade.value(now) <= 0.001 {
+            // Appearing from nothing: start at the resting size, so the spring grows it while the
+            // opacity fades in (the spring otherwise held the last dictation's size and the bar popped).
+            let (rw, rh) = target_shell_size(None, 0.0, snapshot.meeting_recording);
+            spring.snap(rw, rh);
+        }
+        fade.retarget(show_capsule, now);
+        let opacity = if snapshot.reduced_motion {
+            if show_capsule {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            fade.value(now)
+        };
+        let fading = !fade.settled(now) && !snapshot.reduced_motion;
+        if show_capsule || opacity > 0.001 {
             let energy = match snapshot.stage {
                 None | Some(Stage::Dropped { .. }) => 0.0,
                 Some(Stage::Listening) => smoothed_level.clamp(0.08, 1.0),
@@ -1476,8 +1563,10 @@ fn run_loop(hub: Arc<OverlayHub>) {
                 rect.0,
                 rect.1,
             );
-            let need_redraw =
-                animating_capsule || last_static_sig != Some(static_sig) || !spring.settled(tw, th);
+            let need_redraw = animating_capsule
+                || fading
+                || last_static_sig != Some(static_sig)
+                || !spring.settled(tw, th);
             if need_redraw {
                 let dictating =
                     matches!(snapshot.stage, Some(Stage::Listening | Stage::Processing));
@@ -1494,12 +1583,14 @@ fn run_loop(hub: Arc<OverlayHub>) {
                     dictating,
                     started.elapsed().as_secs_f64(),
                 );
+                apply_opacity(&mut cap_buf, opacity);
                 unsafe {
                     capsule_win.show(&x11, dpy, rect);
                     capsule_win.blit_argb(&x11, dpy, vinfo.visual, rect.2, rect.3, &cap_buf);
                 }
                 last_static_sig = if snapshot.stage.is_none()
                     && !snapshot.meeting_recording
+                    && !fading
                     && spring.settled(tw, th)
                 {
                     Some(static_sig)
@@ -1575,6 +1666,7 @@ fn run_loop(hub: Arc<OverlayHub>) {
 
         // Determine sleep duration: 60Hz while animating or settling spring, 5s parked at rest.
         let active_anim = animating_capsule
+            || fading
             || snapshot.snap_rect.is_some()
             || snapshot.live_clear_at.is_some()
             || !spring.settled(tw, th);
@@ -1603,6 +1695,51 @@ fn run_loop(hub: Arc<OverlayHub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ease_out_matches_swiftui_curve() {
+        assert!(ease_out(0.0).abs() < 1e-4);
+        assert!((ease_out(1.0) - 1.0).abs() < 1e-4);
+        // cubic-bezier(0, 0, 0.58, 1) at x = 0.5 is about 0.69 (ease-out: ahead of linear)
+        assert!((ease_out(0.5) - 0.69).abs() < 0.02, "{}", ease_out(0.5));
+        let mut last = 0.0;
+        for i in 1..=20 {
+            let v = ease_out(i as f32 / 20.0);
+            assert!(v >= last, "monotonic");
+            last = v;
+        }
+    }
+
+    #[test]
+    fn the_capsule_fades_in_and_out_over_90_ms_without_jumping() {
+        let t0 = Instant::now();
+        let mut fade = Fade::hidden();
+        assert_eq!(fade.value(t0), 0.0);
+        fade.retarget(true, t0);
+        let mid = t0 + Duration::from_millis(45);
+        let v = fade.value(mid);
+        assert!(v > 0.3 && v < 1.0, "{v}");
+        assert!(!fade.settled(mid));
+        let end = t0 + Duration::from_millis(90);
+        assert!((fade.value(end) - 1.0).abs() < 1e-3);
+        assert!(fade.settled(end));
+        // reversing mid-fade starts from where it was, not from 1
+        let mut back = Fade::hidden();
+        back.retarget(true, t0);
+        back.retarget(false, mid);
+        assert!((back.value(mid) - v).abs() < 1e-3);
+        assert!(back.value(mid + Duration::from_millis(90)) < 1e-3);
+    }
+
+    #[test]
+    fn opacity_scales_every_premultiplied_channel() {
+        let mut buf = vec![200u8, 100, 50, 255];
+        apply_opacity(&mut buf, 0.5);
+        assert_eq!(buf, vec![100, 50, 25, 127]);
+        let mut full = vec![9u8, 9, 9, 9];
+        apply_opacity(&mut full, 1.0);
+        assert_eq!(full, vec![9, 9, 9, 9]);
+    }
 
     #[test]
     fn parses_primary_xrandr_output() {

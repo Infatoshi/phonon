@@ -34,6 +34,9 @@ mod smoke;
 mod snap;
 #[cfg(any(windows, target_os = "linux"))]
 mod snap_ring;
+// streaming recognition while the key is held (the Linux app; tested everywhere)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod stream;
 mod update;
 #[cfg(any(windows, target_os = "linux"))]
 mod window;
@@ -131,6 +134,15 @@ enum Command {
         #[arg(long)]
         state_file: PathBuf,
     },
+    /// Internal (Linux): replay 16 kHz mono recordings at 1x through the streaming path and the
+    /// whole-file path, and print what each costs after key-up (no text is printed).
+    #[command(hide = true)]
+    StreamBench {
+        /// Replays of the whole list.
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+        wavs: Vec<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -152,6 +164,10 @@ fn main() -> Result<()> {
         Command::Dictate { wav } => dictate(&wav),
         Command::SignBackends { key, manifest } => sign_backends(&key, &manifest),
         Command::SnapRing { state_file } => run_snap_ring(state_file),
+        #[cfg(target_os = "linux")]
+        Command::StreamBench { runs, wavs } => lx::live::bench(&wavs, runs),
+        #[cfg(not(target_os = "linux"))]
+        Command::StreamBench { .. } => bail!("stream-bench runs on Linux"),
         Command::Run => {
             let Some(_guard) = single::claim(&paths::data_root())? else {
                 // Started again from the Start menu or a launcher: the user wants to see Phonon, and a line on a

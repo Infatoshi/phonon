@@ -179,10 +179,13 @@ fn press_paste(style: PasteStyle) -> Result<()> {
         PasteStyle::Gui => &PASTE_CTRL_V,
         PasteStyle::Universal => &PASTE_CHORD,
     };
-    for &(code, value) in seq {
+    for (i, &(code, value)) in seq.iter().enumerate() {
         emit(&mut file, EV_KEY, code, value)?;
         emit(&mut file, EV_SYN, SYN_REPORT, 0)?;
-        std::thread::sleep(Duration::from_millis(8));
+        // a beat between events so the compositor sees each state; none after the last release
+        if i + 1 < seq.len() {
+            std::thread::sleep(Duration::from_millis(8));
+        }
     }
     Ok(())
 }
@@ -204,6 +207,8 @@ pub fn insert(text: &str, after: ClipboardAfterPaste) -> Result<&'static str> {
         return Ok("skipped");
     }
     let clipboard = CLIPBOARD.get().ok_or_else(|| anyhow!("no clipboard"))?;
+    // which paste chord the focused app takes: a D-Bus round trip, asked while the clipboard settles
+    let focused = std::thread::spawn(|| crate::mode::current_focused_app().0);
     let (previous, previous_primary) = {
         let mut c = clipboard
             .lock()
@@ -230,7 +235,7 @@ pub fn insert(text: &str, after: ClipboardAfterPaste) -> Result<&'static str> {
     };
     // the clipboard owner change has to reach the compositor before the paste
     std::thread::sleep(Duration::from_millis(40));
-    let (focused_app, _) = crate::mode::current_focused_app();
+    let focused_app = focused.join().unwrap_or(None);
     let style = paste_style_for_app(focused_app.as_deref());
     press_paste(style)?;
     // apps fetch the pasted data asynchronously; restore only after they had time

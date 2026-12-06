@@ -71,6 +71,12 @@ mod resident {
             samples: *const f32,
             num_samples: c_int,
         ) -> *mut c_char;
+        fn phonon_asr_samples_json(
+            recognizer: *const c_void,
+            sample_rate: c_int,
+            samples: *const f32,
+            num_samples: c_int,
+        ) -> *mut c_char;
         fn phonon_asr_free(text: *mut c_char);
         fn phonon_asr_last_error() -> *const c_char;
         fn phonon_asr_destroy(recognizer: *const c_void);
@@ -219,6 +225,31 @@ mod resident {
             Ok(out)
         }
 
+        /// As `transcribe_samples`, returning sherpa's result JSON (tokens with start times).
+        pub fn transcribe_samples_json(&self, sample_rate: u32, samples: &[f32]) -> Result<String> {
+            let handle = self
+                .handle
+                .lock()
+                .map_err(|_| anyhow!("recogniser lock poisoned"))?;
+            let text = unsafe {
+                phonon_asr_samples_json(
+                    *handle as *const c_void,
+                    sample_rate as c_int,
+                    samples.as_ptr(),
+                    samples.len() as c_int,
+                )
+            };
+            if text.is_null() {
+                bail!("sherpa-onnx could not transcribe: {}", last_error());
+            }
+            let out = unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { phonon_asr_free(text) };
+            release_freed_memory();
+            Ok(out)
+        }
+
         pub fn transcribe(&self, wav: &Path) -> Result<String> {
             let handle = self
                 .handle
@@ -321,6 +352,47 @@ fn read_if_long(wav: &Path) -> Result<Option<(u32, Vec<f32>)>> {
         .map(|frame| frame.iter().sum::<f32>() / channels as f32)
         .collect();
     Ok(Some((spec.sample_rate, mono)))
+}
+
+/// One recognised word and when its first token starts (seconds from the recording's start).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub start: f64,
+}
+
+/// Words from sherpa's result JSON: a token that starts with a space starts a word (Parakeet's
+/// SentencePiece pieces, as `sidecar/stream_asr.py` `words_of` reads parakeet-mlx's tokens).
+pub fn words_of_json(json: &str, offset_s: f64) -> Result<Vec<Word>> {
+    let value: serde_json::Value = serde_json::from_str(json).context("parse sherpa result")?;
+    let tokens = value.get("tokens").and_then(|t| t.as_array());
+    let times = value.get("timestamps").and_then(|t| t.as_array());
+    let (Some(tokens), Some(times)) = (tokens, times) else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<Word> = Vec::new();
+    for (token, time) in tokens.iter().zip(times) {
+        let (Some(token), Some(time)) = (token.as_str(), time.as_f64()) else {
+            continue;
+        };
+        match out.last_mut() {
+            Some(last) if !token.starts_with(' ') => last.text.push_str(token),
+            _ => out.push(Word {
+                text: token.to_string(),
+                start: time + offset_s,
+            }),
+        }
+    }
+    Ok(out
+        .into_iter()
+        .filter_map(|w| {
+            let text = w.text.trim().to_string();
+            (!text.is_empty()).then_some(Word {
+                text,
+                start: w.start,
+            })
+        })
+        .collect())
 }
 
 /// One transcription.
@@ -527,6 +599,21 @@ impl Recognizer {
         }))
     }
 
+    /// Words of mono 16 kHz `samples` with start times in seconds plus `offset_s`, from the resident
+    /// model in one pass (a streaming round or release window, at most about 80 s: `stream.rs`).
+    /// `None` when the model is not resident.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn words(&self, samples: &[f32], offset_s: f64) -> Option<Result<Vec<Word>>> {
+        let r = self.current()?;
+        if samples.len() >= GROWN_PASS_SECONDS * 16_000 {
+            self.grown.store(true, Ordering::Release);
+        }
+        Some(
+            r.transcribe_samples_json(16_000, samples)
+                .and_then(|json| words_of_json(&json, offset_s)),
+        )
+    }
+
     /// Transcribe one 16-bit single-channel wave file.
     pub fn transcribe(&self, wav: &Path) -> Result<Transcript> {
         if !wav.is_file() {
@@ -665,6 +752,18 @@ mod tests {
         let mixed =
             format!("Creating recognizer ...\nStarted\nDone!\n\n./foo.wav\n{SAMPLE}\n----\n");
         assert!(parse_output(&mixed).unwrap().text.starts_with("Well"));
+    }
+
+    #[test]
+    fn words_join_pieces_and_carry_absolute_starts() {
+        let json = r#"{"text":" Hello world, ok","tokens":[" Hel","lo"," world",","," ok"],"timestamps":[0.72,0.96,1.2,1.44,1.6]}"#;
+        let words = words_of_json(json, 10.0).unwrap();
+        let got: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(got, vec!["Hello", "world,", "ok"]);
+        for (w, start) in words.iter().zip([10.72, 11.2, 11.6]) {
+            assert!((w.start - start).abs() < 1e-9, "{} {}", w.start, start);
+        }
+        assert!(words_of_json("{}", 0.0).unwrap().is_empty());
     }
 
     #[test]

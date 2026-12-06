@@ -11,6 +11,7 @@ pub mod duck;
 pub mod gnome_ext;
 pub mod hook;
 pub mod inject;
+pub mod live;
 pub mod overlay;
 pub mod snap;
 pub mod tray;
@@ -126,24 +127,22 @@ pub fn run() -> Result<()> {
     result
 }
 
-/// Live partial ASR cadence while dictating with `live_text` enabled.
-const LIVE_ASR_INTERVAL: Duration = Duration::from_millis(550);
-
-struct LivePartialState {
-    in_flight: Arc<AtomicBool>,
-    last_attempt: Instant,
-    last_sample_len: usize,
-    pass_id: u64,
+/// A dictation in progress: the recorder and, with a resident speech model, its stream.
+struct Dictation {
+    recording: capture::Recording,
+    live: Option<live::Live>,
 }
 
-impl Default for LivePartialState {
-    fn default() -> Self {
-        Self {
-            in_flight: Arc::new(AtomicBool::new(false)),
-            last_attempt: Instant::now(),
-            last_sample_len: 0,
-            pass_id: 0,
+impl Dictation {
+    fn seconds(&self) -> f64 {
+        self.recording.seconds()
+    }
+
+    fn discard(self) {
+        if let Some(l) = self.live {
+            l.cancel();
         }
+        self.recording.discard();
     }
 }
 
@@ -266,10 +265,9 @@ fn app() -> Result<()> {
         tray::refresh();
     });
 
-    let mut recording: Option<capture::Recording> = None;
+    let mut recording: Option<Dictation> = None;
     let mut active_meeting: Option<ActiveMeeting> = None;
     let meeting_busy = Arc::new(AtomicBool::new(false));
-    let mut live_state = LivePartialState::default();
     let mut live_enabled = crate::settings::Settings::load().live_text();
     let mut last_meeting_poll = Instant::now();
     meetings::write_status_in(&paths::data_root(), &MeetingStatus::default());
@@ -336,38 +334,19 @@ fn app() -> Result<()> {
                         handle_meeting_cmd(cmd, &engine, &mut active_meeting, &meeting_busy);
                     }
                 }
-                if let Some(r) = &mut recording {
+                if let Some(d) = &mut recording {
                     last_active = Instant::now();
-                    if live_enabled
-                        && r.seconds() >= 0.45
-                        && live_state.last_attempt.elapsed() >= LIVE_ASR_INTERVAL
-                        && !live_state.in_flight.load(Ordering::Acquire)
-                    {
-                        if let Some(samples) = r.snapshot_samples() {
-                            if samples.len() >= live_state.last_sample_len + 4_800 {
-                                live_state.last_sample_len = samples.len();
-                                live_state.last_attempt = Instant::now();
-                                let pass = lit;
-                                let flag = Arc::clone(&live_state.in_flight);
-                                flag.store(true, Ordering::Release);
-                                let rec_handle = engine.recognizer_handle();
-                                live_state.pass_id = pass;
-                                std::thread::spawn(move || {
-                                    if let Some(partial) =
-                                        Engine::transcribe_live_samples(&rec_handle, &samples)
-                                    {
-                                        overlay::set_live_text(&partial);
-                                    }
-                                    flag.store(false, Ordering::Release);
-                                });
-                            }
-                        }
-                    }
                     // every LEVEL_POLL: also feeds the indicator's voice level (capture.rs)
-                    match r.auto_stop(hook::latched()) {
+                    let decision = d.recording.auto_stop(hook::latched());
+                    // and the stream, which starts a round when one is due (live.rs)
+                    let fresh = d.recording.take_new();
+                    if let Some(l) = &d.live {
+                        l.feed(&fresh);
+                    }
+                    match decision {
                         Decision::KeepRecording => {
                             if beat {
-                                tray::set_status(&format!("recording {:.1} s", r.seconds()))
+                                tray::set_status(&format!("recording {:.1} s", d.seconds()))
                             }
                         }
                         // The key is up (it latched), so the next press must start, not
@@ -421,8 +400,8 @@ fn app() -> Result<()> {
                     finish(&engine, recording.take(), lit, &idle);
                 } else {
                     lit = crate::indicator::press();
-                    live_state = LivePartialState::default();
-                    recording = begin(lit);
+                    overlay::clear_live_text();
+                    recording = begin(&engine, lit, live_enabled);
                 }
             }
             Event::Menu(tray::Command::ToggleMeeting) => {
@@ -439,9 +418,8 @@ fn app() -> Result<()> {
                 // a press during a recording (a menu start, then the key) takes its light over
                 lit = dictation;
                 if recording.is_none() {
-                    live_state = LivePartialState::default();
                     overlay::clear_live_text();
-                    recording = begin(lit);
+                    recording = begin(&engine, lit, live_enabled);
                 }
             }
             Event::Key(Action::Stop, dictation) => {
@@ -453,7 +431,7 @@ fn app() -> Result<()> {
             Event::Menu(tray::Command::ToggleHistory) => toggle_history(),
             // The recorder is still writing the active recording's file; leave it.
             Event::Menu(tray::Command::ClearHistory) => {
-                clear_history(recording.as_ref().map(|r| r.path()))
+                clear_history(recording.as_ref().map(|d| d.recording.path()))
             }
             Event::Menu(tray::Command::CopyRecent(text)) => copy_recent(text),
         }
@@ -485,8 +463,17 @@ fn session_locked() -> bool {
         .unwrap_or(false)
 }
 
-/// Start the recorder for dictation `lit` (the indicator's number), or fade its light.
-fn begin(lit: u64) -> Option<capture::Recording> {
+/// Start the recorder for dictation `lit` (the indicator's number), and its stream when the speech
+/// model is resident; or fade its light.
+fn begin(engine: &Arc<Engine>, lit: u64, live_text: bool) -> Option<Dictation> {
+    let recording = start_recorder(lit)?;
+    Some(Dictation {
+        recording,
+        live: live::Live::start(engine, live_text),
+    })
+}
+
+fn start_recorder(lit: u64) -> Option<capture::Recording> {
     if session_locked() {
         eprintln!("phonon: screen is locked; not recording");
         crate::indicator::dropped(lit);
@@ -514,11 +501,11 @@ fn begin(lit: u64) -> Option<capture::Recording> {
 }
 
 /// End dictation `lit` (the indicator's number for it): transcribe, correct, insert.
-fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle: &str) {
+fn finish(engine: &Engine, dictation: Option<Dictation>, lit: u64, idle: &str) {
     // Whatever way this returns, a panic included, the light does not stay on (a no-op once the
     // dictation was pasted or dropped, or once a newer dictation owns the indicator).
     let light = crate::indicator::Lit(lit);
-    let Some(recording) = recording else {
+    let Some(Dictation { recording, live }) = dictation else {
         duck::set_active(false);
         return;
     };
@@ -529,15 +516,61 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
     duck::set_active(false);
     snap::set_recording(false);
     let key_up = std::time::Instant::now();
+    // Asked now, beside the recognition: the lock check runs loginctl twice and the writing mode
+    // asks the desktop for the focused app (tens of ms that were on the way to the paste).
+    let locked = std::thread::spawn(session_locked);
+    let mode = std::thread::spawn(|| crate::mode::current().to_string());
     let seconds = recording.seconds();
     // The recorder writes this file as it records, so a long dictation survives
     // a crash; with local history off it is deleted once the text is in.
     let wav = recording.path().to_path_buf();
     tray::set_status("transcribing");
-    let outcome = recording.finish().and_then(|wav| engine.dictate(&wav));
+    let outcome = match live {
+        // streamed: stop the recorder, transcribe only what the rounds may still revise, correct
+        // (or take the correction made while speaking); a failure goes through the file as before
+        Some(live) => {
+            let stopping = Instant::now();
+            let streamed = recording.finish_with_tail().and_then(|(_, tail)| {
+                let stop_ms = stopping.elapsed().as_millis();
+                let mode = mode
+                    .join()
+                    .unwrap_or_else(|_| crate::polish::DEFAULT_MODE.into());
+                let released = live.release(&tail, &mode)?;
+                eprintln!(
+                    "phonon: streamed: {} rounds, release {}, recorder stop {stop_ms} ms, \
+                     waited {:.0} ms for a round, correction {}",
+                    released.rounds,
+                    released.release,
+                    released.round_wait_ms,
+                    if released.refined_early {
+                        "made while speaking"
+                    } else {
+                        "at key-up"
+                    }
+                );
+                Ok(released.result)
+            });
+            match streamed {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    eprintln!("phonon: streaming failed, transcribing the file: {error:#}");
+                    engine.dictate(&wav)
+                }
+            }
+        }
+        None => {
+            drop(mode);
+            recording.finish().and_then(|wav| engine.dictate(&wav))
+        }
+    };
+    let locked = locked.join().unwrap_or(false);
     match &outcome {
         Ok(result) => {
-            eprintln!("phonon: {}", result.summary());
+            eprintln!(
+                "phonon: {}; text ready {} ms after key-up",
+                result.summary(),
+                key_up.elapsed().as_millis()
+            );
             if result.polished.trim().is_empty() {
                 snap::cancel_pass();
                 overlay::clear_live_text();
@@ -548,7 +581,7 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
                 // including a screen that locked while recording.
                 let polished = result.polished.trim().to_string();
                 tray::set_last(Some(polished.clone()));
-                if session_locked() {
+                if locked {
                     snap::cancel_pass();
                     overlay::clear_live_text();
                     eprintln!("phonon: screen locked while recording; text not inserted");

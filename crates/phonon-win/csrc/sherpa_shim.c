@@ -149,4 +149,29 @@ char *phonon_asr_samples(const void *recognizer, int sample_rate, const float *s
   return out;
 }
 
+// As phonon_asr_samples, but the result's JSON (text, tokens, timestamps in seconds from the first sample), so
+// streaming rounds can splice words by time (src/stream.rs). An input under a quarter second is "{}".
+char *phonon_asr_samples_json(const void *recognizer, int sample_rate, const float *samples, int num_samples) {
+  if (num_samples < sample_rate / 4) {
+    char *empty = (char *)malloc(3);
+    if (empty) memcpy(empty, "{}", 3);
+    return empty;
+  }
+  const SherpaOnnxOfflineRecognizer *r = (const SherpaOnnxOfflineRecognizer *)recognizer;
+  const SherpaOnnxOfflineStream *s = p_stream(r);
+  p_accept(s, sample_rate, samples, num_samples);
+  if (decode_guarded(r, s)) {
+    p_stream_destroy(s);
+    return NULL;
+  }
+  const SherpaOnnxOfflineRecognizerResult *res = p_result(s);
+  const char *json = res && res->json ? res->json : "{}";
+  size_t n = strlen(json);
+  char *out = (char *)malloc(n + 1);
+  if (out) memcpy(out, json, n + 1);
+  if (res) p_result_destroy(res);
+  p_stream_destroy(s);
+  return out;
+}
+
 void phonon_asr_free(char *text) { free(text); }
