@@ -16,7 +16,7 @@ use eframe::egui;
 
 use crate::history::{self, Entry};
 use crate::meetings::{self, MeetingCommand, MeetingNote, MeetingStatus};
-use crate::settings::{self, ClipboardAfterPaste, Settings};
+use crate::settings::{self, BackgroundAudio, ClipboardAfterPaste, Settings};
 use crate::{autostart, dictionary, manifest, mode, paths, polish, shortcut, single};
 
 pub const TITLE: &str = "Phonon";
@@ -663,6 +663,7 @@ struct App {
     live_text: bool,
     sound_feedback: bool,
     target_snap: bool,
+    background_audio: BackgroundAudio,
     writing_style: String,
     writing_modes_by_app: BTreeMap<String, String>,
     new_app_override: String,
@@ -743,6 +744,7 @@ impl App {
             live_text: false,
             sound_feedback: false,
             target_snap: true,
+            background_audio: BackgroundAudio::Lower,
             writing_style: "app".into(),
             writing_modes_by_app: BTreeMap::new(),
             new_app_override: String::new(),
@@ -1118,6 +1120,7 @@ impl App {
         self.live_text = s.live_text();
         self.sound_feedback = s.sound_feedback();
         self.target_snap = s.target_snap();
+        self.background_audio = s.background_audio();
         self.writing_style = s.writing_style_choice().into();
         self.writing_modes_by_app = s.writing_modes_by_app();
         self.compute = s.compute();
@@ -1314,6 +1317,36 @@ impl App {
                 if ui.checkbox(&mut on, "").changed() {
                     app.target_snap = on;
                     app.save(settings::TARGET_SNAP, on.into());
+                }
+            },
+            self,
+        );
+        row(
+            ui,
+            "Background audio while dictating",
+            "Smoothly lower or mute system audio on key-down and restore on release.",
+            |ui, app: &mut Self| {
+                let label = |b: BackgroundAudio| match b {
+                    BackgroundAudio::Lower => "Lower it (-15 dB)",
+                    BackgroundAudio::Mute => "Mute it",
+                    BackgroundAudio::Off => "Leave it",
+                };
+                let mut picked = app.background_audio;
+                egui::ComboBox::from_id_salt("background_audio")
+                    .selected_text(label(app.background_audio))
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        for b in [
+                            BackgroundAudio::Lower,
+                            BackgroundAudio::Mute,
+                            BackgroundAudio::Off,
+                        ] {
+                            ui.selectable_value(&mut picked, b, label(b));
+                        }
+                    });
+                if picked != app.background_audio {
+                    app.background_audio = picked;
+                    app.save(settings::BACKGROUND_AUDIO, picked.name().into());
                 }
             },
             self,

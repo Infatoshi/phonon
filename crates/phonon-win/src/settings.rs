@@ -43,6 +43,7 @@ pub const SOUND_FEEDBACK: &str = "sound_feedback";
 pub const SHOW_IDLE_CAPSULE: &str = "show_idle_capsule";
 pub const LIVE_TEXT: &str = "live_text";
 pub const TARGET_SNAP: &str = "target_snap";
+pub const BACKGROUND_AUDIO: &str = "background_audio";
 /// Which compute paths correction may use: "auto" (the default: tuned CUDA,
 /// Vulkan, CPU), "cpu", "vulkan" or "cuda" (`polish::Compute`). Read at start.
 pub const COMPUTE: &str = "compute";
@@ -76,6 +77,42 @@ pub fn shortcut_label(name: &str) -> String {
 
 /// The retention choices the Mac offers (0 keeps history until it is cleared).
 pub const RETENTION_CHOICES: [u32; 4] = [0, 7, 30, 90];
+
+/// settings.json `background_audio`, matching macOS (`BackgroundAudio`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundAudio {
+    Off,
+    Lower,
+    Mute,
+}
+
+impl BackgroundAudio {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Lower => "lower",
+            Self::Mute => "mute",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => Some(Self::Off),
+            "lower" | "true" => Some(Self::Lower),
+            "mute" => Some(Self::Mute),
+            _ => None,
+        }
+    }
+
+    /// Gain drop in dB while dictating (`None` = untouched, `-inf` = mute).
+    pub fn drop_db(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Lower => Some(-15.0),
+            Self::Mute => Some(f64::NEG_INFINITY),
+        }
+    }
+}
 
 /// settings.json `clipboard_after_paste`, the Mac's values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +290,13 @@ impl Settings {
     /// Snap focus back to the remembered text field when scrolling in a browser view.
     pub fn target_snap(&self) -> bool {
         self.get_bool(TARGET_SNAP).unwrap_or(true)
+    }
+
+    /// What other audio does while the dictation key is held; `Lower` (-15 dB) by default matching macOS.
+    pub fn background_audio(&self) -> BackgroundAudio {
+        self.string(BACKGROUND_AUDIO)
+            .and_then(BackgroundAudio::parse)
+            .unwrap_or(BackgroundAudio::Lower)
     }
 
     /// Local history; on by default, matching the Mac.

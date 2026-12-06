@@ -7,6 +7,7 @@
 
 pub mod capture;
 pub mod cue;
+pub mod duck;
 pub mod gnome_ext;
 pub mod hook;
 pub mod inject;
@@ -154,6 +155,7 @@ struct ActiveMeeting {
 
 fn app() -> Result<()> {
     cue::prepare();
+    duck::recover_after_crash();
     gnome_ext::ensure_installed();
     overlay::ensure_started();
 
@@ -320,6 +322,7 @@ fn app() -> Result<()> {
                             tray::set_status(&idle);
                         }
                         cue::follow_settings();
+                        duck::follow_settings();
                         overlay::follow_settings();
                         live_enabled = crate::settings::Settings::load().live_text();
                     }
@@ -383,6 +386,7 @@ fn app() -> Result<()> {
                                 autostop::NO_SPEECH_SECONDS
                             );
                             hook::reset_latch();
+                            duck::set_active(false);
                             if let Some(r) = recording.take() {
                                 r.discard();
                             }
@@ -401,6 +405,7 @@ fn app() -> Result<()> {
                 if let Some(m) = active_meeting.take() {
                     stop_meeting(m);
                 }
+                duck::restore_now();
                 snap::stop();
                 tray::set_last(None);
                 break;
@@ -487,6 +492,7 @@ fn begin(lit: u64) -> Option<capture::Recording> {
         crate::indicator::dropped(lit);
         return None;
     }
+    duck::set_active(true);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -499,6 +505,7 @@ fn begin(lit: u64) -> Option<capture::Recording> {
             Some(r)
         }
         Err(error) => {
+            duck::set_active(false);
             crate::indicator::dropped(lit);
             tray::notify("Phonon cannot hear you", &format!("{error:#}"), true);
             None
@@ -512,12 +519,14 @@ fn finish(engine: &Engine, recording: Option<capture::Recording>, lit: u64, idle
     // dictation was pasted or dropped, or once a newer dictation owns the indicator).
     let light = crate::indicator::Lit(lit);
     let Some(recording) = recording else {
+        duck::set_active(false);
         return;
     };
     // Processing starts at key-up. The key thread already released this dictation; a menu stop, an
     // auto-stop, or a key stopping a menu-started dictation did not come through it. Only this
     // dictation's listening can end here, never a newer one's.
     crate::indicator::release(lit);
+    duck::set_active(false);
     snap::set_recording(false);
     let key_up = std::time::Instant::now();
     let seconds = recording.seconds();
