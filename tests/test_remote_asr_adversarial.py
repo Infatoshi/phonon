@@ -162,7 +162,7 @@ class TestRemoteAsrAdversarial(unittest.TestCase):
         screen = [
             "LapisStudioView",
             "NetheriteChatPanel",
-            "/Users/dev/parakeet_v2/cairn.py",
+            "/opt/dev/parakeet_v2/cairn.py",
             "https://huggingface.co/Infatoshi",
         ]
         req = self.mod.shape_request([], screen, {"max_vocab": 64, "topk": 6, "mode": "default"})

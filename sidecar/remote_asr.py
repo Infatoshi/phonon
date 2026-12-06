@@ -879,7 +879,7 @@ class RemoteChunkStream:
             "cuts": [[round(a, 3), round(b, 3)] for a, b in self.cuts],
             "tokens": sum(int(m.get("tokens") or 0) for m in self.metas),
             "prefix_hit": [m.get("prefix_hit") for m in self.metas],
-            "engine": "remote-anvil-chunked",
+            "engine": "remote-asr-chunked",
         }
         if draft:  # the tail's speculative verification stats
             meta["draft_words"] = len(draft.split())
@@ -1193,7 +1193,7 @@ class RemoteRollingStream:
                 else:
                     hit_mode = "final"
         if hit_mode == "final":
-            # Wait for any stale in-flight request so anvil doesn't pile up & we get its v6 draft
+            # Wait for any stale in-flight request so the remote worker doesn't pile up & we get its v6 draft
             if inflight_fut is not None:
                 try:
                     inflight_fut.result(timeout=float(self.cfg.get("timeout_s", 12.0)) + 1.0)
@@ -1241,7 +1241,7 @@ class RemoteRollingStream:
             "tail_sent": hit_mode == "final",
             "tokens": tmeta.get("tokens") or 0,
             "prefix_hit": tmeta.get("prefix_hit"),
-            "engine": "remote-anvil-rolling",
+            "engine": "remote-asr-rolling",
         }
         if draft_used or tmeta.get("spec_steps") is not None:
             meta["draft_words"] = len((draft_used or self._latest_draft).split())

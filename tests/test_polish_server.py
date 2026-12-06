@@ -37,7 +37,7 @@ def word_tokens(text: str) -> int:
     return len(text.split())
 
 
-USER_MD = "# user.md\n\n- Elliot Arledge, handle infatoshi.\n- Machines: anvil, gamer."
+USER_MD = "# user.md\n\n- Alex Rivera, handle arivera.\n- Machines: workstation, laptop."
 VOCAB_MD = (
     "# vocab.md\n\n## project\n- Phonon [phone on]\n- KernelBench [colonel bench]\n"
     "\n## product\n- Claude Code [clawed code]\n- Codex [codecs]"

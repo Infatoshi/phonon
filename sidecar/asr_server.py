@@ -691,7 +691,7 @@ def main() -> None:
                 rcfg = remote_asr.load_config() if remote_asr else None
                 use_remote = rcfg is not None
                 # speculative_draft: local Parakeet keeps its rounds so the remote call can carry
-                # its transcript as a draft; the text stays internal (anvil's text is the result)
+                # its transcript as a draft; the text stays internal (the remote engine's text is the result)
                 spec_draft = use_remote and remote_asr.speculative_draft_enabled(rcfg)
                 texts = []
                 pending_remote_pcm = []

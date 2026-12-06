@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# phonon_android: sync sources to anvil (CPU only), cross-compile with the NDK, compile shaders, push to the Pixel.
+# phonon_android: sync sources to a Linux NDK build host (CPU only), cross-compile with the NDK, compile shaders, push to the device.
 #   ./build.sh            build phonon_android + shaders, push to /data/local/tmp/phonon_v6_q4/bin
 #   ./build.sh vkinfo     build and run the device probe
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-HOST=anvil
+HOST=${PHONON_ANDROID_BUILD_HOST:-linux-build-host}
 B=/tmp/phonon_android_build
 ADB="adb -s 127.0.0.1:15555"
 DEV=/data/local/tmp/phonon_v6_q4/bin

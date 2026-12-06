@@ -2228,7 +2228,7 @@ def main() -> None:
                                 "refiner": False,
                                 "writingMode": None,
                                 "guardFired": False,
-                                "engine": "remote-anvil",
+                                "engine": "remote-asr",
                                 "streamCommits": 0,
                                 "streamDraftTokenCount": 0,
                                 "releaseForwardPasses": [],

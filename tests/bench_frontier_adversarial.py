@@ -278,16 +278,16 @@ def build_cases(cache_dir: Path) -> list[dict]:
             ),
         })
 
-    s1 = synth_tts_samples("Open the Lapis chat on Tetra and run FlashAttention on the B200.", cache_dir)
+    s1 = synth_tts_samples("Open the Lapis chat on Vetra and run FlashAttention on the B200.", cache_dir)
     cases.append({
         "id": "synth_jargon_hostile_draft_1",
         "axis": "draft_poisoning_and_vocab",
         "wav": samples_to_wav(s1),
         "vocab": alpha_vocab,
-        "screen": ["LapisStudioView", "TetraNode"],
+        "screen": ["LapisStudioView", "VetraNode"],
         "draft": "Open the labyrinth chat on petra and run flash attention on the b two hundred",
         "check": lambda txt, meta: (
-            all(k in txt.lower() for k in ("lapis", "tetra", "b200")) and "labyrinth" not in txt.lower() and "b two hundred" not in txt.lower(),
+            all(k in txt.lower() for k in ("lapis", "vetra", "b200")) and "labyrinth" not in txt.lower() and "b two hundred" not in txt.lower(),
             f"missed terms in {txt!r}",
         ),
     })
@@ -460,16 +460,16 @@ def build_cases(cache_dir: Path) -> list[dict]:
         ),
     })
 
-    homo_text = "Use Lapis, not Labyrinth, to inspect the CUDA kernel on Tetra, not Petra."
+    homo_text = "Use Lapis, not Labyrinth, to inspect the CUDA kernel on Vetra, not Petra."
     cases.append({
         "id": "homophone_lapis_vs_labyrinth",
         "axis": "disfluency_and_homophones",
         "wav": samples_to_wav(synth_tts_samples(homo_text, cache_dir)),
         "vocab": alpha_vocab,
-        "screen": ["Lapis", "Tetra", "CUDA"],
+        "screen": ["Lapis", "Vetra", "CUDA"],
         "draft": "",
         "check": lambda txt, meta: (
-            all(k in txt.lower() for k in ("lapis", "labyrinth", "cuda", "tetra")),
+            all(k in txt.lower() for k in ("lapis", "labyrinth", "cuda", "vetra")),
             f"homophone contrast collapsed: {txt!r}",
         ),
     })

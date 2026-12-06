@@ -1,4 +1,4 @@
-# phonon_android: NDK cross-compile (run on anvil via build.sh). Pure C++17 + Vulkan compute + NEON.
+# phonon_android: NDK cross-compile (run on a Linux NDK host via build.sh). Pure C++17 + Vulkan compute + NEON.
 NDK ?= /data/android/sdk/ndk/27.2.12479018
 TC := $(NDK)/toolchains/llvm/prebuilt/linux-x86_64/bin
 CXX := $(TC)/aarch64-linux-android34-clang++
