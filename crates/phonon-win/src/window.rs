@@ -674,6 +674,11 @@ struct App {
     new_app_mode: String,
     compute: polish::Compute,
     engine: Option<String>,
+    vulkan_gpu: Option<crate::polish::VulkanDevice>,
+    vulkan_devices: Option<std::result::Result<Vec<crate::polish::VulkanDevice>, String>>,
+    vulkan_scan: Option<
+        std::sync::mpsc::Receiver<std::result::Result<Vec<crate::polish::VulkanDevice>, String>>,
+    >,
     /// Newest first.
     history: Vec<Entry>,
     all_history_count: usize,
@@ -757,6 +762,9 @@ impl App {
             new_app_mode: "prompt".into(),
             compute: polish::Compute::Auto,
             engine: None,
+            vulkan_gpu: None,
+            vulkan_devices: None,
+            vulkan_scan: None,
             history: Vec::new(),
             all_history_count: 0,
             all_words_count: 0,
@@ -984,7 +992,18 @@ impl App {
         app.reload_history();
         app.reload_dictionary();
         app.reload_meetings();
+        app.refresh_vulkan_devices();
         app
+    }
+
+    fn refresh_vulkan_devices(&mut self) {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.vulkan_scan = Some(receive);
+        std::thread::spawn(move || {
+            let result =
+                crate::polish::available_vulkan_devices().map_err(|error| format!("{error:#}"));
+            let _ = send.send(result);
+        });
     }
 
     fn dictionary_path(&self) -> PathBuf {
@@ -1133,6 +1152,7 @@ impl App {
         self.writing_modes_by_app = s.writing_modes_by_app();
         self.compute = s.compute();
         self.engine = settings::engine_status_in(&self.root);
+        self.vulkan_gpu = s.vulkan_gpu();
     }
 
     fn reload_history(&mut self) {
@@ -1543,6 +1563,94 @@ impl App {
             },
             self,
         );
+        if let Some(scan) = &self.vulkan_scan {
+            match scan.try_recv() {
+                Ok(result) => {
+                    self.vulkan_devices = Some(result);
+                    self.vulkan_scan = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.vulkan_devices = Some(Err("GPU detection stopped. Try Refresh.".into()));
+                    self.vulkan_scan = None;
+                }
+            }
+        }
+        row_sized(
+            ui,
+            "Vulkan GPU",
+            "Used when correction runs on Vulkan. Restart Phonon to apply.",
+            290.0,
+            |ui, app: &mut Self| {
+                if ui
+                    .add_enabled(app.vulkan_scan.is_none(), egui::Button::new("Refresh"))
+                    .clicked()
+                {
+                    app.refresh_vulkan_devices();
+                }
+                let devices = match &app.vulkan_devices {
+                    Some(Ok(devices)) => devices.as_slice(),
+                    _ => &[],
+                };
+                let mut picked: Option<Option<crate::polish::VulkanDevice>> = None;
+                egui::ComboBox::from_id_salt("vulkan_gpu")
+                    .selected_text(app.vulkan_gpu.as_ref().map_or("Auto", |d| d.name.as_str()))
+                    .width(200.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(app.vulkan_gpu.is_none(), "Auto")
+                            .clicked()
+                        {
+                            picked = Some(None);
+                        }
+                        for device in devices {
+                            let label = format!("{} ({})", device.name, device.id);
+                            if ui
+                                .selectable_label(app.vulkan_gpu.as_ref() == Some(device), label)
+                                .clicked()
+                            {
+                                picked = Some(Some(device.clone()));
+                            }
+                        }
+                    });
+                if let Some(choice) = picked.filter(|c| c.as_ref() != app.vulkan_gpu.as_ref()) {
+                    match settings::set_vulkan_gpu_in(&app.root, choice.as_ref()) {
+                        Ok(()) => {
+                            if let Some(device) = &choice {
+                                eprintln!(
+                                    "phonon: saved {} ({}) for Vulkan text correction. Restart to apply.",
+                                    device.name, device.id
+                                );
+                            }
+                            app.vulkan_gpu = choice;
+                            app.message = Some((
+                                "Saved. Restart Phonon to apply the Vulkan GPU setting.".into(),
+                                false,
+                            ));
+                        }
+                        Err(error) => {
+                            app.message = Some((format!("Could not save: {error:#}"), true))
+                        }
+                    }
+                }
+            },
+            self,
+        );
+        if self.vulkan_scan.is_some() {
+            ui.label("Looking for Vulkan GPUs...");
+        } else if let Some(result) = &self.vulkan_devices {
+            match result {
+                Ok(devices) if devices.is_empty() => {
+                    ui.label("No Vulkan GPUs found. Check your Vulkan drivers, then Refresh.");
+                }
+                Err(error) => {
+                    ui.label(error);
+                }
+                _ => {}
+            }
+        }
         row(
             ui,
             "Launch at login",
