@@ -375,6 +375,55 @@ pub fn pick_device(listing: &str, kind: &str) -> Option<String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VulkanDevice {
+    pub id: String,
+    pub name: String,
+}
+
+fn vulkan_devices(listing: &str) -> Vec<VulkanDevice> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (id, _) = line.trim().split_once(':')?;
+            id.strip_prefix("Vulkan")?.parse::<u32>().ok()?;
+            Some(VulkanDevice {
+                id: id.into(),
+                name: device_name(listing, id)?,
+            })
+        })
+        .collect()
+}
+
+fn selected_vulkan_device(listing: &str, selected: &VulkanDevice) -> Result<String> {
+    let matches: Vec<_> = vulkan_devices(listing)
+        .into_iter()
+        .filter(|device| device.name == selected.name)
+        .collect();
+    match matches.as_slice() {
+        [device] => Ok(device.id.clone()),
+        [] => bail!("selected Vulkan GPU {} is unavailable", selected.name),
+        // shortcut: identical GPU names use enumeration IDs; use UUIDs if the runtime exposes them.
+        devices => devices
+            .iter()
+            .find(|device| device.id == selected.id)
+            .map(|device| device.id.clone())
+            .ok_or_else(|| anyhow!("selected Vulkan GPU {} is ambiguous", selected.name)),
+    }
+}
+
+/// Query the installed correction runtime without loading a model.
+pub fn available_vulkan_devices() -> Result<Vec<VulkanDevice>> {
+    let server = fetch::sentinel_path(&manifest::LLAMA_RUNTIME);
+    if !server.is_file() {
+        bail!("Correction runtime is not installed. Start Phonon to download it first.");
+    }
+    let workdir = server.parent().unwrap_or(Path::new("."));
+    let listing = device_listing(&server, &[], workdir, GPU_STEP)
+        .ok_or_else(|| anyhow!("Could not list Vulkan GPUs. Check the driver and try again."))?;
+    Ok(vulkan_devices(&listing))
+}
+
 /// The name the listing gives device `id` ("Vulkan0" in "  Vulkan0: NVIDIA
 /// GeForce RTX 3090 (24322 MiB, 23554 MiB free)" is "NVIDIA GeForce RTX 3090").
 fn device_name(listing: &str, id: &str) -> Option<String> {
@@ -614,6 +663,7 @@ fn gpu_server(
     threads: usize,
     workdir: &Path,
     deadline: Instant,
+    selected: Option<&VulkanDevice>,
 ) -> std::result::Result<GpuStart, String> {
     let kind = target.kind;
     let budget = left(deadline, GPU_STEP);
@@ -626,8 +676,11 @@ fn gpu_server(
             return Err(format!("does not list the chosen {name} alone"));
         }
     }
-    let Some(gpu) = pick_device(&listing, kind) else {
-        return Err(format!("lists no {kind} device"));
+    let gpu = match selected {
+        Some(selected) => {
+            selected_vulkan_device(&listing, selected).map_err(|error| error.to_string())?
+        }
+        None => pick_device(&listing, kind).ok_or_else(|| format!("lists no {kind} device"))?,
     };
     let device = device_name(&listing, &gpu).unwrap_or_else(|| gpu.clone());
     let limits = Limits::gpu(deadline);
@@ -741,6 +794,7 @@ impl Probes for RealProbes {
         target: &Target,
         deadline: Instant,
     ) -> std::result::Result<GpuStart, String> {
+        let selected = crate::settings::Settings::load().vulkan_gpu();
         gpu_server(
             server.unwrap_or(&self.server),
             target,
@@ -748,6 +802,7 @@ impl Probes for RealProbes {
             thread_count(self.logical_cpus),
             &self.workdir,
             deadline,
+            selected.as_ref().filter(|_| target.kind == "Vulkan"),
         )
     }
 
@@ -1757,6 +1812,41 @@ mod tests {
     }
 
     #[test]
+    fn selects_saved_vulkan_gpu_after_device_reordering() {
+        let listing = "backend log\n  Vulkan0: AMD Radeon Vega 10 Graphics (2048 MiB)\n  Vulkan1: NVIDIA GeForce GTX 1650 (4096 MiB, 3000 MiB free)\n  CUDA0: NVIDIA GeForce GTX 1650 (4096 MiB)\n";
+        let devices = vulkan_devices(listing);
+        assert_eq!(devices.len(), 2);
+        let selected = VulkanDevice {
+            id: "Vulkan0".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        assert_eq!(
+            selected_vulkan_device(listing, &selected).unwrap(),
+            "Vulkan1"
+        );
+        assert!(selected_vulkan_device("Vulkan0: AMD Radeon Vega 10 Graphics", &selected).is_err());
+        assert!(vulkan_devices("Vulkanx: invalid\nVulkan0: \n").is_empty());
+    }
+
+    #[test]
+    fn identical_vulkan_gpu_names_use_the_saved_id() {
+        let listing = "Vulkan0: NVIDIA GeForce RTX 3090 (24000 MiB)\nVulkan1: NVIDIA GeForce RTX 3090 (24000 MiB)";
+        let selected = VulkanDevice {
+            id: "Vulkan1".into(),
+            name: "NVIDIA GeForce RTX 3090".into(),
+        };
+        assert_eq!(
+            selected_vulkan_device(listing, &selected).unwrap(),
+            "Vulkan1"
+        );
+        let missing = VulkanDevice {
+            id: "Vulkan2".into(),
+            ..selected
+        };
+        assert!(selected_vulkan_device(listing, &missing).is_err());
+    }
+
+    #[test]
     fn picks_the_listed_vulkan_device() {
         let listing = "load_backend: loaded Vulkan backend from ggml-vulkan.dll\n\
             Available devices:\n  Vulkan0: NVIDIA GeForce RTX 3090 (24322 MiB, 23554 MiB free)\n";
@@ -1834,6 +1924,58 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn saved_vulkan_gpu_is_passed_to_the_server() {
+        let root = std::env::temp_dir().join(format!("phonon-selected-gpu-{}", std::process::id()));
+        let server = fake_server(
+            &root,
+            "echo 'Vulkan0: AMD Radeon Vega 10 Graphics (2048 MiB)'; echo 'Vulkan1: NVIDIA GeForce GTX 1650 (4096 MiB)'",
+            "printf '%s\\n' \"$@\" > arguments; exit 1",
+        );
+        let target = Target {
+            kind: "Vulkan",
+            env: Vec::new(),
+            pinned: None,
+        };
+        let selected = VulkanDevice {
+            id: "Vulkan0".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        let result = gpu_server(
+            &server,
+            &target,
+            &root.join("model.gguf"),
+            1,
+            &root,
+            Instant::now() + Duration::from_secs(3),
+            Some(&selected),
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .contains("NVIDIA GeForce GTX 1650 did not start"));
+        let arguments = std::fs::read_to_string(root.join("arguments")).unwrap();
+        assert!(arguments.contains("--device\nVulkan1\n"), "{arguments}");
+        std::fs::remove_file(root.join("arguments")).unwrap();
+        let missing = VulkanDevice {
+            name: "missing GPU".into(),
+            ..selected
+        };
+        let result = gpu_server(
+            &server,
+            &target,
+            &root.join("model.gguf"),
+            1,
+            &root,
+            Instant::now() + Duration::from_secs(3),
+            Some(&missing),
+        );
+        assert!(result.err().unwrap().contains("missing GPU is unavailable"));
+        assert!(!root.join("arguments").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Every way a tuned CUDA server can fail at start ends in None (the caller
     /// goes on to the next build, Vulkan or the CPU) within the GPU deadline.
     #[cfg(unix)]
@@ -1865,7 +2007,15 @@ mod tests {
             let server = fake_server(&dir, listing, serve);
             let started = Instant::now();
             let deadline = started + Duration::from_secs(3);
-            let main = gpu_server(&server, &target, &dir.join("model.gguf"), 1, &dir, deadline);
+            let main = gpu_server(
+                &server,
+                &target,
+                &dir.join("model.gguf"),
+                1,
+                &dir,
+                deadline,
+                None,
+            );
             assert!(main.is_err(), "{name}");
             assert!(
                 started.elapsed() < Duration::from_secs(10),
@@ -1876,7 +2026,7 @@ mod tests {
         // no time left: nothing is started at all
         let server = fake_server(&root.join("late"), rtx3090, "exit 1");
         let started = Instant::now();
-        let late = gpu_server(&server, &target, &root.join("m"), 1, &root, started);
+        let late = gpu_server(&server, &target, &root.join("m"), 1, &root, started, None);
         assert_eq!(
             late.err().as_deref(),
             Some("no time left in the GPU budget")

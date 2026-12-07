@@ -42,6 +42,8 @@ pub const LAUNCH_AT_LOGIN: &str = "launch_at_login";
 /// Which compute paths correction may use: "auto" (the default: tuned CUDA,
 /// Vulkan, CPU), "cpu", "vulkan" or "cuda" (`polish::Compute`). Read at start.
 pub const COMPUTE: &str = "compute";
+/// Preferred Vulkan GPU for text correction, applied on the next start.
+pub const VULKAN_GPU: &str = "vulkan_gpu";
 
 /// The legacy one-setting files.
 pub const LEGACY_HOTKEY: &str = "hotkey.txt";
@@ -226,6 +228,13 @@ impl Settings {
             .unwrap_or(crate::polish::Compute::Auto)
     }
 
+    pub fn vulkan_gpu(&self) -> Option<crate::polish::VulkanDevice> {
+        let device: crate::polish::VulkanDevice =
+            serde_json::from_value(self.map.get(VULKAN_GPU)?.clone()).ok()?;
+        (device.id.strip_prefix("Vulkan")?.parse::<u32>().is_ok() && !device.name.trim().is_empty())
+            .then_some(device)
+    }
+
     /// The saved launch-at-login choice. The operating system's own state
     /// (`autostart::enabled`) is the truth; this records what the user picked.
     #[cfg(test)]
@@ -258,6 +267,13 @@ impl Settings {
 pub fn set_in(root: &Path, key: &str, value: Value) -> Result<()> {
     let mut map = read_map(root);
     map.insert(key.to_string(), value);
+    write_map(root, &map)
+}
+
+pub fn set_vulkan_gpu_in(root: &Path, device: &crate::polish::VulkanDevice) -> Result<()> {
+    let mut map = read_map(root);
+    map.insert(VULKAN_GPU.into(), serde_json::to_value(device)?);
+    map.insert(COMPUTE.into(), "vulkan".into());
     write_map(root, &map)
 }
 
@@ -506,6 +522,35 @@ mod tests {
             Some("Correction on the CPU")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vulkan_gpu_choice_survives_reload_and_preserves_other_settings() {
+        use crate::polish::{Compute, VulkanDevice};
+        let root = scratch("vulkan-gpu");
+        set_in(&root, LOCAL_HISTORY, true.into()).unwrap();
+        let settings = Settings::load_in(&root);
+        assert_eq!(settings.vulkan_gpu(), None);
+        assert_eq!(settings.compute(), Compute::Auto);
+        let device = VulkanDevice {
+            id: "Vulkan1".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        set_vulkan_gpu_in(&root, &device).unwrap();
+        let settings = Settings::load_in(&root);
+        assert_eq!(settings.vulkan_gpu(), Some(device));
+        assert_eq!(settings.compute(), Compute::Vulkan);
+        assert!(settings.local_history());
+        for invalid in [
+            serde_json::json!({"id": "CUDA0", "name": "GPU"}),
+            serde_json::json!({"id": "Vulkan0", "name": " "}),
+            serde_json::json!({"id": "Vulkanx", "name": "GPU"}),
+            serde_json::json!("Vulkan0"),
+        ] {
+            set_in(&root, VULKAN_GPU, invalid).unwrap();
+            assert_eq!(Settings::load_in(&root).vulkan_gpu(), None);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
