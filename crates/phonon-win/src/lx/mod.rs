@@ -1052,17 +1052,6 @@ fn stop_meeting(
         } else {
             "Transcribed".into()
         };
-        if !full_transcript.trim().is_empty() {
-            if let Ok(summary) = engine.summarize_meeting(&full_transcript) {
-                if !summary.trim().is_empty() {
-                    let _ = std::fs::write(
-                        active.dir.join("summary.md"),
-                        format!("{}\n", summary.trim()),
-                    );
-                    active.meta.status = "Summarized".into();
-                }
-            }
-        }
         let _ = meetings::save_meta(&active.dir, &active.meta);
         eprintln!(
             "phonon: meeting finished ({:.1} s, {})",
