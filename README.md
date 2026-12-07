@@ -87,6 +87,11 @@ the next dictation and is saved as `writing_mode.txt` in the data folder.
 next start: `auto` (the default: GPU when one is fast enough, else CPU), `cpu`, `vulkan` or `cuda`; a forced GPU
 that fails still ends on the CPU. `phonon-win.exe info` shows the setting and the path the last start took.
 
+On Windows and Linux, **Settings > Vulkan GPU for text correction** lists GPUs detected by the
+installed correction runtime. The dropdown shows the first detected GPU until you save a choice.
+Restart Phonon to apply changes. **Refresh** scans again without loading the model. If the selected
+GPU is unavailable or fails to start, correction falls back to the CPU.
+
 ```
 phonon-win.exe info      # what first run downloads, and what is installed
 phonon-win.exe fetch     # download and verify, then stop
