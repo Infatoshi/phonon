@@ -18,6 +18,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
     /// This appearance wrote a start wish (the user is on the way to Phonon): only the next appearance acts on it.
     private var wishedThisAppearance = false
     private var pongTimer: Timer?
+    private var lastPongAt = 0.0
     private var lastInsert: String?
     private var heightConstraint: NSLayoutConstraint?
     private var hostPid: Int32 = 0  // the app being typed in, from its audit token (bundle id is hidden on iOS 26.7)
@@ -93,19 +94,23 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
             model.status = "Settings > Phonon > Keyboards > Allow Full Access"
             return
         }
-        IPC.set(IPC.now(), IPC.keyboardSeen)
+        if IPC.double(IPC.keyboardSeen) == 0 {
+            IPC.set(IPC.now(), IPC.keyboardSeen)
+        }
         IPC.post(IPC.ping)
         pongTimer?.invalidate()
-        pongTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
-            guard let self, self.model.phase == .needsSession || self.model.phase == .needsAccess else { return }
+        pongTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
+            guard let self, !self.waiting,
+                  self.model.phase == .ready || self.model.phase == .needsSession || self.model.phase == .needsAccess
+            else { return }
             self.model.phase = .needsSession
             self.model.status = ""  // the bar shows no text here; VoiceOver's hint explains (KeyboardUI hint)
         }
-        if IPC.sessionAlive { gotPong() }
     }
 
     private func gotPong() {
         pongTimer?.invalidate()
+        lastPongAt = IPC.now()
         if pendingMic {
             pendingMic = false
             model.status = ""
@@ -144,7 +149,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         let now = IPC.now()
         if PendingStart.isStale(wantedAt: wanted, now: now) {
             IPC.set(0, IPC.startWish)
-        } else if PendingStart.shouldResume(wantedAt: wanted, now: now, alive: IPC.sessionAlive,
+        } else if PendingStart.shouldResume(wantedAt: wanted, now: now, alive: true,
                                             wroteThisAppearance: wishedThisAppearance), !waiting {
             IPC.set(0, IPC.startWish)
             model.latched = true
@@ -292,16 +297,15 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
     #endif
 
     func micDown() {
-        if IPC.sessionAlive {
+        if IPC.now() - lastPongAt < 2.5, IPC.sessionMarkedRunning {
             beginListening()
             return
         }
-        // the heartbeat can be stale even with the session up (e.g. right after a reinstall), so ask the app directly
-        // over a Darwin ping before bouncing to it; only open Phonon if nobody answers within 0.4 s
+        // Verify live with a <2 ms Darwin ping/pong (no 1 Hz background heartbeat writes needed).
         pendingMic = true
         IPC.post(IPC.ping)
         pongTimer?.invalidate()
-        pongTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+        pongTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
             guard let self, self.pendingMic else { return }
             self.pendingMic = false
             self.model.fadeOut()  // the app never answered: the lit bar fades out
@@ -382,7 +386,7 @@ final class KeyboardViewController: UIInputViewController, KeyboardHost {
         token = nil
         waiting = false
         model.latched = false
-        model.phase = IPC.sessionAlive ? .ready : .needsSession
+        model.phase = IPC.sessionMarkedRunning ? .ready : .needsSession
         var text = IPC.string(IPC.resultText) ?? ""
         // A newline (numbered steps, an email's greeting) reaches the host as a Return press. Where Return
         // submits (Send, Go, Search, Done...) it would send half the dictation, so those fields get one line.

@@ -123,6 +123,10 @@ enum IPC {
 
     static func now() -> Double { Date().timeIntervalSince1970 }
 
-    /// The app is alive if its heartbeat (every second while the session runs) is under 3 s old.
+    /// Non-zero when the app marked its mic session running (cleared to 0 on idle sleep, interruption, or stop).
+    /// Liveness is confirmed on demand via Darwin `ping` -> `pong` rather than a 1 Hz background write loop.
+    static var sessionMarkedRunning: Bool { double(heartbeat) > 0 }
+
+    /// Legacy freshness check kept for callers expecting a recent timestamp.
     static var sessionAlive: Bool { now() - double(heartbeat) < 3 }
 }

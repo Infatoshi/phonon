@@ -1288,6 +1288,24 @@ enum PillTint {
     }
 }
 
+/// Apps that embed Phonon's capsule inside their own window, so the bottom-center
+/// floating `PillPanel` stays hidden whenever one of them is frontmost (idle, Fn
+/// dictation, and `capture.sock` command captures).
+enum PillSuppressionPolicy {
+    static let suppressedBundleIDs: Set<String> = ["dev.lapis.rust"]
+    static let suppressedAppNames: Set<String> = ["lapis-rust.app"]
+
+    static func suppressesPill(bundleID: String?, bundleURL: URL?) -> Bool {
+        if let bundleID, suppressedBundleIDs.contains(bundleID) {
+            return true
+        }
+        if let name = bundleURL?.lastPathComponent, suppressedAppNames.contains(name) {
+            return true
+        }
+        return false
+    }
+}
+
 final class PillPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -2721,6 +2739,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var meetingMenuItem: NSMenuItem?
     private let capsuleHover = CapsuleHoverWatch()
     private var capsuleHoverArming: AnyCancellable?
+    private var frontmostAppObserver: NSObjectProtocol?
+    private var lastCaptureLevelSentAt: TimeInterval = 0
     private lazy var updates = UpdateController(store: appStore)
     private var updateMenuItem: NSMenuItem?
     /// The open capture.sock capture (CaptureSocket.swift): its text goes back to the
@@ -2943,9 +2963,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    self.capsuleHover.setArmed(self.state.offersStartButton)
+                    self.capsuleHover.setArmed(
+                        self.state.offersStartButton && !self.pillSuppressedForFrontmostApp)
                 }
             }
+        frontmostAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            Task { @MainActor [weak self] in
+                self?.syncPillVisibility(for: app)
+            }
+        }
         let livePanel = LiveTextPanel()
         let liveHost = NSHostingController(rootView: LiveTextView(state: liveText))
         liveHost.view.frame = NSRect(origin: .zero, size: LiveTextPanel.size)
@@ -3623,6 +3654,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.level = 0
         state.beat = .rest
         state.mode = .idle
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("idle")
+        }
         present()
     }
 
@@ -3631,6 +3665,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.level = 0
         state.ignite()  // key down: the light is on this frame, before the mic opens
         state.mode = .listening
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("listening")
+        }
         present()
     }
 
@@ -3639,12 +3676,44 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.startProcessing()  // key up: the light starts gathering now
         state.level = 0
         state.mode = .working
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("working")
+        }
         present()
+    }
+
+    private var pillSuppressedForFrontmostApp: Bool {
+        guard ProcessInfo.processInfo.environment["PHONON_UI_DEMO"] == nil else { return false }
+        let front = NSWorkspace.shared.frontmostApplication
+        return PillSuppressionPolicy.suppressesPill(
+            bundleID: front?.bundleIdentifier,
+            bundleURL: front?.bundleURL)
+    }
+
+    private func syncPillVisibility(for activatedApp: NSRunningApplication?) {
+        guard ProcessInfo.processInfo.environment["PHONON_UI_DEMO"] == nil else { return }
+        let app = activatedApp ?? NSWorkspace.shared.frontmostApplication
+        let suppressed = PillSuppressionPolicy.suppressesPill(
+            bundleID: app?.bundleIdentifier,
+            bundleURL: app?.bundleURL)
+        if suppressed {
+            panel?.orderOut(nil)
+            capsuleHover.setArmed(false)
+        } else {
+            present()
+        }
     }
 
     private func present() {
         guard let panel else { return }
         hideWork?.cancel()
+        if pillSuppressedForFrontmostApp {
+            if panel.isVisible {
+                panel.orderOut(nil)
+            }
+            capsuleHover.setArmed(false)
+            return
+        }
         // The frame is recomputed every time, not only on the first show. The
         // panel is never ordered out, so gating this on visibility left the
         // capsule stranded on whichever display it first appeared on. It now
@@ -3658,6 +3727,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             panel.alphaValue = 1
             panel.orderFrontRegardless()
         }
+        capsuleHover.setArmed(state.offersStartButton)
     }
 
     private func hidePill() {
@@ -3665,6 +3735,19 @@ final class AppController: NSObject, NSApplicationDelegate {
         hideLiveText()
         state.commandTint = false
         guard let panel else { return }
+        if pillSuppressedForFrontmostApp {
+            state.level = 0
+            state.beat = .rest
+            state.mode = .idle
+            if delivered == nil {
+                captureCoordinator?.broadcastDictationState("idle")
+            }
+            if panel.isVisible {
+                panel.orderOut(nil)
+            }
+            capsuleHover.setArmed(false)
+            return
+        }
         if !panel.isVisible {
             showIdle()
             return
@@ -3672,6 +3755,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.level = 0
         state.beat = .rest
         state.mode = .idle
+        if delivered == nil {
+            captureCoordinator?.broadcastDictationState("idle")
+        }
     }
 
     /// Whether an engine error ends the dictation in flight: only one that names it. An error with no id is about
@@ -3934,10 +4020,20 @@ final class AppController: NSObject, NSApplicationDelegate {
         state.commandTint = delivered?.pill == .command
         showListening()
         e2eTrace?.panelShownNs = DispatchTime.now().uptimeNanoseconds
+        lastCaptureLevelSentAt = 0
         recorder.onAmplitude = { [weak self] a in
             Task { @MainActor in
                 guard let self, self.isRecording else { return }
                 self.state.level = a
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastCaptureLevelSentAt >= 0.030 {
+                    self.lastCaptureLevelSentAt = now
+                    if let capture = self.delivered {
+                        self.captureCoordinator?.captureLevel(id: capture.captureID, level: a)
+                    } else {
+                        self.captureCoordinator?.broadcastDictationLevel(a)
+                    }
+                }
                 self.checkMicSilence()
                 let voice = self.voiceDetector.isVoice(a)
                 self.latchAutoStop.note(voice: voice, at: ProcessInfo.processInfo.systemUptime)
@@ -5284,6 +5380,10 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        if let frontmostAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
+            self.frontmostAppObserver = nil
+        }
         captureServer?.stop()
         ducker.restoreNow()
         engineRestartWork?.cancel()

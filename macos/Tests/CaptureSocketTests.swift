@@ -584,4 +584,90 @@ final class CaptureSocketServerTests: XCTestCase {
         XCTAssertEqual(try harness.readMessage(client)["code"] as? String, "line_too_long")
         XCTAssertTrue(harness.isClosed(client))
     }
+
+    func testStreamsLevelOnlyWhileRecordingAndClampsRange() throws {
+        let harness = try SocketHarness()
+        defer { harness.stop() }
+        let client = try harness.connect()
+        defer { close(client) }
+        try harness.sendLine(client, #"{"op":"hello","v":1,"client":"lapis.rs"}"#)
+        _ = try harness.readMessage(client)
+        try harness.sendLine(client, #"{"op":"capture.begin","id":"lvl1","sink":"deliver","pill":"command"}"#)
+        XCTAssertEqual(try harness.readMessage(client)["op"] as? String, "capture.started")
+
+        harness.coordinator.captureLevel(id: "lvl1", level: 0.4256)
+        let m1 = try harness.readMessage(client)
+        XCTAssertEqual(m1["op"] as? String, "level")
+        XCTAssertEqual(m1["id"] as? String, "lvl1")
+        XCTAssertEqual(m1["level"] as? Double ?? -1, 0.426, accuracy: 0.0001)
+
+        harness.coordinator.captureLevel(id: "lvl1", level: 2.5)
+        XCTAssertEqual(try harness.readMessage(client)["level"] as? Double ?? -1, 1.0, accuracy: 0.0001)
+
+        harness.coordinator.captureLevel(id: "lvl1", level: -0.3)
+        XCTAssertEqual(try harness.readMessage(client)["level"] as? Double ?? -1, 0.0, accuracy: 0.0001)
+
+        try harness.sendLine(client, #"{"op":"capture.end","id":"lvl1"}"#)
+        harness.spin(until: { harness.host.ended == ["lvl1"] })
+        harness.coordinator.captureLevel(id: "lvl1", level: 0.8)
+        harness.coordinator.captureFinished(
+            id: "lvl1",
+            CaptureFinal(text: "ok", raw: "ok", asrMs: 10, refineMs: 5, context: [:]))
+        XCTAssertEqual(try harness.readMessage(client)["op"] as? String, "final")
+    }
+
+    func testBroadcastsNativeDictationOnlyToSubscribedClientsAndLapisRs() throws {
+        let harness = try SocketHarness()
+        defer { harness.stop() }
+        let lapis = try harness.connect()
+        defer { close(lapis) }
+        let strict = try harness.connect()
+        defer { close(strict) }
+
+        try harness.sendLine(lapis, #"{"op":"hello","v":1,"client":"lapis.rs"}"#)
+        XCTAssertEqual(try harness.readMessage(lapis)["op"] as? String, "hello.ok")
+        try harness.sendLine(strict, #"{"op":"hello","v":1,"client":"studiod"}"#)
+        XCTAssertEqual(try harness.readMessage(strict)["op"] as? String, "hello.ok")
+
+        harness.coordinator.broadcastDictationState("idle")
+        harness.coordinator.broadcastDictationState("listening")
+        let s1 = try harness.readMessage(lapis)
+        XCTAssertEqual(s1["op"] as? String, "dictation.state")
+        XCTAssertEqual(s1["mode"] as? String, "listening")
+
+        harness.coordinator.broadcastDictationLevel(0.6424)
+        let lvl = try harness.readMessage(lapis)
+        XCTAssertEqual(lvl["op"] as? String, "level")
+        XCTAssertEqual(lvl["id"] as? String, "dictation")
+        XCTAssertEqual(lvl["level"] as? Double ?? -1, 0.642, accuracy: 0.0001)
+
+        harness.coordinator.broadcastDictationState("working")
+        XCTAssertEqual(try harness.readMessage(lapis)["mode"] as? String, "working")
+        harness.coordinator.broadcastDictationState("idle")
+        XCTAssertEqual(try harness.readMessage(lapis)["mode"] as? String, "idle")
+
+        // Strict client that did not opt in must not have received any unsolicited dictation frames
+        try harness.sendLine(strict, #"{"op":"capture.begin","id":"s1","sink":"deliver"}"#)
+        XCTAssertEqual(try harness.readMessage(strict)["op"] as? String, "capture.started")
+        try harness.sendLine(strict, #"{"op":"capture.cancel","id":"s1"}"#)
+        XCTAssertEqual(try harness.readMessage(strict)["op"] as? String, "cancelled")
+    }
+
+    func testPillSuppressionPolicyMatchesLapisRustOnly() {
+        XCTAssertTrue(
+            PillSuppressionPolicy.suppressesPill(
+                bundleID: "dev.lapis.rust", bundleURL: URL(fileURLWithPath: "/Applications/lapis-rust.app")))
+        XCTAssertTrue(
+            PillSuppressionPolicy.suppressesPill(bundleID: "dev.lapis.rust", bundleURL: nil))
+        XCTAssertTrue(
+            PillSuppressionPolicy.suppressesPill(
+                bundleID: nil, bundleURL: URL(fileURLWithPath: "/Applications/lapis-rust.app")))
+        XCTAssertFalse(
+            PillSuppressionPolicy.suppressesPill(
+                bundleID: "dev.lapis.desktop", bundleURL: URL(fileURLWithPath: "/Applications/Lapis.app")))
+        XCTAssertFalse(
+            PillSuppressionPolicy.suppressesPill(
+                bundleID: "com.apple.Safari", bundleURL: URL(fileURLWithPath: "/Applications/Safari.app")))
+        XCTAssertFalse(PillSuppressionPolicy.suppressesPill(bundleID: nil, bundleURL: nil))
+    }
 }

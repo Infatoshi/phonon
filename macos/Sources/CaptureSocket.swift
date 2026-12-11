@@ -12,8 +12,10 @@ import Security
 //   client: {"op":"hello","v":1,"client":"…"}
 //           {"op":"capture.begin","id":"c1","sink":"deliver","pill":"command","context":["app","window","selection","url"]}
 //           {"op":"capture.end","id":"c1"}   {"op":"capture.cancel","id":"c1"}
-//   phonon: {"op":"hello.ok","v":1,"phonon":"1.0.3"}
+//   phonon: {"op":"hello.ok","v":1,"phonon":"1.6.0"}
 //           {"op":"capture.started","id":"c1","mic_ms":38}
+//           {"op":"level","id":"c1","level":0.42}
+//           {"op":"dictation.state","mode":"listening"}
 //           {"op":"partial","id":"c1","seq":1,"text":"turn the volume"}
 //           {"op":"final","id":"c1","text":"…","raw":"…","asr_ms":61,"refine_ms":40,"context":{…}}
 //           {"op":"cancelled","id":"c1"}   {"op":"error","id":"c1","code":"busy"}
@@ -43,7 +45,7 @@ struct CaptureBegin: Equatable {
 }
 
 enum CaptureRequest: Equatable {
-    case hello(version: Int?, client: String)
+    case hello(version: Int?, client: String, events: Set<String> = [])
     case begin(CaptureBegin, sink: String)
     case end(id: String)
     case cancel(id: String)
@@ -80,8 +82,12 @@ enum CaptureProtocol {
         }
         switch op {
         case "hello":
+            let events = Set((json["events"] as? [String]) ?? [])
             return .success(
-                .hello(version: json["v"] as? Int, client: json["client"] as? String ?? ""))
+                .hello(
+                    version: json["v"] as? Int,
+                    client: json["client"] as? String ?? "",
+                    events: events))
         case "capture.begin", "capture.end", "capture.cancel":
             guard let id, !id.isEmpty else {
                 return .failure(ParseError(code: "bad_request", id: nil))
@@ -130,6 +136,16 @@ enum CaptureProtocol {
 
     static func started(id: String, micMs: Int) -> [String: Any] {
         ["op": "capture.started", "id": id, "mic_ms": micMs]
+    }
+
+    static func level(id: String, level: Double) -> [String: Any] {
+        let clamped = min(max(level.isFinite ? level : 0, 0), 1)
+        let rounded = (clamped * 1000).rounded() / 1000
+        return ["op": "level", "id": id, "level": rounded]
+    }
+
+    static func dictationState(mode: String) -> [String: Any] {
+        ["op": "dictation.state", "mode": mode]
     }
 
     static func partial(id: String, seq: Int, text: String) -> [String: Any] {
@@ -226,7 +242,9 @@ final class CaptureCoordinator {
     /// Sends one message to one client (the socket server's `send`).
     var send: (ClientID, [String: Any]) -> Void
     private var greeted: Set<ClientID> = []
+    private var dictationSubscribers: Set<ClientID> = []
     private(set) var active: Active?
+    private var lastBroadcastDictationMode = "idle"
 
     init(host: CaptureHost?, send: @escaping (ClientID, [String: Any]) -> Void) {
         self.host = host
@@ -246,14 +264,22 @@ final class CaptureCoordinator {
 
     func handle(_ request: CaptureRequest, from client: ClientID) {
         switch request {
-        case .hello(let version, let name):
+        case .hello(let version, let name, let events):
             guard version == CaptureProtocol.version else {
                 send(client, CaptureProtocol.error(id: nil, code: "version"))
                 return
             }
             greeted.insert(client)
+            if events.contains("dictation") || name == "lapis.rs" {
+                dictationSubscribers.insert(client)
+            } else {
+                dictationSubscribers.remove(client)
+            }
             NSLog("phonon capture: hello from client \(client) (\(name.isEmpty ? "unnamed" : name))")
             send(client, CaptureProtocol.helloOK(phonon: host?.phononVersion ?? "dev"))
+            if active == nil, dictationSubscribers.contains(client), lastBroadcastDictationMode != "idle" {
+                send(client, CaptureProtocol.dictationState(mode: lastBroadcastDictationMode))
+            }
         case .begin(let begin, let sink):
             guard greeted.contains(client) else {
                 send(client, CaptureProtocol.error(id: begin.id, code: "hello_required"))
@@ -304,12 +330,41 @@ final class CaptureCoordinator {
     /// A client hung up: its open capture is cancelled, never finished.
     func clientDisconnected(_ client: ClientID) {
         greeted.remove(client)
+        dictationSubscribers.remove(client)
         guard let current = active, current.client == client else { return }
         active = nil
         host?.cancelDeliveredCapture(id: current.id)
     }
 
     // From the host.
+
+    func captureLevel(id: String, level: Double) {
+        guard let current = active, current.id == id, current.phase == .recording else { return }
+        send(current.client, CaptureProtocol.level(id: id, level: level))
+    }
+
+    /// Broadcasts native Fn dictation mic RMS energy to opted-in clients (or `lapis.rs`)
+    /// while no delivered socket capture is active.
+    func broadcastDictationLevel(_ level: Double) {
+        guard active == nil, !dictationSubscribers.isEmpty else { return }
+        let message = CaptureProtocol.level(id: "dictation", level: level)
+        for client in dictationSubscribers.sorted() {
+            send(client, message)
+        }
+    }
+
+    /// Broadcasts native Fn dictation state transitions ("listening" | "working" | "idle")
+    /// to opted-in clients (or `lapis.rs`) while no delivered socket capture is active.
+    func broadcastDictationState(_ mode: String) {
+        guard active == nil else { return }
+        guard mode != lastBroadcastDictationMode else { return }
+        lastBroadcastDictationMode = mode
+        guard !dictationSubscribers.isEmpty else { return }
+        let message = CaptureProtocol.dictationState(mode: mode)
+        for client in dictationSubscribers.sorted() {
+            send(client, message)
+        }
+    }
 
     func capturePartial(id: String, text: String) {
         guard var current = active, current.id == id, !text.isEmpty else { return }
