@@ -174,15 +174,11 @@ fn is_safe_vocab_alias(alias: &str, canonical: &str) -> bool {
         return !is_ordinary_english(trimmed);
     }
     let all_ordinary = alias_words.iter().all(|w| is_ordinary_english(w));
-    if all_ordinary
+    !(all_ordinary
         && alias_words.len() == 2
         && alias_words
             .iter()
-            .any(|w| is_collision_prone_function_word(w))
-    {
-        return false;
-    }
-    true
+            .any(|w| is_collision_prone_function_word(w)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
