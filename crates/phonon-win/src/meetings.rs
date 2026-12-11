@@ -62,6 +62,7 @@ pub fn dir_in(root: &Path) -> PathBuf {
     root.join(DIR)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn create_folder_in(root: &Path, now_ms: u64, title: &str) -> Result<MeetingMeta> {
     let id = format!("meeting-{now_ms}");
     let dir = dir_in(root).join(&id);
@@ -77,6 +78,7 @@ pub fn create_folder_in(root: &Path, now_ms: u64, title: &str) -> Result<Meeting
     Ok(meta)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn save_meta(dir: &Path, meta: &MeetingMeta) -> Result<()> {
     let path = dir.join("meta.json");
     let json = serde_json::to_string_pretty(meta)?;
@@ -128,6 +130,7 @@ pub fn delete_in(root: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn write_status_in(root: &Path, status: &MeetingStatus) {
     let _ = fs::create_dir_all(root);
     if let Ok(json) = serde_json::to_string_pretty(status) {
@@ -154,6 +157,7 @@ pub fn send_command_in(root: &Path, cmd: &MeetingCommand) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn take_command_in(root: &Path) -> Option<MeetingCommand> {
     let path = root.join(CMD_FILE);
     if !path.is_file() {

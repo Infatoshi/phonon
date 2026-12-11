@@ -105,6 +105,7 @@ impl BackgroundAudio {
     }
 
     /// Gain drop in dB while dictating (`None` = untouched, `-inf` = mute).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn drop_db(self) -> Option<f64> {
         match self {
             Self::Off => None,

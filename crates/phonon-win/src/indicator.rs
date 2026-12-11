@@ -95,6 +95,7 @@ pub struct Look {
 }
 
 impl Look {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub const fn rest() -> Self {
         Self {
             half_width: WIDE_WIDTH,

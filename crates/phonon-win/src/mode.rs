@@ -259,6 +259,7 @@ pub fn current() -> &'static str {
 }
 
 /// The currently focused `(app_name, window_title)` on this desktop session.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn current_focused_app() -> (Option<String>, Option<String>) {
     focused_app()
 }
