@@ -2982,6 +2982,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         liveHost.view.frame = NSRect(origin: .zero, size: LiveTextPanel.size)
         livePanel.contentView = liveHost.view
         liveTextPanel = livePanel
+        // Ordered in once and left there, like the capsule: a panel ordered in again per
+        // dictation did not show over another app's full-screen Space. With no words the
+        // view draws nothing and the panel ignores the mouse.
+        livePanel.setFrame(
+            LiveTextPanel.frame(screen: PillPanel.screenFrame()), display: false)
+        livePanel.orderFrontRegardless()
     }
 
     /// A draft of the open dictation: shown through the same final check as the paste. It
@@ -3031,8 +3037,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func hideLiveText() {
         liveTrace.finish()
-        liveText.reset()
-        liveTextPanel?.orderOut(nil)
+        liveText.reset()  // empties the card; the panel stays ordered in
     }
 
     private func setupModelStartupWindow() {
