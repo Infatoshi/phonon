@@ -747,7 +747,7 @@ impl App {
             show_idle_capsule: true,
             live_text: false,
             sound_feedback: false,
-            target_snap: true,
+            target_snap: false,
             background_audio: BackgroundAudio::Lower,
             meeting_mode: MeetingMode::Rules,
             meeting_rules: BTreeMap::new(),

@@ -250,11 +250,6 @@ password managers are always private.
   listening and breathes while the text is corrected.
 - Hold Globe (fn) to talk and release to type into the frontmost app.
 - Or tap Globe once to keep recording; tap again to stop and type.
-- Desktop target snap (`TargetSnap` on macOS, Windows and Linux): if you click an
-  editable text box and focus shifts to non-input chrome in the same window or
-  browser tab before pasting, Phonon highlights the remembered box with a
-  circling comet/bead ring and restores focus there on paste (never tracking
-  password or secure fields).
 
 Globe (fn) is the default shortcut. Settings can switch the hold key to Right
 Option (⌥), and either hold key can be paired with a Control-Space toggle.
@@ -292,7 +287,7 @@ crates/phonon-profile/ Metal dispatch, model phase, and key-to-insertion profile
 crates/phonon-core/    pipeline coordination and engine events
 crates/phonon-cli/     the phonon command: app launcher, doctor, bench, data tools
 crates/phonon-hotkey/  hold-to-talk and tap-to-toggle, shared by macOS and Windows
-crates/phonon-win/     Windows and Linux tray app, keyboard hooks, capture, TargetSnap ring, insertion
+crates/phonon-win/     Windows and Linux tray app, keyboard hooks, capture, insertion
 crates/phonon-mine/    source-identifier extraction for vocabulary mining
 macos/                 SwiftPM macOS app: Home, History, Dictionary, Settings, capsule
 ios/                   iOS app and keyboard extension (`sh.phonon.ios`)

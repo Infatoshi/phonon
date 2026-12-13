@@ -288,9 +288,9 @@ impl Settings {
         self.get_bool(SOUND_FEEDBACK).unwrap_or(false)
     }
 
-    /// Snap focus back to the remembered text field when scrolling in a browser view.
+    /// Snap focus back to the remembered text field when scrolling in a browser view (off by default).
     pub fn target_snap(&self) -> bool {
-        self.get_bool(TARGET_SNAP).unwrap_or(true)
+        self.get_bool(TARGET_SNAP).unwrap_or(false)
     }
 
     /// What other audio does while the dictation key is held; `Lower` (-15 dB) by default matching macOS.

@@ -2711,20 +2711,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var dictationTargetTask: Task<Void, Never>?
     /// The text around the cursor at key-down (setting `textbox_context`).
     private var dictationTextbox: TextboxContext?
-    /// Remembers the last active textbox so clicking onto a non-editable browser
-    /// auto-snaps and draws an orbiting ember ring around the destination box.
-    private lazy var targetSnap: TargetSnapController = {
-        let controller = TargetSnapController { [weak self] bundleID, host in
-            ContextPolicy.isDenied(
-                bundleID: bundleID, host: host,
-                denylist: self?.appStore.settings.screenContextDenylist ?? [])
-        }
-        controller.isDictating = { [weak self] in
-            guard let self else { return false }
-            return self.isRecording || self.processing
-        }
-        return controller
-    }()
     private lazy var competitors = CompetitorCoordinator(store: appStore)
     /// True while edit learning watches a field; read on the event-tap thread.
     nonisolated private let editKeyWatch = OSAllocatedUnfairLock(initialState: false)
@@ -2908,7 +2894,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         appStore.onShowUpdate = { [weak self] in self?.updates.showAvailable() }
         appStore.onCheckForUpdates = { [weak self] in self?.updates.check(manual: true) }
         updates.start()
-        targetSnap.startObserving()
     }
 
     /// The dictation-start scan defers its prompt; show it once the pipeline is
@@ -3431,7 +3416,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                 if text.isEmpty {
                     // Empty ASR — don't hang the loader forever.
                     NSLog("phonon: empty ASR for \(pid)")
-                    targetSnap.cancelActivePassSnap()
                     clearScreenTerms()
                     processing = false
                     finishRecordingRetention()
@@ -3485,20 +3469,13 @@ final class AppController: NSObject, NSApplicationDelegate {
                     // The field as read while the correction ran (never in a
                     // private app or site), so the dictation can be told apart
                     // from the text around it after the paste.
-                    let snapPrep =
-                        audioFixture.noPaste
-                        ? (targetApp: nil, textbox: nil, editSnapshot: nil, snappedRectAX: nil)
-                        : targetSnap.prepareForPaste()
-                    let editSnapshot =
-                        snapPrep.editSnapshot
-                        ?? id.flatMap { editLearning.takeSnapshot(passID: $0) }
+                    let editSnapshot = id.flatMap { editLearning.takeSnapshot(passID: $0) }
                     var insertionSucceeded = false
-                    let effectiveInsertionTarget = snapPrep.targetApp ?? insertionTarget
+                    let effectiveInsertionTarget = insertionTarget
                     let target =
                         effectiveInsertionTarget ?? NSWorkspace.shared.frontmostApplication
                     let activeTextbox =
-                        snapPrep.textbox
-                        ?? (appStore.settings.textboxContext ? dictationTextbox : nil)
+                        appStore.settings.textboxContext ? dictationTextbox : nil
                     let knownProperNouns = appStore.dictionaryEntries.map {
                         $0.replacement ?? $0.phrase
                     }
@@ -3532,7 +3509,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                             NSLog("phonon no-paste write failed: \(error.localizedDescription)")
                         }
                     } else if let target,
-                        snapPrep.targetApp == nil,
                         TextboxAccess.pasteHasNoTarget(
                             pid: target.processIdentifier, bundleID: target.bundleIdentifier)
                     {
@@ -3558,7 +3534,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                             }
                         }
                     }
-                    targetSnap.didFinishPaste(succeeded: insertionSucceeded)
                     e2eTrace?.insertionCompletedNs = DispatchTime.now().uptimeNanoseconds
                     // Live text ends on the pasted text itself, so a last-second revision
                     // ("scratch that") shows as the paste lands and a pending tail resolves
@@ -3599,7 +3574,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                         !insertionSucceeded && state.streamingPreviewEnabled
                             ? max(0.55, BarStages.fadeOutSeconds) : BarStages.fadeOutSeconds)
                 } else {
-                    targetSnap.cancelActivePassSnap()
                     state.fadeOut()  // an empty result: the core fades
                     hideAfter(BarStages.fadeOutSeconds)
                 }
@@ -3941,13 +3915,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         clearScreenTerms()  // nothing from the previous dictation carries over
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        if delivered == nil,
-            let snapped = targetSnap.resolveForDictationStart(),
-            let snappedApp = NSRunningApplication(processIdentifier: snapped.remembered.pid),
-            !snappedApp.isTerminated
-        {
-            insertionTarget = snappedApp
-        } else if let frontmost = NSWorkspace.shared.frontmostApplication,
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
             frontmost.processIdentifier != ownPID
         {
             insertionTarget = frontmost
@@ -4433,23 +4401,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.engine.send(["cmd": "stream_app", "id": pass, "app": target.enginePayload])
             }
             self.dictationTextbox = field.textbox
-            if field.textbox == nil, readTextbox, let snapped = self.targetSnap.snappedTargetForActivePass,
-                let value = snapped.snapshot.value, let selection = snapped.snapshot.selection
-            {
-                self.dictationTextbox = TextboxContext.around(value: value, selection: selection)
-                    .sanitized(bundleID: snapped.remembered.bundleID)
-            }
             if let snapshot = field.editSnapshot {
                 self.editLearning.store(snapshot, passID: pass)
-            } else if watchEdits, let snapped = self.targetSnap.snappedTargetForActivePass,
-                let value = snapped.snapshot.value
-            {
-                self.editLearning.store(
-                    PrePasteSnapshot(
-                        element: snapped.element, pid: snapped.remembered.pid, value: value,
-                        selection: snapped.snapshot.selection
-                            ?? NSRange(location: (value as NSString).length, length: 0)),
-                    passID: pass)
             } else {
                 self.editLearning.store(nil, passID: pass)
             }
