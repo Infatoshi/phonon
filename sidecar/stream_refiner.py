@@ -81,6 +81,15 @@ class ConvHistoryCache:
         self.offset -= n
         return n
 
+    def compact(self, min_cap: int = 256) -> None:
+        """Release excess capacity above the live prefix when idle."""
+        if self.hist is None:
+            return
+        keep = self.n_keep + self.offset
+        target = max(min_cap, keep + 64)
+        if self.hist.shape[1] > target:
+            self.hist = mx.array(self.hist[:, :target, :])
+
     @property
     def state(self):
         return [] if self.hist is None else [self.hist]
@@ -135,6 +144,27 @@ class Engine(RollbackDecoder):
         drop = len(self.tokens) - n_keep
         for c in self.caches:
             c.trim(drop)
+
+    def trim_idle(self) -> None:
+        """Shrink ConvHistoryCache and KVCache backing arrays down to the retained prefix."""
+        eval_arrays = []
+        for c in self.caches:
+            if isinstance(c, ConvHistoryCache):
+                c.compact()
+                if c.hist is not None:
+                    eval_arrays.append(c.hist)
+            else:
+                keys = getattr(c, "keys", None)
+                values = getattr(c, "values", None)
+                off = int(getattr(c, "offset", 0))
+                if keys is not None and values is not None and keys.shape[2] > max(256, off + 64):
+                    c.keys = mx.array(keys[:, :, :off, :]) if off > 0 else None
+                    c.values = mx.array(values[:, :, :off, :]) if off > 0 else None
+                    if c.keys is not None:
+                        eval_arrays.append(c.keys)
+                        eval_arrays.append(c.values)
+        if eval_arrays:
+            mx.eval(eval_arrays)
 
     def _logits(self, toks: list[int]) -> mx.array:
         """Forward toks after the cache (prefill_step tokens per model call); logits (len, V)."""

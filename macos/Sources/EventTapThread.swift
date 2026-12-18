@@ -54,6 +54,8 @@ final class EventTapThread: @unchecked Sendable {
         runLoop = loop
         condition.broadcast()
         condition.unlock()
-        while true { CFRunLoopRun() }
+        while true {
+            autoreleasepool { CFRunLoopRun() }
+        }
     }
 }

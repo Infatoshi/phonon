@@ -7,6 +7,7 @@
 #include <Accelerate/Accelerate.h>
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -103,20 +104,65 @@ static float bf16_round(float x) {  // round to nearest even bf16 (the MLX model
     return x;
 }
 
+// Try to map an existing 256-byte-aligned FP16 weight cache (<path>.fp16.bin + .idx) so weights stay clean
+// file-backed pages instead of 1.24 GB of dirty anonymous RAM. Returns true only when size/mtime match.
+static bool try_load_fp16_cache(const char * path, const struct stat & sst, id<MTLDevice> dev,
+                                __strong id<MTLBuffer> & wbuf, std::map<std::string, uint32_t> & woff, size_t & wsize) {
+    const std::string cbin = std::string(path) + ".fp16.bin";
+    const std::string cidx = std::string(path) + ".fp16.idx";
+    std::ifstream idx(cidx);
+    if (!idx.good()) return false;
+    std::string tag;
+    long long src_size = -1, src_mtime = -1;
+    size_t cached_wsize = 0;
+    if (!(idx >> tag >> src_size >> src_mtime >> cached_wsize) || tag != "#pa-fp16-v1") return false;
+    if (src_size != (long long) sst.st_size || src_mtime != (long long) sst.st_mtime || cached_wsize == 0) return false;
+    std::map<std::string, uint32_t> tmp_woff;
+    std::string name;
+    uint32_t off = 0;
+    while (idx >> name >> off) tmp_woff[name] = off;
+    if (tmp_woff.empty()) return false;
+    const int bfd = open(cbin.c_str(), O_RDONLY);
+    if (bfd < 0) return false;
+    struct stat bst;
+    const size_t page = getpagesize();
+    const size_t wmap = (cached_wsize + page - 1) / page * page;
+    if (fstat(bfd, &bst) != 0 || ((size_t) bst.st_size != cached_wsize && (size_t) bst.st_size != wmap)) { close(bfd); return false; }
+    void * ptr = mmap(nullptr, wmap, PROT_READ, MAP_SHARED, bfd, 0);
+    close(bfd);
+    if (ptr == MAP_FAILED) return false;
+    id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:ptr length:wmap options:MTLResourceStorageModeShared deallocator:nil];
+    if (!buf) { munmap(ptr, wmap); return false; }
+    wbuf = buf;
+    woff = std::move(tmp_woff);
+    wsize = cached_wsize;
+    return true;
+}
+
 // model.safetensors -> one shared fp16 buffer: names -> half offsets (256-byte aligned tensors; each layer's
 // linear_q, linear_k, linear_v back to back, as the fused q / k / v projection reads them). F32 (rounded to bf16
-// first, the app's MLX dtype), BF16 and F16 sources.
+// first, the app's MLX dtype), BF16 and F16 sources. Cached on disk as <path>.fp16.bin/.idx so weights map clean.
 static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<MTLBuffer> & wbuf, std::map<std::string, uint32_t> & woff,
                              size_t & wsize) {
     const int fd = open(path, O_RDONLY);
     if (fd < 0) { fprintf(stderr, "cannot open %s\n", path); return false; }
-    const size_t fsize = (size_t) lseek(fd, 0, SEEK_END);
+    struct stat sst;
+    if (fstat(fd, &sst) != 0) { close(fd); fprintf(stderr, "cannot stat %s\n", path); return false; }
+    if (try_load_fp16_cache(path, sst, dev, wbuf, woff, wsize)) { close(fd); return true; }
+#ifdef F_NOCACHE
+    fcntl(fd, F_NOCACHE, 1);
+#endif
+    const size_t fsize = (size_t) sst.st_size;
     const uint8_t * map = (const uint8_t *) mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
-    if (map == MAP_FAILED || fsize < 8) { fprintf(stderr, "cannot map %s\n", path); return false; }
+    if (map == MAP_FAILED || fsize < 8) {
+        if (map != MAP_FAILED) munmap((void *) map, fsize);
+        fprintf(stderr, "cannot map %s\n", path);
+        return false;
+    }
     uint64_t hlen;
     memcpy(&hlen, map, 8);
-    if (hlen + 8 > fsize) { fprintf(stderr, "%s: bad header\n", path); return false; }
+    if (hlen + 8 > fsize) { munmap((void *) map, fsize); fprintf(stderr, "%s: bad header\n", path); return false; }
     const std::string h((const char *) map + 8, hlen);
     const uint8_t * data = map + 8 + hlen;
     struct T { std::string name; int type; size_t a, b; };  // type 0 F32, 1 BF16, 2 F16
@@ -138,7 +184,7 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
         T t;
         t.name = name;
         t.type = dtype == "F32" ? 0 : dtype == "BF16" ? 1 : dtype == "F16" ? 2 : -1;
-        if (t.type < 0) { fprintf(stderr, "%s: tensor %s has dtype %s\n", path, name.c_str(), dtype.c_str()); return false; }
+        if (t.type < 0) { munmap((void *) map, fsize); fprintf(stderr, "%s: tensor %s has dtype %s\n", path, name.c_str(), dtype.c_str()); return false; }
         const size_t lbh = ob + lb;  // the '[' of data_offsets, in the whole header
         t.a = strtoull(h.c_str() + lbh + 1, nullptr, 10);
         t.b = strtoull(h.c_str() + h.find(',', lbh) + 1, nullptr, 10);
@@ -172,38 +218,86 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
         off += (n * 2 + 255) / 256 * 128;  // halves, 256-byte aligned (q / k / v sizes are multiples of 256 bytes)
     }
     wsize = off * 2;
-    wbuf = [dev newBufferWithLength:wsize options:MTLResourceStorageModeShared];
-    if (!wbuf) { fprintf(stderr, "cannot allocate %zu bytes for the weights\n", wsize); return false; }
-    _Float16 * out = (_Float16 *) wbuf.contents;
-    dispatch_apply(ts.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-        const T & t = ts[i];
-        const uint8_t * src = data + t.a;
-        _Float16 * o = out + dst[i];
-        if (t.type == 0) {
-            const size_t n = (t.b - t.a) / 4;
-            for (size_t j = 0; j < n; ++j) {
-                uint32_t u;
-                memcpy(&u, src + 4 * j, 4);
-                u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;  // nearest-even bf16
-                float f;
-                memcpy(&f, &u, 4);
-                o[j] = (_Float16) f;
+    const T * tsp = ts.data();
+    const size_t * dstp = dst.data();
+    const size_t nts = ts.size();
+    auto convert_into = [=](_Float16 * out) {
+        dispatch_apply(nts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            const T & t = tsp[i];
+            const uint8_t * src = data + t.a;
+            _Float16 * o = out + dstp[i];
+            if (t.type == 0) {
+                const size_t n = (t.b - t.a) / 4;
+                for (size_t j = 0; j < n; ++j) {
+                    uint32_t u;
+                    memcpy(&u, src + 4 * j, 4);
+                    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;  // nearest-even bf16
+                    float f;
+                    memcpy(&f, &u, 4);
+                    o[j] = (_Float16) f;
+                }
+            } else if (t.type == 1) {
+                const size_t n = (t.b - t.a) / 2;
+                for (size_t j = 0; j < n; ++j) {
+                    uint16_t b;
+                    memcpy(&b, src + 2 * j, 2);
+                    const uint32_t u = (uint32_t) b << 16;
+                    float f;
+                    memcpy(&f, &u, 4);
+                    o[j] = (_Float16) f;
+                }
+            } else {
+                memcpy(o, src, t.b - t.a);
             }
-        } else if (t.type == 1) {
-            const size_t n = (t.b - t.a) / 2;
-            for (size_t j = 0; j < n; ++j) {
-                uint16_t b;
-                memcpy(&b, src + 2 * j, 2);
-                const uint32_t u = (uint32_t) b << 16;
-                float f;
-                memcpy(&f, &u, 4);
-                o[j] = (_Float16) f;
+        });
+    };
+    // Prefer writing a reusable clean-mapped FP16 cache next to model.safetensors.
+    bool mapped_cache = false;
+    const std::string cbin = std::string(path) + ".fp16.bin";
+    const std::string cidx = std::string(path) + ".fp16.idx";
+    const std::string pids = std::to_string((long) getpid());
+    const std::string tbin = cbin + ".tmp." + pids;
+    const std::string tidx = cidx + ".tmp." + pids;
+    const int tfd = open(tbin.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (tfd >= 0) {
+        const size_t page = getpagesize();
+        const size_t wmap = (wsize + page - 1) / page * page;
+        if (ftruncate(tfd, (off_t) wmap) == 0) {
+            void * wout = mmap(nullptr, wmap, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
+            if (wout != MAP_FAILED) {
+                convert_into((_Float16 *) wout);
+                const bool synced = msync(wout, wmap, MS_SYNC) == 0;
+                munmap(wout, wmap);
+                close(tfd);
+                FILE * fidx = synced ? fopen(tidx.c_str(), "w") : nullptr;
+                if (fidx) {
+                    fprintf(fidx, "#pa-fp16-v1 %lld %lld %zu\n", (long long) sst.st_size, (long long) sst.st_mtime, wsize);
+                    for (size_t i = 0; i < ts.size(); ++i) fprintf(fidx, "%s %u\n", ts[i].name.c_str(), (uint32_t) dst[i]);
+                    const bool ok_idx = fclose(fidx) == 0;
+                    if (ok_idx && rename(tbin.c_str(), cbin.c_str()) == 0 && rename(tidx.c_str(), cidx.c_str()) == 0) {
+                        mapped_cache = try_load_fp16_cache(path, sst, dev, wbuf, woff, wsize);
+                    }
+                }
+            } else {
+                close(tfd);
             }
         } else {
-            memcpy(o, src, t.b - t.a);
+            close(tfd);
         }
-    });
-    for (size_t i = 0; i < ts.size(); ++i) woff[ts[i].name] = (uint32_t) dst[i];
+        if (!mapped_cache) { unlink(tbin.c_str()); unlink(tidx.c_str()); }
+    }
+    if (!mapped_cache) {
+        wbuf = [dev newBufferWithLength:wsize options:MTLResourceStorageModeShared];
+        if (!wbuf) {
+            madvise((void *) map, fsize, MADV_DONTNEED);
+            munmap((void *) map, fsize);
+            fprintf(stderr, "cannot allocate %zu bytes for the weights\n", wsize);
+            return false;
+        }
+        convert_into((_Float16 *) wbuf.contents);
+        for (size_t i = 0; i < ts.size(); ++i) woff[ts[i].name] = (uint32_t) dst[i];
+    }
+    madvise((void *) map, fsize, MADV_DONTNEED);
     munmap((void *) map, fsize);
     return true;
 }
@@ -255,6 +349,13 @@ struct Rescorer {
         xtab.assign((size_t) BLANK * G4, 0.f);
         xhave.assign(BLANK, 0);
         ready = true;
+    }
+    void release() {
+        auto drop = [](auto & v) { v.clear(); v.shrink_to_fit(); };
+        drop(wx0); drop(wh0); drop(b0); drop(wx1); drop(wh1); drop(b1);
+        drop(pw); drop(pb); drop(jw); drop(jb); drop(xtab); drop(xhave);
+        drop(ctoks); drop(cst);
+        ready = false;
     }
     const float * xrow(uint32_t tok) {
         float * r = xtab.data() + (size_t) tok * G4;
@@ -342,6 +443,10 @@ struct Rescorer {
                 cst.resize((i + 2) * SD);
                 step_batch(1, cst.data() + i * SD, prefix + i, cst.data() + (i + 1) * SD);
                 ctoks.push_back(prefix[i]);
+            }
+            if (cst.capacity() > 4 * cst.size() && cst.capacity() > (size_t) 512 * SD) {
+                cst.shrink_to_fit();
+                ctoks.shrink_to_fit();
             }
         }
         memcpy(out, cst.data() + (size_t) n * SD, SD * 4);
@@ -687,31 +792,14 @@ int main(int argc, char ** argv) {
         const uint32_t F1 = F0 / 2, F2 = F1 / 2, F3 = F2 / 2, C = 256, D = 1024, H = 8, FF = 4096;
         auto pad32 = [](uint32_t n) { return (n + 31) / 32 * 32; };
 
-        // arena (floats)
-        uint32_t o = 0;
-        auto take = [&](size_t n) { const uint32_t r = o; o += (uint32_t) ((n + 63) / 64 * 64); return r; };
-        const uint32_t aMel = take((size_t) cTmb * F0), aS1 = take((size_t) pad32(cT1 * F1) * C), aS2 = take((size_t) pad32(cT2 * F2) * C),
-                       aS2p = take((size_t) pad32(cT2 * F2) * C), aS3 = take((size_t) pad32(cT3 * F3) * C),
-                       aS3p = take((size_t) pad32(cT3 * F3) * C), aFlat = take((size_t) pad32(cT) * C * F3);
-        // rel-pos table for positions Tp-1 .. -(Tp-1), Tp = the capacity T: exact for any window T <= Tp
-        const uint32_t Tp = cT, PT = 2 * Tp - 1;
-        // aXn, aH, aQ, aK, aV, aP, aAt, aG, aCm hold half data (offset 2x in the half view); aP has one slot per layer
-        const uint32_t pslot = pad32(PT) * D / 2;
-        const uint32_t aX = take((size_t) pad32(cT) * D), aXn = take((size_t) pad32(cT) * D), aH = take((size_t) pad32(cT) * FF),
-                       aQKV = take((size_t) pad32(cT) * 3 * D), aPe = take((size_t) pad32(PT) * D), aP = take((size_t) 24 * pslot),
-                       aAt = take((size_t) pad32(cT) * D), aG = take((size_t) pad32(cT) * 2 * D), aCm = take((size_t) pad32(cT) * D);
-        // decode: joint.enc projection E [T][640], decoder state (control block, h0 / h1 ping-pong, g, c0, c1, the walk
-        // checkpoint, joint partials), output
-        const uint32_t HDd = 640;
-        const uint32_t aE = take((size_t) pad32(cT) * HDd), nS = 64 + 12 * HDd + TDT_KF * TDT_NSL * TDT_PSTRIDE, aS = take(nS),
-                       aOut = take(1 + 4 * cmaxout),
-                       aDbg = take(4 * 512), aDbgL = take(1030 + 2 * 640);
-        // GPU log-mel: samples, power spectrum [frames][257], log mel [frames][128], filterbank [128][257], cos / sin / window
-        const uint32_t aWav = take((size_t) cap_mel * 160 + 1024), aPow = take((size_t) cap_mel * 257), aLmel = take((size_t) cap_mel * F0),
-                       aFb = take(128 * 257), aTw = take(2 * 512 + 400);
-        // layer-0 input projection table b0 + Wx0 embed[t] (PA_XTAB=0: off): embed copied in as half rows, float table out
+        // arena (floats): persistent regions first, followed by an aliased scratch zone shared across
+        // strictly sequential stages (log-mel -> subsampling -> conformer) and one-time startup init.
+        const bool pos_cache_on = getenv("PA_POS_CACHE") == nullptr || atoi(getenv("PA_POS_CACHE"));
         const bool use_xtab = !getenv("PA_XTAB") || atoi(getenv("PA_XTAB"));
-        const uint32_t aEmb = take((size_t) pad32(1025) * HDd / 2), aXtab = take((size_t) 1025 * 4 * HDd);
+        const uint32_t Tp = cT, PT = 2 * Tp - 1;
+        const uint32_t pslot = pad32(PT) * D / 2;
+        const uint32_t HDd = 640;
+        const uint32_t nS = 64 + 12 * HDd + TDT_KF * TDT_NSL * TDT_PSTRIDE;
         // dictionary boosting (PA_TRIE=file from bias/make_trie.py: the flat trie the tdt kernel walks, uint32 words);
         // committed spans out: count, {start token, end token, canonical term, boosted} x maxspans, flips, rollbacks
         std::vector<uint32_t> trie;
@@ -724,12 +812,64 @@ int main(int argc, char ** argv) {
         }
         // serve keeps room for a dictionary sent later (request ~0 below): 1M words, about 11k terms with case variants
         const size_t trie_cap = std::max<size_t>(trie.size(), serve ? (size_t) 1 << 20 : 1);
+
+        auto align64 = [](size_t n) -> uint32_t { return (uint32_t) ((n + 63) / 64 * 64); };
+        uint32_t o = 0;
+        auto take = [&](size_t n) { const uint32_t r = o; o += align64(n); return r; };
+        const uint32_t aP = take((size_t) 24 * pslot);
+        const uint32_t aE = take((size_t) pad32(cT) * HDd);
+        const uint32_t aS = take(nS), aOut = take(1 + 4 * cmaxout);
+        const uint32_t aDbg = take(4 * 512), aDbgL = take(1030 + 2 * 640);
+        const uint32_t aFb = take(128 * 257), aTw = take(2 * 512 + 400);
+        const uint32_t aXtab = take((size_t) 1025 * 4 * HDd);
         const uint32_t aTrie = take(trie_cap), aSpans = take(3 + 4 * (size_t) cmaxout);
+        const uint32_t aPe_persist = pos_cache_on ? 0u : take((size_t) pad32(PT) * D);
+        const uint32_t scratch_base = o;
+
+        // Ephemeral stage sizes (half-precision Conformer buffers sized in half pairs = floats / 2).
+        const uint32_t szMel = align64((size_t) cTmb * F0);
+        const uint32_t szWav = align64((size_t) cap_mel * 160 + 1024);
+        const uint32_t szPow = align64((size_t) cap_mel * 257);
+        const uint32_t szLmel = align64((size_t) cap_mel * F0);
+        const uint32_t szS1 = align64((size_t) pad32(cT1 * F1) * C);
+        const uint32_t szS2 = align64((size_t) pad32(cT2 * F2) * C);
+        const uint32_t szS3 = align64((size_t) pad32(cT3 * F3) * C);
+        const uint32_t szFlat = align64((size_t) pad32(cT) * C * F3);
+        const uint32_t szX = align64((size_t) pad32(cT) * D);
+        const uint32_t szXn = align64((size_t) pad32(cT) * D / 2);
+        const uint32_t szH = align64((size_t) pad32(cT) * FF / 2);
+        const uint32_t szQKV = align64((size_t) pad32(cT) * 3 * D / 2);
+        const uint32_t szAt = align64((size_t) pad32(cT) * D / 2);
+        const uint32_t szG = align64((size_t) pad32(cT) * 2 * D / 2);
+        const uint32_t szCm = align64((size_t) pad32(cT) * D / 2);
+        const uint32_t szPe = align64((size_t) pad32(PT) * D);
+        const uint32_t szEmb = align64((size_t) pad32(1025) * HDd / 2);
+
+        // Stage 1 (log-mel): aWav -> aPow -> aLmel -> aMel
+        const uint32_t aMel = scratch_base, aWav = aMel + szMel, aPow = aWav + szWav, aLmel = aPow + szPow;
+        const uint32_t end_mel = aLmel + szLmel;
+        // Stage 2 (subsampling): aMel -> aS1 -> aS2 -> aS2p -> aS3 -> aS3p -> aFlat -> aX
+        const uint32_t aS1 = aMel + szMel, aS2 = aS1 + szS1, aS2p = scratch_base, aS3 = aS2p + szS2;
+        const uint32_t aS3p = scratch_base, aFlat = scratch_base + std::max(szS2, szX);
+        const uint32_t end_sub = std::max({ aS2 + szS2, aS3 + szS3, aFlat + szFlat });
+        // Stage 3 (Conformer): aX + aXn + disjoint per-subblock fp16 scratch
+        const uint32_t aX = scratch_base, aXn = aX + szX;
+        const uint32_t aH = aXn + szXn, aQKV = aXn + szXn, aAt = aQKV + szQKV, aG = aXn + szXn, aCm = aG + szG;
+        const uint32_t end_conf = std::max({ aH + szH, aAt + szAt, aCm + szCm });
+        // One-time startup init (overwritten by first window once PA_POS_CACHE has materialized aP/aXtab)
+        const uint32_t aPe = pos_cache_on ? scratch_base : aPe_persist;
+        const uint32_t aEmb = pos_cache_on ? (aPe + szPe) : scratch_base;
+        const uint32_t end_init = aEmb + szEmb;
+        o = std::max({ end_mel, end_sub, end_conf, end_init });
+
         const uint32_t dbg_step = getenv("PA_DBG_STEP") ? (uint32_t) atoi(getenv("PA_DBG_STEP")) : ~0u;
         id<MTLBuffer> abuf = [dev newBufferWithLength:(size_t) o * 4 options:MTLResourceStorageModeShared];
         float * A = (float *) abuf.contents;
-        memset(A, 0, (size_t) o * 4);
-        if (!serve && !gpu_mel) memcpy(A + aMel, mel.data(), mel.size() * 4);
+        // Avoid faulting the entire 82 s arena at startup; zero only small control/debug regions.
+        memset(A + aS, 0, (size_t) nS * 4);
+        memset(A + aDbg, 0, (size_t) (4 * 512) * 4);
+        memset(A + aDbgL, 0, (size_t) (1030 + 2 * 640) * 4);
+        std::vector<float> fb_copy;
         {   // mel front-end constants: filterbank (ref.py melfb, next to the weights), DFT tables, hann(400)
             // melfb.npy: PA_DIR (the shader directory; the app bundle's Resources/asr), else next to the weights
             std::string fp = std::string(argv[1]);
@@ -742,26 +882,29 @@ int main(int argc, char ** argv) {
             if (probe.good()) {
                 std::vector<size_t> fs;
                 std::vector<float> fb = load_npy(fp.c_str(), fs);
-                if (fb.size() == 128 * 257) { memcpy(A + aFb, fb.data(), fb.size() * 4); have_fb = true; }
+                if (fb.size() == 128 * 257) { fb_copy = std::move(fb); have_fb = true; }
             }
             if (!have_fb && (gpu_mel || serve)) fprintf(stderr, "no 128 x 257 %s: audio requests are refused\n", fp.c_str());
             if (!have_fb && gpu_mel) return 1;
+        }
+        auto write_abuf_constants = [&]() {
+            if (have_fb) memcpy(A + aFb, fb_copy.data(), fb_copy.size() * 4);
             for (int i = 0; i < 512; ++i) {
                 A[aTw + i] = (float) cos(2.0 * M_PI * i / 512.0);
                 A[aTw + 512 + i] = (float) sin(2.0 * M_PI * i / 512.0);
             }
             for (int i = 0; i < 400; ++i) A[aTw + 1024 + i] = (float) (0.5 - 0.5 * cos(2.0 * M_PI * i / 400.0));  // np.hanning(401)[:-1]
-        }
-        // relative positional encoding: positions Tp-1 .. -(Tp-1), sin / cos interleaved (MLX casts it to the activation
-        // dtype: bf16 in an all-bf16 run, float32 in the app)
-        for (uint32_t r = 0; r < PT; ++r) {
-            const float pos = (float) ((int) Tp - 1 - (int) r);
-            for (uint32_t i = 0; i < D / 2; ++i) {
-                const float div = expf((float) (2 * i) * -(logf(10000.f) / D)), s = sinf(pos * div), c = cosf(pos * div);
-                A[aPe + r * D + 2 * i] = bf16_run ? bf16_round(s) : s;
-                A[aPe + r * D + 2 * i + 1] = bf16_run ? bf16_round(c) : c;
+            // relative positional encoding: positions Tp-1 .. -(Tp-1), sin / cos interleaved
+            for (uint32_t r = 0; r < PT; ++r) {
+                const float pos = (float) ((int) Tp - 1 - (int) r);
+                for (uint32_t i = 0; i < D / 2; ++i) {
+                    const float div = expf((float) (2 * i) * -(logf(10000.f) / D)), s = sinf(pos * div), c = cosf(pos * div);
+                    A[aPe + r * D + 2 * i] = bf16_run ? bf16_round(s) : s;
+                    A[aPe + r * D + 2 * i + 1] = bf16_run ? bf16_round(c) : c;
+                }
             }
-        }
+        };
+        write_abuf_constants();
 
         // pipelines
         NSString * dir = getenv("PA_DIR") ? [NSString stringWithUTF8String:getenv("PA_DIR")]
@@ -769,7 +912,7 @@ int main(int argc, char ** argv) {
         NSString * src = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"pa.metal"] encoding:NSUTF8StringEncoding error:nil];
         if (!src) { fprintf(stderr, "cannot read pa.metal (PA_DIR)\n"); return 1; }
         NSError * err = nil;
-        const int lin_v = 4, tn2 = getenv("PA_TN2") ? atoi(getenv("PA_TN2")) : 2;
+        const int tn2 = getenv("PA_TN2") ? atoi(getenv("PA_TN2")) : 2;
         // PA_UNROLL=n: unroll lin4's k loop n times (measured at T 22: no gain, within the 0.1 ms noise)
         const std::string unroll = getenv("PA_UNROLL") && *getenv("PA_UNROLL") ? std::string("#define LIN4_UNROLL _Pragma(\"clang loop unroll_count(") + getenv("PA_UNROLL") + ")\")\n" : "";
         src = [[NSString stringWithFormat:@"#define TN2 %d\n#define DEC_BF16 %d\n#define TDT_LNU %u\n#define TDT_KF %u\n%s", tn2, bf16_run, TDT_LNU, TDT_KF,
@@ -781,7 +924,7 @@ int main(int argc, char ** argv) {
             if (!p) { fprintf(stderr, "%s: %s\n", n, err.localizedDescription.UTF8String); exit(1); }
             return p;
         };
-        id<MTLComputePipelineState> pLin = pso("lin"), pLin2 = pso("lin2"), pNorm = pso("layernorm"), pAtt = pso("attn"), pConv = pso("convmid"),
+        id<MTLComputePipelineState> pNorm = pso("layernorm"), pAtt = pso("attn"), pConv = pso("convmid"),
                                     pSub = pso("subconv"), pFlat = pso("subflat");
         id<MTLComputePipelineState> pAtt8 = pso("attn8"), pMelPow = pso("melpow"), pMelFb = pso("melfb"), pMelNorm = pso("melnorm");
         // the TDT decode: prediction net (3 kernels), joint, decisions; all 256-thread threadgroups
@@ -798,9 +941,11 @@ int main(int argc, char ** argv) {
         for (int xt = 0; xt < 2; ++xt)
             for (int yt = 0; yt < 2; ++yt)
                 for (int rt = 1; rt <= 4; ++rt)
-                    for (int tn : { 1, 2, 4 })
+                    for (int tn : { 1, 2, 4 }) {
+                        if (tn != tns && tn != tn2) continue;
                         pL4[xt][yt][rt - 1][tni(tn)] = pso(("lin4_" + std::string(xt ? "half" : "float") + "_" + (yt ? "half" : "float") + "_" +
                                                             std::to_string(rt) + "_" + std::to_string(tn)).c_str());
+                    }
         id<MTLComputePipelineState> pL4q[2][3][4][2];  // [8 bit, 4 bit][(f,f) (h,h) (h,f)][row tiles - 1][TN - 1]
         if (qbuf)
             for (int b = 0; b < 2; ++b)
@@ -833,35 +978,27 @@ int main(int argc, char ** argv) {
                 const uint32_t ks = (res && y == r && b == NONE && act == 0 && !yt) ? (k <= 1024 ? ks1 : ks4) : 1;
                 Lin L ={ xt ? 2 * x : x, yt ? 2 * y : y, r, w, b, rows, n, k, act, alpha, res, ks };
                 [e setBytes:&L length:sizeof L atIndex:0];
-                if (lin_v == 1) {
-                    [e setComputePipelineState:pLin];
-                    [e dispatchThreadgroups:MTLSizeMake((n + 31) / 32, (rows + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else if (lin_v == 2) {
-                    [e setComputePipelineState:pLin2];
-                    [e dispatchThreadgroups:MTLSizeMake((n + 8 * tn2 - 1) / (8 * tn2), (rows + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                } else {
-                    // row blocks of up to 32 rows, balanced: T = 38 runs 2 blocks of 24 rows instead of 2 of 32
-                    const uint32_t nblk = (rows + 31) / 32;
-                    const int rt = (int) ((rows + 8 * nblk - 1) / (8 * nblk)), tn = n <= 1024 ? tns : tn2;
-                    auto qi = qmap.find(w);
-                    if (qi != qmap.end()) {  // quantized weights
-                        const QEnt & q = qi->second;
-                        L.qoff = q.qoff; L.qsb = q.qsb; L.qg = q.g; L.ksplit = 1;
-                        [e setBytes:&L length:sizeof L atIndex:0];
-                        const int ty = !xt && !yt ? 0 : xt && yt ? 1 : 2;
-                        if (xt == 0 && yt == 1) { fprintf(stderr, "lin4q: no float -> half variant\n"); exit(1); }
-                        [e setComputePipelineState:pL4q[q.bits == 8 ? 0 : 1][ty][rt - 1][std::min(tn, 2) - 1]];
-                        [e dispatchThreadgroups:MTLSizeMake((n + 8 * std::min(tn, 2) - 1) / (8 * std::min(tn, 2)), (rows + 8 * rt - 1) / (8 * rt), 1)
-                          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        wbytes_pass += (size_t) n * k * q.bits / 8 + (size_t) n * (k / q.g) * 4;
-                        ++n_disp;
-                        return;
-                    }
-                    wbytes_pass += (size_t) n * k * 2;
-                    [e setComputePipelineState:pL4[xt][yt][rt - 1][tni(tn)]];
-                    [e dispatchThreadgroups:MTLSizeMake((n + 8 * tn - 1) / (8 * tn), (rows + 8 * rt - 1) / (8 * rt), ks)
+                // row blocks of up to 32 rows, balanced: T = 38 runs 2 blocks of 24 rows instead of 2 of 32
+                const uint32_t nblk = (rows + 31) / 32;
+                const int rt = (int) ((rows + 8 * nblk - 1) / (8 * nblk)), tn = n <= 1024 ? tns : tn2;
+                auto qi = qmap.find(w);
+                if (qi != qmap.end()) {  // quantized weights
+                    const QEnt & q = qi->second;
+                    L.qoff = q.qoff; L.qsb = q.qsb; L.qg = q.g; L.ksplit = 1;
+                    [e setBytes:&L length:sizeof L atIndex:0];
+                    const int ty = !xt && !yt ? 0 : xt && yt ? 1 : 2;
+                    if (xt == 0 && yt == 1) { fprintf(stderr, "lin4q: no float -> half variant\n"); exit(1); }
+                    [e setComputePipelineState:pL4q[q.bits == 8 ? 0 : 1][ty][rt - 1][std::min(tn, 2) - 1]];
+                    [e dispatchThreadgroups:MTLSizeMake((n + 8 * std::min(tn, 2) - 1) / (8 * std::min(tn, 2)), (rows + 8 * rt - 1) / (8 * rt), 1)
                       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    wbytes_pass += (size_t) n * k * q.bits / 8 + (size_t) n * (k / q.g) * 4;
+                    ++n_disp;
+                    return;
                 }
+                wbytes_pass += (size_t) n * k * 2;
+                [e setComputePipelineState:pL4[xt][yt][rt - 1][tni(tn)]];
+                [e dispatchThreadgroups:MTLSizeMake((n + 8 * tn - 1) / (8 * tn), (rows + 8 * rt - 1) / (8 * rt), ks)
+                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 ++n_disp;
             };
             auto norm = [&](uint32_t x, uint32_t y, const std::string & p, uint32_t yh = 1) {
@@ -956,7 +1093,8 @@ int main(int argc, char ** argv) {
                    trie.empty() ? ~0u : aTrie, aSpans, cmaxout };
         if (!trie.empty()) memcpy((uint32_t *) A + aTrie, trie.data(), trie.size() * 4);
         // the rel-pos projections linear_pos(pos_emb) depend on T only: computed once per T (bucket) and cached
-        if (getenv("PA_POS_CACHE") == nullptr || atoi(getenv("PA_POS_CACHE"))) {
+        auto build_caches = [&]() {
+            if (!pos_cache_on) return;
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             [e setBuffer:wbuf offset:0 atIndex:1];
@@ -979,7 +1117,8 @@ int main(int argc, char ** argv) {
             [cb commit];
             [cb waitUntilCompleted];
             cached_pos = true;
-        }
+        };
+        build_caches();
 
         // one pass over the window in A + aMel (set_window done): command buffer 1 = encoder + joint.enc projection,
         // then the TDT decode: command buffers of decode slots (pa.metal: five indirect dispatches each, sized by the
@@ -1084,6 +1223,9 @@ int main(int argc, char ** argv) {
             printf("noop: %d dispatches of %d threadgroups: GPU %.3f ms, %.2f us each\n", nd, tgs, best, best * 1e3 / nd);
             return 0;
         }
+        // Release shader source and MTLLibrary once all PSOs are materialized.
+        lib = nil;
+        src = nil;
         if (serve) {
             // request: uint32 mel frames n (0 or EOF: quit), n x 128 float32 (the sidecar's get_logmel output, float32)
             // response: uint32 count, count x {uint32 token, uint32 duration index, uint32 frame, float confidence},
@@ -1096,111 +1238,160 @@ int main(int argc, char ** argv) {
             // n = 0xFFFFFFFE: rescore spans of the last decoded window (Rescorer above): uint32 jobs, per job uint32
             // f_start, f_end, n_prefix, prefix tokens, n_heard, heard tokens, n_cand, candidate tokens -> per job float32
             // log P(heard), log P(cand) (-inf for an invalid job, a job past the 64th, or no decoded window)
+            // n = 0xFFFFFFFD: idle trim: release Rescorer heap and mark abuf volatile -> uint32 0
             Rescorer rs;
             uint32_t eTv = 0;  // encoder frames of the last window decoded (its E at A + aE); 0: none
+            bool abuf_volatile = false;
+            auto ensure_abuf = [&]() {
+                if (!abuf_volatile) return;
+                const MTLPurgeableState prev = [abuf setPurgeableState:MTLPurgeableStateNonVolatile];
+                abuf_volatile = false;
+                if (prev == MTLPurgeableStateEmpty) {
+                    eTv = 0;
+                    memset(A + aS, 0, (size_t) nS * 4);
+                    memset(A + aDbg, 0, (size_t) (4 * 512) * 4);
+                    memset(A + aDbgL, 0, (size_t) (1030 + 2 * 640) * 4);
+                    write_abuf_constants();
+                    build_caches();
+                    if (!trie.empty()) memcpy((uint32_t *) A + aTrie, trie.data(), trie.size() * 4);
+                }
+            };
             for (;;) {
                 uint32_t n = 0;
                 if (fread(&n, 4, 1, stdin) != 1 || n == 0) break;
-                if (n == 0xFFFFFFFEu) {
-                    const double tr = now();
-                    uint32_t nj = 0;
-                    if (fread(&nj, 4, 1, stdin) != 1 || nj > 4096) break;
-                    std::vector<float> res(2 * (size_t) nj, -INFINITY);
-                    bool io = true;
-                    auto rd_seq = [&](std::vector<uint32_t> & v) {
-                        uint32_t m = 0;
-                        if (fread(&m, 4, 1, stdin) != 1 || m > 65536) return false;
-                        v.resize(m);
-                        return !m || fread(v.data(), 4, m, stdin) == m;
-                    };
-                    std::vector<std::vector<uint32_t>> seqs;  // heard, cand per valid job
-                    std::vector<std::pair<uint32_t, uint32_t>> span;
-                    std::vector<std::vector<float>> s0s;
-                    std::vector<uint32_t> jidx;
-                    for (uint32_t j = 0; j < nj && io; ++j) {
-                        uint32_t fr[2];
-                        std::vector<uint32_t> pre, heard, cand;
-                        io = fread(fr, 4, 2, stdin) == 2 && rd_seq(pre) && rd_seq(heard) && rd_seq(cand);
-                        if (!io) break;
-                        bool ok = j < 64 && eTv > 0 && fr[0] < fr[1] && fr[1] <= eTv && fr[1] - fr[0] <= 256 && heard.size() <= 64 &&
-                                  cand.size() <= 64 && pre.size() <= 8192;
-                        for (const auto * v : { &pre, &heard, &cand })
-                            for (uint32_t t : *v) ok = ok && t < Rescorer::BLANK;
-                        if (!ok) continue;
-                        rs.init((const _Float16 *) wptr, W);
-                        s0s.emplace_back(Rescorer::SD);
-                        rs.prefix_state(pre.data(), (uint32_t) pre.size(), s0s.back().data());
-                        seqs.push_back(std::move(heard));
-                        seqs.push_back(std::move(cand));
-                        span.emplace_back(fr[0], fr[1]);
-                        jidx.push_back(j);
-                    }
-                    if (!io) break;
-                    std::vector<Rescorer::Seq> q;
-                    for (size_t k = 0; k < jidx.size(); ++k)
-                        for (int h = 0; h < 2; ++h) {
-                            const auto & v = seqs[2 * k + h];
-                            q.push_back({ A + aE + (size_t) span[k].first * HDd, span[k].second - span[k].first, s0s[k].data(), v.data(),
-                                          (uint32_t) v.size(), -INFINITY });
+                bool keep_going = true;
+                @autoreleasepool {
+                    if (n == 0xFFFFFFFDu) {
+                        rs.release();
+                        eTv = 0;
+                        if (!abuf_volatile) {
+                            [abuf setPurgeableState:MTLPurgeableStateVolatile];
+                            abuf_volatile = true;
                         }
-                    if (!q.empty()) rs.score_all(q);
-                    for (size_t k = 0; k < jidx.size(); ++k) {
-                        res[2 * jidx[k]] = q[2 * k].score;
-                        res[2 * jidx[k] + 1] = q[2 * k + 1].score;
+                        const uint32_t st = 0;
+                        fwrite(&st, 4, 1, stdout);
+                        fflush(stdout);
+                    } else if (n == 0xFFFFFFFEu) {
+                        ensure_abuf();
+                        const double tr = now();
+                        uint32_t nj = 0;
+                        if (fread(&nj, 4, 1, stdin) != 1 || nj > 4096) {
+                            keep_going = false;
+                        } else {
+                            std::vector<float> res(2 * (size_t) nj, -INFINITY);
+                            bool io = true;
+                            auto rd_seq = [&](std::vector<uint32_t> & v) {
+                                uint32_t m = 0;
+                                if (fread(&m, 4, 1, stdin) != 1 || m > 65536) return false;
+                                v.resize(m);
+                                return !m || fread(v.data(), 4, m, stdin) == m;
+                            };
+                            std::vector<std::vector<uint32_t>> seqs;  // heard, cand per valid job
+                            std::vector<std::pair<uint32_t, uint32_t>> span;
+                            std::vector<std::vector<float>> s0s;
+                            std::vector<uint32_t> jidx;
+                            for (uint32_t j = 0; j < nj && io; ++j) {
+                                uint32_t fr[2];
+                                std::vector<uint32_t> pre, heard, cand;
+                                io = fread(fr, 4, 2, stdin) == 2 && rd_seq(pre) && rd_seq(heard) && rd_seq(cand);
+                                if (!io) break;
+                                bool ok = j < 64 && eTv > 0 && fr[0] < fr[1] && fr[1] <= eTv && fr[1] - fr[0] <= 256 && heard.size() <= 64 &&
+                                          cand.size() <= 64 && pre.size() <= 8192;
+                                for (const auto * v : { &pre, &heard, &cand })
+                                    for (uint32_t t : *v) ok = ok && t < Rescorer::BLANK;
+                                if (!ok) continue;
+                                rs.init((const _Float16 *) wptr, W);
+                                s0s.emplace_back(Rescorer::SD);
+                                rs.prefix_state(pre.data(), (uint32_t) pre.size(), s0s.back().data());
+                                seqs.push_back(std::move(heard));
+                                seqs.push_back(std::move(cand));
+                                span.emplace_back(fr[0], fr[1]);
+                                jidx.push_back(j);
+                            }
+                            if (!io) {
+                                keep_going = false;
+                            } else {
+                                std::vector<Rescorer::Seq> q;
+                                for (size_t k = 0; k < jidx.size(); ++k)
+                                    for (int h = 0; h < 2; ++h) {
+                                        const auto & v = seqs[2 * k + h];
+                                        q.push_back({ A + aE + (size_t) span[k].first * HDd, span[k].second - span[k].first, s0s[k].data(), v.data(),
+                                                      (uint32_t) v.size(), -INFINITY });
+                                    }
+                                if (!q.empty()) rs.score_all(q);
+                                for (size_t k = 0; k < jidx.size(); ++k) {
+                                    res[2 * jidx[k]] = q[2 * k].score;
+                                    res[2 * jidx[k] + 1] = q[2 * k + 1].score;
+                                }
+                                if (getenv("PA_VERBOSE"))
+                                    fprintf(stderr, "pa serve: rescored %u spans in %.2f ms (%u LSTM steps %.2f ms, joint + DP %.2f ms)\n", nj,
+                                            (now() - tr) * 1e3, rs.n_steps, rs.t_steps * 1e3, rs.t_joint * 1e3);
+                                rs.n_steps = 0;
+                                rs.t_steps = rs.t_joint = 0;
+                                fwrite(res.data(), 4, res.size(), stdout);
+                                fflush(stdout);
+                            }
+                        }
+                    } else if (n == ~0u) {
+                        ensure_abuf();
+                        uint32_t m = 0;
+                        if (fread(&m, 4, 1, stdin) != 1) {
+                            keep_going = false;
+                        } else {
+                            std::vector<uint32_t> t(m);
+                            if (m && fread(t.data(), 4, m, stdin) != m) {
+                                keep_going = false;
+                            } else {
+                                uint32_t st = m > trie_cap ? 1 : 0;
+                                if (!st && m && (m < 16 || (uint64_t) t[0] * 4 + (uint64_t) t[1] * 3 + 16 + 1025 + 2 * 1032 != m)) st = 2;
+                                if (!st) {
+                                    if (m) memcpy((uint32_t *) A + aTrie, t.data(), (size_t) m * 4);
+                                    trie = std::move(t);
+                                    if (!m) trie.shrink_to_fit();
+                                    TD.trie = m ? aTrie : ~0u;
+                                }
+                                fwrite(&st, 4, 1, stdout);
+                                fflush(stdout);
+                            }
+                        }
+                    } else {
+                        ensure_abuf();
+                        gpu_mel = (n >> 31) != 0;
+                        n &= 0x7fffffffu;
+                        const uint32_t frames = gpu_mel ? (n + 272) / 160 : n, words = gpu_mel ? n : n * F0;
+                        const bool ok = frames <= cap_mel && (!gpu_mel || (n >= 1600 && have_fb));  // no filterbank: audio refused
+                        std::vector<float> buf(ok ? 0 : (size_t) words);
+                        if (fread(ok ? (void *) (A + (gpu_mel ? aWav : aMel)) : (void *) buf.data(), 4, words, stdin) != words) {
+                            keep_going = false;
+                        } else {
+                            nwav = gpu_mel ? n : 0;
+                            double g1 = 0, g2 = 0, wall = 0, cpu = 0;
+                            uint32_t cnt = ~0u;
+                            if (ok && set_window(frames) && run_pass(g1, g2, wall, cpu)) cnt = std::min(U[aOut], maxout);
+                            eTv = cnt != ~0u ? Tv : 0;
+                            if (getenv("PA_VERBOSE")) fprintf(stderr, "pa serve: T %u, decode %u of %d slots in %d chunks, %.3f ms\n", Tv, CT->slots, last_slots, last_chunks, g2);
+                            fwrite(&cnt, 4, 1, stdout);
+                            if (cnt != ~0u) fwrite(U + aOut + 1, 4, (size_t) 4 * cnt, stdout);
+                            const float ms[3] = { (float) g1, (float) g2, (float) wall };
+                            fwrite(ms, 4, 3, stdout);
+                            // dictionary boosting: uint32 spans n, n x {start token, end token, canonical term, boosted}, flips, rollbacks
+                            const uint32_t nsp = cnt != ~0u ? std::min(U[aSpans], TD.maxspans) : 0;
+                            fwrite(&nsp, 4, 1, stdout);
+                            fwrite(U + aSpans + 1, 4, (size_t) 4 * nsp, stdout);
+                            const uint32_t fr[2] = { cnt != ~0u ? U[aSpans + 1 + 4 * TD.maxspans] : 0, cnt != ~0u ? U[aSpans + 2 + 4 * TD.maxspans] : 0 };
+                            fwrite(fr, 4, 2, stdout);
+                            fflush(stdout);
+                        }
                     }
-                    if (getenv("PA_VERBOSE"))
-                        fprintf(stderr, "pa serve: rescored %u spans in %.2f ms (%u LSTM steps %.2f ms, joint + DP %.2f ms)\n", nj,
-                                (now() - tr) * 1e3, rs.n_steps, rs.t_steps * 1e3, rs.t_joint * 1e3);
-                    rs.n_steps = 0;
-                    rs.t_steps = rs.t_joint = 0;
-                    fwrite(res.data(), 4, res.size(), stdout);
-                    fflush(stdout);
-                    continue;
                 }
-                if (n == ~0u) {
-                    uint32_t m = 0;
-                    if (fread(&m, 4, 1, stdin) != 1) break;
-                    std::vector<uint32_t> t(m);
-                    if (m && fread(t.data(), 4, m, stdin) != m) break;
-                    uint32_t st = m > trie_cap ? 1 : 0;
-                    if (!st && m && (m < 16 || (uint64_t) t[0] * 4 + (uint64_t) t[1] * 3 + 16 + 1025 + 2 * 1032 != m)) st = 2;
-                    if (!st) {
-                        if (m) memcpy((uint32_t *) A + aTrie, t.data(), (size_t) m * 4);
-                        TD.trie = m ? aTrie : ~0u;
-                    }
-                    fwrite(&st, 4, 1, stdout);
-                    fflush(stdout);
-                    continue;
-                }
-                gpu_mel = (n >> 31) != 0;
-                n &= 0x7fffffffu;
-                const uint32_t frames = gpu_mel ? (n + 272) / 160 : n, words = gpu_mel ? n : n * F0;
-                const bool ok = frames <= cap_mel && (!gpu_mel || (n >= 1600 && have_fb));  // no filterbank: audio refused
-                std::vector<float> buf(ok ? 0 : (size_t) words);
-                if (fread(ok ? (void *) (A + (gpu_mel ? aWav : aMel)) : (void *) buf.data(), 4, words, stdin) != words) break;
-                nwav = gpu_mel ? n : 0;
-                double g1 = 0, g2 = 0, wall = 0, cpu = 0;
-                uint32_t cnt = ~0u;
-                if (ok && set_window(frames) && run_pass(g1, g2, wall, cpu)) cnt = std::min(U[aOut], maxout);
-                eTv = cnt != ~0u ? Tv : 0;
-                if (getenv("PA_VERBOSE")) fprintf(stderr, "pa serve: T %u, decode %u of %d slots in %d chunks, %.3f ms\n", Tv, CT->slots, last_slots, last_chunks, g2);
-                fwrite(&cnt, 4, 1, stdout);
-                if (cnt != ~0u) fwrite(U + aOut + 1, 4, (size_t) 4 * cnt, stdout);
-                const float ms[3] = { (float) g1, (float) g2, (float) wall };
-                fwrite(ms, 4, 3, stdout);
-                // dictionary boosting: uint32 spans n, n x {start token, end token, canonical term, boosted}, flips, rollbacks
-                const uint32_t nsp = cnt != ~0u ? std::min(U[aSpans], TD.maxspans) : 0;
-                fwrite(&nsp, 4, 1, stdout);
-                fwrite(U + aSpans + 1, 4, (size_t) 4 * nsp, stdout);
-                const uint32_t fr[2] = { cnt != ~0u ? U[aSpans + 1 + 4 * TD.maxspans] : 0, cnt != ~0u ? U[aSpans + 2 + 4 * TD.maxspans] : 0 };
-                fwrite(fr, 4, 2, stdout);
-                fflush(stdout);
+                if (!keep_going) break;
             }
             return 0;
         }
 
         double best_gpu = 1e9, best_dec = 1e9, best_wall = 1e9, enc_cpu = 0;
         for (int r = 0; r < reps; ++r) {
+            if (!gpu_mel && barg) memset(A + aMel, 0, (size_t) cTmb * F0 * 4);
             memcpy(A + (gpu_mel ? aWav : aMel), mel.data(), mel.size() * 4);
             double g1, g2, wall, cpu;
             if (!run_pass(g1, g2, wall, cpu)) return 1;

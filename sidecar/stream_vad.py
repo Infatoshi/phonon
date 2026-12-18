@@ -9,6 +9,8 @@ stream lane's t_vad.py)."""
 
 from __future__ import annotations
 
+from collections import deque
+
 import numpy as np
 
 FRAME = 320  # 20 ms at 16 kHz
@@ -36,7 +38,8 @@ class StreamVAD:
         self.min_seg = min_seg_s
         self.margin, self.abs_floor, self.hang = margin, abs_floor, hang
         self.buf = np.zeros(0, dtype=np.float32)
-        self.hist: list[float] = []
+        # Only the trailing 30 s (1500 frames) is used for the 10th-percentile noise floor.
+        self.hist: deque[float] = deque(maxlen=1500)
         self.floor: float | None = None
         self.cnt = 0
         self.i = 0  # frames processed
@@ -58,7 +61,7 @@ class StreamVAD:
             i = self.i
             self.hist.append(float(v))
             if i % 10 == 0 or self.floor is None:
-                self.floor = float(np.percentile(self.hist[-1500:], 10))
+                self.floor = float(np.percentile(self.hist, 10))
             thr = max(self.floor + self.margin, self.abs_floor)
             if v > thr:
                 speech = True

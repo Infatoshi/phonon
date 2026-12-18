@@ -231,25 +231,60 @@ def _screen_matched_dict_terms(screen_terms: list[str] | None, lookup: dict[str,
     return out
 
 
-_ENGLISH_WORDS: set[str] | None = None
+_ENGLISH_WORDS = None
 
 
-def _load_english_words() -> set[str]:
+def _load_open_word_set():
+    try:
+        if __package__:
+            from .asr_uncertainty import open_word_set
+            return open_word_set
+    except ImportError:
+        pass
+    for mod_name in ("asr_uncertainty", "sidecar.asr_uncertainty"):
+        try:
+            return __import__(mod_name, fromlist=["open_word_set"]).open_word_set
+        except ImportError:
+            continue
+    import importlib.util
+
+    sibling = Path(__file__).resolve().with_name("asr_uncertainty.py")
+    if sibling.is_file():
+        spec = importlib.util.spec_from_file_location("_phonon_asr_uncertainty", sibling)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.open_word_set
+    return None
+
+
+def _load_english_words():
     global _ENGLISH_WORDS
     if _ENGLISH_WORDS is not None:
         return _ENGLISH_WORDS
+    open_word_set = _load_open_word_set()
     candidates = [
         Path(__file__).resolve().parent.parent / "assets" / "english_words.txt",
         Path("/Applications/Phonon.app/Contents/Resources/assets/english_words.txt"),
     ]
-    words: set[str] = set()
+    words = frozenset()
     for p in candidates:
-        try:
-            if p.is_file():
-                words = {ln.strip().lower() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        if open_word_set is not None:
+            loaded = open_word_set(p)
+            if loaded is not None:
+                words = loaded
                 break
-        except OSError:
-            continue
+        else:
+            try:
+                if p.is_file():
+                    words = frozenset(
+                        ln.strip().lower()
+                        for ln in p.read_text(encoding="utf-8").splitlines()
+                        if ln.strip()
+                    )
+                    break
+            except OSError:
+                continue
     _ENGLISH_WORDS = words
     return words
 

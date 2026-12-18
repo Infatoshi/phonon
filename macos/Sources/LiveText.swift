@@ -591,6 +591,11 @@ final class LiveTextState: ObservableObject {
         lastDraftText = nil
         lastTranscriptText = nil
         changedSpans = []
+        widths.removeAll(keepingCapacity: false)
+    }
+
+    func clearWidthCache() {
+        widths.removeAll(keepingCapacity: false)
     }
 
     /// The mic heard a voice just now (the bar calls this from the level meter). The first
@@ -1347,7 +1352,12 @@ struct LiveTextTrace {
 
     /// Appends the dictation's line (nothing when it had no live-text events).
     mutating func finish() {
-        defer { start = nil }
+        defer {
+            start = nil
+            events.removeAll(keepingCapacity: false)
+            lastInput.removeAll(keepingCapacity: false)
+            lastCard.removeAll(keepingCapacity: false)
+        }
         guard start != nil, events.contains(where: { $0.kind != "voice_on" && $0.kind != "voice_off" })
         else { return }
         let started = Date(timeIntervalSinceReferenceDate: start ?? 0)

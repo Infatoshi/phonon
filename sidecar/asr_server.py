@@ -21,6 +21,7 @@ segment is transcribed instead of the whole recording.
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import os
 import sys
@@ -390,6 +391,39 @@ def apply_screen_terms(model, req: dict) -> str:
     return model.set_screen_terms([str(t) for t in req.get("terms") or []])
 
 
+def _cached_converted_dir(model_id: str, revision: str | None, entry: dict) -> str | None:
+    """Return an already-verified converted ASR folder without importing huggingface_hub or onnx."""
+    if not revision:
+        return None
+    layout = entry.get("mlx_layout")
+    converted = (entry.get("converted") or {}).get("model.safetensors")
+    if not layout or not converted:
+        return None
+    try:
+        from cache_gc import phonon_data_dir
+    except ImportError:
+        from sidecar.cache_gc import phonon_data_dir
+    data_dir = phonon_data_dir()
+    if not data_dir:
+        return None
+    folder = os.path.join(data_dir, "asr-converted", f"{model_id.replace('/', '--')}@{revision}")
+    required = ["model.safetensors", *layout.get("files", ())] 
+    if not all(os.path.isfile(os.path.join(folder, name)) for name in required):
+        return None
+    try:
+        import model_pins
+    except ImportError:
+        from sidecar import model_pins
+    marker_dir = model_pins.default_marker_dir()
+    marker = model_pins._marker_path(marker_dir, model_id + "@converted") if marker_dir else None
+    if marker is None or not os.path.isfile(marker):
+        return None
+    pinned = {"model.safetensors": converted}
+    if not model_pins.check_snapshot(folder, revision, pinned, marker, lambda _m: None):
+        return folder
+    return None
+
+
 def model_source(model_id: str, revision: str | None) -> str:
     """Where the Parakeet weights load from. An existing directory (the engine's PHONON_ASR_MODEL_DIR: a folder in
     the pinned snapshot's layout, config.json + model.safetensors + tokenizer files) is used as it is, revision
@@ -406,10 +440,14 @@ def model_source(model_id: str, revision: str | None) -> str:
         import model_pins
     except ImportError:
         from sidecar import model_pins
-    from huggingface_hub import snapshot_download
 
     entry = model_pins.load_pins().get(model_id) or {}
     layout = entry.get("mlx_layout")
+    if layout and revision == entry.get("revision"):
+        cached = _cached_converted_dir(model_id, revision, entry)
+        if cached is not None:
+            return cached
+    from huggingface_hub import snapshot_download
     if not layout:
         return model_pins.verified_snapshot(
             model_id, revision, lambda: snapshot_download(model_id, revision=revision), label="speech model"
@@ -458,21 +496,7 @@ def main() -> None:
             "type": "status",
             "phase": "loading",
             "pct": 0.05,
-            "msg": f"importing ({model_id})",
-        }
-    )
-    try:
-        from parakeet_mlx import from_pretrained
-    except Exception as e:  # noqa: BLE001
-        emit({"type": "error", "msg": f"parakeet_mlx import failed: {e}"})
-        return
-
-    emit(
-        {
-            "type": "status",
-            "phase": "loading",
-            "pct": 0.15,
-            "msg": "loading weights (MLX)",
+            "msg": f"preparing ({model_id})",
         }
     )
     t0 = time.perf_counter()
@@ -490,6 +514,14 @@ def main() -> None:
             prune_in_background(model_id, revision, "speech model")
         model = None
         if metal_cfg:
+            emit(
+                {
+                    "type": "status",
+                    "phase": "loading",
+                    "pct": 0.15,
+                    "msg": "starting Metal speech engine",
+                }
+            )
             try:
                 model, note = load_metal_asr(metal_cfg, source)
             except Exception as e:  # noqa: BLE001  (the helper did not start): MLX, as before
@@ -498,38 +530,48 @@ def main() -> None:
             metal = model is not None
             emit({"type": "status", "phase": "loading", "pct": 0.3, "msg": note})
         if model is None:
+            emit(
+                {
+                    "type": "status",
+                    "phase": "loading",
+                    "pct": 0.15,
+                    "msg": "loading weights (MLX)",
+                }
+            )
+            try:
+                from parakeet_mlx import from_pretrained
+            except Exception as e:  # noqa: BLE001
+                emit({"type": "error", "msg": f"parakeet_mlx import failed: {e}"})
+                return
             model = from_pretrained(source)
     except Exception as e:  # noqa: BLE001
         emit({"type": "error", "msg": f"load failed: {e}"})
         traceback.print_exc(file=sys.stderr)
         return
-    emit(
-        {
-            "type": "status",
-            "phase": "loading",
-            "pct": 0.55,
-            "msg": "weights mapped; making tensors resident",
-        }
-    )
-    try:
-        import mlx.core as mx
+    if not metal:
+        emit(
+            {
+                "type": "status",
+                "phase": "loading",
+                "pct": 0.55,
+                "msg": "weights mapped; making tensors resident",
+            }
+        )
+        try:
+            import mlx.core as mx
 
-        # Every utterance has its own length, so freed buffers rarely fit the next request,
-        # and MLX's default cache limit is its memory limit (tens of GB on a 36 GB Mac): a
-        # process that transcribed a few hundred clips of different lengths grew past 28 GB.
-        # 1 GB keeps short clips at 39.7 ms median (256 MB: 43.0 ms; clearing every call:
-        # 51.6 ms; M4 Max, 52 clips under 4 s).
-        mx.set_cache_limit(1 << 30)
-        if not metal:  # Metal: the self-test already ran windows through pa serve
+            # Cap MLX's freed-buffer cache so varied utterance lengths cannot grow unboundedly;
+            # idle trims clear it further without touching active dictation latency.
+            mx.set_cache_limit(1 << 30)
             mx.eval(model.parameters())
-        if stream_refine_enabled():  # MLX path (or Metal's fallback model)
-            import fast_tdt
+            if stream_refine_enabled():
+                import fast_tdt
 
-            fast_tdt.install()  # same tokens, fewer GPU round trips per decode step
-    except Exception as e:  # noqa: BLE001
-        emit({"type": "error", "msg": f"weight materialization failed: {e}"})
-        traceback.print_exc(file=sys.stderr)
-        return
+                fast_tdt.install()  # same tokens, fewer GPU round trips per decode step
+        except Exception as e:  # noqa: BLE001
+            emit({"type": "error", "msg": f"weight materialization failed: {e}"})
+            traceback.print_exc(file=sys.stderr)
+            return
     emit(
         {
             "type": "status",
@@ -598,20 +640,53 @@ def main() -> None:
 
     from linereader import LineReader
 
+    def trim_idle() -> None:
+        if hasattr(model, "trim"):
+            model.trim()
+        else:
+            mx = sys.modules.get("mlx.core")
+            if mx is not None and callable(getattr(mx, "clear_cache", None)):
+                try:
+                    mx.clear_cache()
+                except Exception:  # noqa: BLE001, S110 - best-effort cache trim
+                    pass
+        gc.collect()
+
+    try:
+        idle_trim_s = float(os.environ.get("PHONON_IDLE_TRIM_S", "30"))
+    except ValueError:
+        idle_trim_s = 30.0
+    trimmed_idle = False
     reader = LineReader(sys.stdin.fileno())
     pending: list = []
-    while True:
+    try:
+      while True:
         if not pending:
-            pending = reader.poll(None)
+            timeout = (
+                idle_trim_s
+                if idle_trim_s > 0 and not trimmed_idle and streamer is None and segments is None
+                else None
+            )
+            pending = reader.poll(timeout)
             if not pending:
                 if reader.eof:
                     break
+                if timeout is not None:
+                    trim_idle()
+                    trimmed_idle = True
                 continue
         req = pending.pop(0)
         if isinstance(req, str):
             emit({"type": "error", "msg": f"bad json: {req[:80]}"})
             continue
         cmd = req.get("cmd")
+        if cmd == "trim":
+            if streamer is None and segments is None:
+                trim_idle()
+                trimmed_idle = True
+            continue
+        if cmd not in ("ping", "shutdown"):
+            trimmed_idle = False
         # the user's dictionary for in-decode boosting (Metal only), from the engine
         if cmd == "terms":
             remote_vocab = [str(t) for t in req.get("terms") or [] if str(t).strip()]
@@ -873,8 +948,6 @@ def main() -> None:
                 emit({"type": "error", "id": rid, "msg": "no matching ASR stream"})
                 continue
             try:
-                import mlx.core as mx
-
                 audio = decode_pcm16(req.get("pcm16") or "")
                 if audio.size:
                     if audio.size < 1600:
@@ -886,7 +959,12 @@ def main() -> None:
                             [audio, np.zeros(1600 - audio.size, dtype=audio.dtype)]
                         )
                     t1 = time.perf_counter()
-                    streamer.add_audio(mx.array(audio, dtype=mx.bfloat16))
+                    if getattr(streamer, "accepts_numpy", False):
+                        streamer.add_audio(audio)
+                    else:
+                        import mlx.core as mx
+
+                        streamer.add_audio(mx.array(audio, dtype=mx.bfloat16))
                     text = (getattr(streamer.result, "text", "") or "").strip()
                     emit(
                         {
@@ -925,10 +1003,16 @@ def main() -> None:
                         base64.b64encode(wav.readframes(wav.getnframes())).decode()
                     )
                 with model.transcribe_stream(context_size=(128, 64)) as demo_stream:
-                    for offset in range(0, len(audio), 6_400):
-                        demo_stream.add_audio(
-                            mx.array(audio[offset : offset + 6_400], dtype=mx.bfloat16)
-                        )
+                    if getattr(demo_stream, "accepts_numpy", False):
+                        for offset in range(0, len(audio), 6_400):
+                            demo_stream.add_audio(audio[offset : offset + 6_400])
+                    else:
+                        import mlx.core as mx
+
+                        for offset in range(0, len(audio), 6_400):
+                            demo_stream.add_audio(
+                                mx.array(audio[offset : offset + 6_400], dtype=mx.bfloat16)
+                            )
                     text = (getattr(demo_stream.result, "text", "") or "").strip()
                 emit(
                     {
@@ -1035,6 +1119,14 @@ def main() -> None:
             emit({"type": "pong"})
             continue
         emit({"type": "error", "msg": f"unknown cmd: {cmd}"})
+    finally:
+        close_stream()
+        close_model = getattr(model, "close", None)
+        if callable(close_model):
+            try:
+                close_model()
+            except Exception:  # noqa: BLE001, S110 - shutting down
+                pass
 
 
 if __name__ == "__main__":

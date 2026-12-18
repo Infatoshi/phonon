@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import json
 import math
 import os
@@ -840,6 +841,26 @@ def _gigabytes(size: int) -> str:
     return f"{size / 1e9:.1f} GB"
 
 
+def _cached_hf_snapshot(
+    model: str, revision: str, only: list[str] | None
+) -> str | None:
+    """Locate an already-cached HF snapshot on disk without importing huggingface_hub."""
+    if "huggingface_hub" in sys.modules:
+        return None
+    hub = os.environ.get("HF_HUB_CACHE")
+    if not hub:
+        hf_home = os.environ.get("HF_HOME") or os.path.join(
+            os.path.expanduser("~"), ".cache", "huggingface"
+        )
+        hub = os.path.join(hf_home, "hub")
+    snap = os.path.join(
+        hub, "models--" + model.replace("/", "--"), "snapshots", revision
+    )
+    if os.path.isdir(snap) and snapshot_is_complete(snap, only=only):
+        return snap
+    return None
+
+
 def resolve_model_dir(
     model: str, revision: str, *, engine_only: bool = False
 ) -> str:
@@ -862,6 +883,9 @@ def resolve_model_dir(
     local_kwargs = {"allow_patterns": only} if only is not None else {}
 
     def cached_or_download() -> str:
+        cached = _cached_hf_snapshot(model, revision, only)
+        if cached is not None:
+            return cached
         from huggingface_hub import snapshot_download
 
         try:
@@ -975,6 +999,144 @@ def render_chat(tokenizer, system: str, user: str) -> str:
     )
 
 
+PE_EAGER_METAL_LIBS = (
+    "fa_aux,fa_f16,fa_vec_f16,mul_mv,mul_mv_mma,mul_mm,"
+    "softmax,norm,unary,binbcast,reduce,rope,ssm,misc"
+)
+
+
+def _special_token_str(value) -> str | None:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and isinstance(value.get("content"), str):
+        return value["content"]
+    return None
+
+
+class _EngineTokenizer:
+    """Lightweight tokenizer backed by `pe` (`tokenize`/`detok` RPCs) + Jinja2 chat template.
+
+    Avoids importing `mlx`, `mlx_lm`, `transformers`, `tokenizers`, and `numpy`, and avoids
+    loading a duplicate 17+ MB `tokenizer.json` on the native `pe` path (~150-250 MiB saved).
+    """
+
+    def __init__(self, model_dir: str, engine: RefinerEngine):
+        if not callable(getattr(engine, "call", None)):
+            raise TypeError("engine does not support RPC tokenization")
+        tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+        if not os.path.isfile(tok_cfg_path):
+            raise FileNotFoundError(tok_cfg_path)
+        with open(tok_cfg_path, encoding="utf-8") as handle:
+            tok_cfg = json.load(handle)
+        template = None
+        jinja_path = os.path.join(model_dir, "chat_template.jinja")
+        if os.path.isfile(jinja_path):
+            with open(jinja_path, encoding="utf-8") as handle:
+                template = handle.read()
+        elif isinstance(tok_cfg.get("chat_template"), str):
+            template = tok_cfg["chat_template"]
+        if not template:
+            raise ValueError("missing chat_template")
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False)
+
+        def _raise_exception(msg: str) -> None:
+            raise ValueError(msg)
+
+        env.globals["raise_exception"] = _raise_exception
+        self._template = env.from_string(template)
+        self.chat_template = template
+        self.bos_token = _special_token_str(tok_cfg.get("bos_token"))
+        self.eos_token = _special_token_str(tok_cfg.get("eos_token"))
+        self._engine = engine
+        eos_ids: set[int] = set()
+        for filename in ("generation_config.json", "config.json"):
+            cfg_path = os.path.join(model_dir, filename)
+            if os.path.isfile(cfg_path):
+                try:
+                    with open(cfg_path, encoding="utf-8") as handle:
+                        raw_eos = json.load(handle).get("eos_token_id")
+                    if isinstance(raw_eos, int):
+                        eos_ids.add(raw_eos)
+                    elif isinstance(raw_eos, list):
+                        eos_ids.update(int(x) for x in raw_eos if isinstance(x, int))
+                except (OSError, ValueError):
+                    pass
+        if getattr(engine, "eos_id", None) is not None:
+            eos_ids.add(int(engine.eos_id))
+        if not eos_ids and self.eos_token:
+            probe_eos = engine.call(
+                {"op": "tokenize", "text": self.eos_token, "add_special": 0}
+            )
+            if probe_eos.get("ok") and probe_eos.get("ids"):
+                eos_ids.add(int(probe_eos["ids"][-1]))
+        if not eos_ids:
+            raise ValueError("could not determine eos_token_id")
+        self.eos_token_ids = eos_ids
+        self.eos_token_id = min(eos_ids)
+        self._bos_id = getattr(engine, "bos_id", None)
+        probe = engine.call({"op": "tokenize", "text": "hello", "add_special": 0})
+        if not probe.get("ok") or not isinstance(probe.get("ids"), list):
+            raise RuntimeError(f"engine tokenize failed: {probe}")
+        self._strip_bos = (
+            self._bos_id is not None
+            and bool(probe["ids"])
+            and probe["ids"][0] == self._bos_id
+        )
+        # Verify template rendering works before committing to the lightweight path.
+        self.apply_chat_template(
+            [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+
+    def apply_chat_template(
+        self,
+        messages,
+        add_generation_prompt: bool = True,
+        tokenize: bool = False,
+        **kwargs,
+    ):
+        rendered = self._template.render(
+            messages=messages,
+            add_generation_prompt=add_generation_prompt,
+            bos_token=self.bos_token or "",
+            eos_token=self.eos_token or "",
+            **kwargs,
+        )
+        if tokenize:
+            return self.encode(rendered, add_special_tokens=False)
+        return rendered
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        if not text:
+            return []
+        res = self._engine.call(
+            {
+                "op": "tokenize",
+                "text": text,
+                "add_special": 1 if add_special_tokens else 0,
+            }
+        )
+        if not res.get("ok"):
+            raise RuntimeError(f"engine tokenize failed: {res}")
+        ids = [int(i) for i in res.get("ids", [])]
+        if not add_special_tokens and self._strip_bos and ids and ids[0] == self._bos_id:
+            return ids[1:]
+        return ids
+
+    def decode(self, ids) -> str:
+        id_list = [int(i) for i in ids]
+        if not id_list:
+            return ""
+        res = self._engine.call({"op": "detok", "ids": id_list})
+        if not res.get("ok"):
+            raise RuntimeError(f"engine detok failed: {res}")
+        return str(res.get("text", ""))
+
+
 class RefinerEngine:
     """The native refiner engine as a child process: one JSON line per request
     on its stdin, one reply line on its stdout. It exits when stdin closes, so
@@ -995,18 +1157,24 @@ class RefinerEngine:
             if spec is None:
                 raise RuntimeError("no refiner engine binary")
             command, env = spec
+        proc_env = dict(os.environ if env is None else env)
+        proc_env.setdefault("GGML_METAL_EAGER_LIBS", PE_EAGER_METAL_LIBS)
+        proc_env.setdefault("GGML_METAL_RESIDENCY_KEEP_ALIVE_S", "10")
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
             bufsize=1,
-            env=env,
+            env=proc_env,
         )
         ready = self._reply(ready_timeout)
         if not ready.get("ready"):
             raise RuntimeError(f"refiner engine did not start: {ready}")
         self.init_seconds = float(ready.get("init_s", 0.0))
+        self.bos_id = ready.get("bos_id")
+        self.eos_id = ready.get("eos_id")
+        self._supports_trim = True
 
     def close(self) -> None:
         try:
@@ -1054,6 +1222,20 @@ class RefinerEngine:
         self, prompt: str, max_tokens: int, timeout: float | None = None
     ) -> dict:
         return self.call({"max_tokens": max_tokens, "prompt": prompt}, timeout)
+
+    def trim(self) -> bool:
+        """Ask `pe` to release/mark volatile idle Metal buffers without unloading weights."""
+        if not self._supports_trim or self.process.poll() is not None:
+            return False
+        try:
+            res = self.call({"op": "trim"}, timeout=2.0)
+        except Exception:  # noqa: BLE001
+            self._supports_trim = False
+            return False
+        if not res.get("ok"):
+            self._supports_trim = False
+            return False
+        return True
 
 
 def register_vendored_models() -> None:
@@ -1236,25 +1418,41 @@ def main() -> None:
             "status": {"state": "loading", "message": "Loading the correction model"},
         }
     )
-    try:
-        import huggingface_hub  # noqa: F401 - fail here, not mid-download
-        import mlx.core as mx
-        from mlx_lm import load
-        from mlx_lm.generate import stream_generate
-        from mlx_lm.models.cache import make_prompt_cache
-        from mlx_lm.sample_utils import make_sampler
+    mx = None
+    load = None
+    stream_generate = None
+    make_prompt_cache = None
+    make_sampler = None
 
-        register_vendored_models()
-    except Exception as error:  # noqa: BLE001 - report to the engine, never crash silently
-        emit({"ok": False, "error": f"correction runtime import failed: {error}"})
-        return
+    def init_mlx_runtime() -> bool:
+        """Import MLX/mlx-lm and apply the cache limit only when the MLX fallback is needed."""
+        nonlocal mx, load, stream_generate, make_prompt_cache, make_sampler
+        if mx is not None:
+            return True
+        try:
+            import huggingface_hub  # noqa: F401 - fail here, not mid-download
+            import mlx.core as _mx
+            from mlx_lm import load as _load
+            from mlx_lm.generate import stream_generate as _stream_generate
+            from mlx_lm.models.cache import make_prompt_cache as _make_prompt_cache
+            from mlx_lm.sample_utils import make_sampler as _make_sampler
 
-    # Issue #27 (fix from outside PR #33): MLX keeps freed GPU buffers in a cache
-    # it only reuses for a request of nearly the same size, and its default limit
-    # is effectively unbounded, so dictations of varying length grew this process
-    # by about 1 GB each. The limit caps idle buffers only, not what a request
-    # needs; asr_server.py sets the same one.
-    mx.set_cache_limit(POLISH_MLX_CACHE_LIMIT)
+            register_vendored_models()
+        except Exception as error:  # noqa: BLE001 - report to the engine, never crash silently
+            emit({"ok": False, "error": f"correction runtime import failed: {error}"})
+            return False
+        mx = _mx
+        load = _load
+        stream_generate = _stream_generate
+        make_prompt_cache = _make_prompt_cache
+        make_sampler = _make_sampler
+        # Issue #27 (fix from outside PR #33): MLX keeps freed GPU buffers in a cache
+        # it only reuses for a request of nearly the same size, and its default limit
+        # is effectively unbounded, so dictations of varying length grew this process
+        # by about 1 GB each. The limit caps idle buffers only, not what a request
+        # needs; asr_server.py sets the same one.
+        mx.set_cache_limit(POLISH_MLX_CACHE_LIMIT)
+        return True
 
     print(f"model: {args.model}@{args.revision[:7]}", file=sys.stderr)
     try:
@@ -1291,6 +1489,7 @@ def main() -> None:
     engine = None
     engine_fallback = None
     model = None
+    tokenizer = None
     if engine_spec is not None:
         emit(
             {
@@ -1302,10 +1501,13 @@ def main() -> None:
             }
         )
         try:
-            from mlx_lm.utils import load_tokenizer
-
-            tokenizer = load_tokenizer(local_dir)
             engine = RefinerEngine(local_dir, engine_config, *engine_spec)
+            try:
+                tokenizer = _EngineTokenizer(local_dir, engine)
+            except Exception:  # noqa: BLE001 - fall back to HF tokenizer if template/RPC unsupported
+                from mlx_lm.utils import load_tokenizer
+
+                tokenizer = load_tokenizer(local_dir)
             # One literal request before anything else: a Mac whose GPU the
             # engine has never been tuned on must produce real text here, or
             # the MLX weights in the same directory take over.
@@ -1326,6 +1528,7 @@ def main() -> None:
             if engine is not None:
                 engine.close()
                 engine = None
+            tokenizer = None
             if not has_mlx_weights(local_dir) and os.path.isdir(args.model):
                 emit({"ok": False, "error": f"refiner engine start failed: {error}"})
                 return
@@ -1333,6 +1536,8 @@ def main() -> None:
     if engine_config is not None and engine_spec is None and engine_fallback is None:
         engine_fallback = "no engine binary"
     if engine is None:
+        if not init_mlx_runtime():
+            return
         if not has_mlx_weights(local_dir) and not os.path.isdir(args.model):
             emit(
                 {
@@ -1422,7 +1627,7 @@ def main() -> None:
         )
         print(f"profile: {describe_profile(profile_report)}", file=sys.stderr)
 
-    sampler = make_sampler(temp=0.0)
+    sampler = make_sampler(temp=0.0) if engine is None else None
 
     think_prefill = think_prefill_for(tokenizer)
 
@@ -2195,6 +2400,9 @@ def main() -> None:
         if command == "stream_reset":
             stream_reset()
             return True
+        if command == "trim":
+            trim_idle()
+            return True
         if command == "run":
             text = request.get("inputText") or ""
             if not text.strip():
@@ -2267,6 +2475,29 @@ def main() -> None:
         emit({"ok": False, "error": f"unknown command: {command}"})
         return True
 
+    def trim_idle() -> None:
+        if stream is not None:
+            stream.reset()
+            if engine is not None:
+                if hasattr(stream.e, "close"):
+                    try:
+                        stream.e.close()
+                    except Exception:  # noqa: BLE001
+                        stream.e.invalidate()
+            else:
+                stream.e.rollback(len(stream_prefix))
+                if hasattr(stream.e, "trim_idle"):
+                    stream.e.trim_idle()
+        if engine is not None:
+            if hasattr(engine, "trim"):
+                engine.trim()
+        elif mx is not None and callable(getattr(mx, "clear_cache", None)):
+            try:
+                mx.clear_cache()
+            except Exception:  # noqa: BLE001, S110 - best-effort cache trim
+                pass
+        gc.collect()
+
     try:  # run as sidecar/polish_server.py (sidecar dir on sys.path) or imported as a package
         from linereader import LineReader
     except ImportError:
@@ -2277,6 +2508,11 @@ def main() -> None:
     reader = LineReader((PROTOCOL_IN or sys.stdin).fileno())
     queue: list = []
     pending_commit = None
+    try:
+        idle_trim_s = float(os.environ.get("PHONON_IDLE_TRIM_S", "30"))
+    except ValueError:
+        idle_trim_s = 30.0
+    trimmed_idle = False
 
     def is_commit(request) -> bool:
         return isinstance(request, dict) and request.get("command") == "stream_commit"
@@ -2296,43 +2532,67 @@ def main() -> None:
                     pending_commit = None
                 queue.append(message)
 
-    while True:
-        if not queue:
-            take(reader.poll(None if pending_commit is None else 0.0))
-            if reader.eof and not queue and pending_commit is None:
-                break
-        if queue:
-            if not handle(queue.pop(0)):
-                break
-            continue
-        if pending_commit is None:
-            continue
-        request, pending_commit = pending_commit, None
-        text = request.get("inputText") or ""
-        if not text.strip():
-            continue
+    try:
+        while True:
+            if not queue:
+                if pending_commit is not None:
+                    poll_timeout = 0.0
+                elif idle_trim_s > 0 and not trimmed_idle:
+                    poll_timeout = idle_trim_s
+                else:
+                    poll_timeout = None
+                polled = reader.poll(poll_timeout)
+                take(polled)
+                if reader.eof and not queue and pending_commit is None:
+                    break
+                if not polled and not queue and pending_commit is None and poll_timeout is not None:
+                    trim_idle()
+                    trimmed_idle = True
+                    continue
+            if queue:
+                req = queue.pop(0)
+                cmd_name = req.get("command") if isinstance(req, dict) else None
+                if cmd_name == "trim":
+                    trim_idle()
+                    trimmed_idle = True
+                    continue
+                if cmd_name not in ("status", "shutdown"):
+                    trimmed_idle = False
+                if not handle(req):
+                    break
+                continue
+            if pending_commit is None:
+                continue
+            trimmed_idle = False
+            request, pending_commit = pending_commit, None
+            text = request.get("inputText") or ""
+            if not text.strip():
+                continue
 
-        def should_abort() -> bool:
-            take(reader.poll(0.0))
-            return bool(queue)
+            def should_abort() -> bool:
+                take(reader.poll(0.0))
+                return bool(queue)
 
-        context = request.get("context")
-        grounded_text, mode, _style_plan, _prepared, _req_meta = prepare_refiner_request(
-            text,
-            mode_lines,
-            mode_table,
-            context,
-            context_lines,
-            refiner=refiner,
-            lexicon=english_lexicon,
-        )
-        try:
-            emit(stream_commit(grounded_text, should_abort, mode, draft_request(context)))
-        except Exception as error:  # noqa: BLE001
-            # A failed background commit must not surface as a correction error.
-            stream_reset(lost=True)
-            emit({"ok": True, "stream": {"error": str(error)}})
-            traceback.print_exc(file=sys.stderr)
+            context = request.get("context")
+            grounded_text, mode, _style_plan, _prepared, _req_meta = prepare_refiner_request(
+                text,
+                mode_lines,
+                mode_table,
+                context,
+                context_lines,
+                refiner=refiner,
+                lexicon=english_lexicon,
+            )
+            try:
+                emit(stream_commit(grounded_text, should_abort, mode, draft_request(context)))
+            except Exception as error:  # noqa: BLE001
+                # A failed background commit must not surface as a correction error.
+                stream_reset(lost=True)
+                emit({"ok": True, "stream": {"error": str(error)}})
+                traceback.print_exc(file=sys.stderr)
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 if __name__ == "__main__":
