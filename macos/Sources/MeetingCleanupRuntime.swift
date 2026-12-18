@@ -519,12 +519,14 @@ final class LlamaServerRuntime: MeetingCleanupRuntime {
         throw Failure.startTimeout
     }
 
+    private static let session = URLSession(configuration: .ephemeral)
+
     private func healthy() async -> Bool {
         if let probe { return await probe(port) }
         guard let url = URL(string: "http://127.0.0.1:\(port)/health") else { return false }
         var request = URLRequest(url: url)
         request.timeoutInterval = 2
-        guard let (_, response) = try? await URLSession.shared.data(for: request) else { return false }
+        guard let (_, response) = try? await Self.session.data(for: request) else { return false }
         return (response as? HTTPURLResponse)?.statusCode == 200
     }
 
@@ -542,7 +544,7 @@ final class LlamaServerRuntime: MeetingCleanupRuntime {
             "chat_template_kwargs": ["enable_thinking": false],
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let send = self.send ?? { request in try await URLSession.shared.data(for: request).0 }
+        let send = self.send ?? { request in try await Self.session.data(for: request).0 }
         let started = clock.mark()
         let data = try await withThrowingTaskGroup(of: Data?.self) { group -> Data in
             group.addTask { try await send(request) }

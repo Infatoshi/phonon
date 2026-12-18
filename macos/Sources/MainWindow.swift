@@ -89,17 +89,27 @@ enum NativeAppPage: String, CaseIterable, Identifiable {
 /// is unknown or not installed.
 @MainActor
 enum AppIcons {
-    private static var icons: [String: NSImage] = [:]
+    private static let icons: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
     private static var names: [String: String] = [:]
     static let generic: NSImage = NSWorkspace.shared.icon(for: .applicationBundle)
 
     static func icon(_ bundleID: String?) -> NSImage {
         guard let bundleID, !bundleID.isEmpty else { return generic }
-        if let cached = icons[bundleID] { return cached }
+        let key = bundleID as NSString
+        if let cached = icons.object(forKey: key) { return cached }
         let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
             .map { NSWorkspace.shared.icon(forFile: $0.path) } ?? generic
-        icons[bundleID] = icon
+        icons.setObject(icon, forKey: key)
         return icon
+    }
+
+    static func clearCache() {
+        icons.removeAllObjects()
+        names.removeAll(keepingCapacity: false)
     }
 
     static func name(_ bundleID: String?, fallback: String? = nil) -> String {

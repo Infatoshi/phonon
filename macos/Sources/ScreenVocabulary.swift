@@ -393,11 +393,15 @@ struct ScreenVocabularySession {
 /// stored or recalled.
 struct ScreenVocabularyLRU {
     let maxTermsPerApp: Int
+    let maxApps: Int
     /// Terms stored oldest-to-newest per normalized bundle ID.
     private var termsByApp: [String: [String]] = [:]
+    /// Normalized bundle IDs ordered oldest-to-newest for LRU eviction.
+    private var appOrder: [String] = []
 
-    init(maxTermsPerApp: Int = 50) {
+    init(maxTermsPerApp: Int = 50, maxApps: Int = 64) {
         self.maxTermsPerApp = max(0, maxTermsPerApp)
+        self.maxApps = max(1, maxApps)
     }
 
     /// Record terms observed in `bundleID` (and optional browser `host`).
@@ -423,6 +427,12 @@ struct ScreenVocabularyLRU {
         }
         if !entries.isEmpty {
             termsByApp[appKey] = entries
+            appOrder.removeAll { $0 == appKey }
+            appOrder.append(appKey)
+            while appOrder.count > maxApps {
+                let evicted = appOrder.removeFirst()
+                termsByApp.removeValue(forKey: evicted)
+            }
         }
     }
 

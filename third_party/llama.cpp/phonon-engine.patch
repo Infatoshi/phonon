@@ -76,7 +76,7 @@ diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml
 index 597c126..ae6ef55 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
-@@ -82,6 +82,32 @@
+@@ -82,6 +82,32 @@ struct ggml_metal {
      // error state - set when a command buffer fails during synchronize
      // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
      bool has_error;
@@ -157,7 +157,7 @@ index 597c126..ae6ef55 100644
      for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
          if (ctx->cmd_bufs[i].obj) {
              [ctx->cmd_bufs[i].obj release];
-@@ -251,11 +311,87 @@ void ggml_metal_free(ggml_metal_t ctx) {
+@@ -251,11 +311,87 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
      return ctx->name;
  }
  
@@ -819,7 +819,7 @@ diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-
 index 451f652..4ac210a 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -181,6 +181,14 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
+@@ -181,6 +181,14 @@ struct ggml_metal_library {
      ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
  
      NSLock * lock;
@@ -3039,7 +3039,7 @@ index b21c53b..7d19be5 100644
  
  // Batched version: each threadgroup processes multiple tokens for better efficiency
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 33ad784..0d6eaf9 100644
+index 33ad784..a3bf26b 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -10,6 +10,9 @@
@@ -3052,6 +3052,15 @@ index 33ad784..0d6eaf9 100644
  #include "llama-ext.h"
  #include "llama-sampler.h"
  #include "llama.h"
+@@ -588,7 +591,7 @@ llama_context::~llama_context() {
+     synchronize();
+ 
+     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
+-    if (!model.no_alloc() && !opt_ctx) {
++    if (sched && !model.no_alloc() && !opt_ctx) {
+         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+             ggml_backend_t             backend = backend_ptrs[i];
+             ggml_backend_buffer_type_t buft    = backend_buft[i];
 @@ -1522,7 +1525,19 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
@@ -3168,7 +3177,74 @@ index 33ad784..0d6eaf9 100644
          // [TAG_EXTRACT_TARGET_EMBEDDINGS]
          bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
  
-@@ -4740,3 +4789,104 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
+@@ -2257,7 +2306,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     const auto n_embd     = hparams.n_embd;
+     const auto n_embd_out = hparams.n_embd_out();
+ 
+-    bool has_logits     = !cparams.embeddings || graph_has_logits;
++    bool has_logits     = (!cparams.embeddings || graph_has_logits) && !(phonon_argmax_only && phonon_ids_only);
+     bool has_embd       = cparams.embeddings;
+     bool has_embd_nextn = cparams.embeddings_nextn;
+ 
+@@ -2304,6 +2353,26 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+         (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
+         (                                                                         backend_token_count) * sizeof(llama_token);
+ 
++    if (new_size == 0) {
++        logits     = {nullptr, 0};
++        embd       = {nullptr, 0};
++        embd_nextn = {nullptr, 0};
++        for (auto & layer_inp : embd_layer_inp) {
++            layer_inp = {nullptr, 0};
++        }
++        sampling.logits     = {nullptr, 0};
++        sampling.probs      = {nullptr, 0};
++        sampling.sampled    = {nullptr, 0};
++        sampling.candidates = {nullptr, 0};
++        sampling.logits_count.clear();
++        sampling.probs_count.clear();
++        sampling.candidates_count.clear();
++        std::fill(output_ids.begin(), output_ids.end(), -1);
++        this->n_outputs = 0;
++        GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
++        return n_outputs_max;
++    }
++
+     // alloc only when more than the current capacity is required
+     // TODO: also consider shrinking the buffer
+     if (!buf_output || prev_size < new_size) {
+@@ -3735,17 +3804,19 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+             ret[buft].context += size;
+         }
+     }
+-    if (model.no_alloc()) {
+-        for (size_t i = 0; i < backends.size(); ++i) {
+-            ggml_backend_t             backend = backends[i].get();
+-            ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
+-            ret[buft].compute += backend_buf_exp_size[i];
+-        }
+-    } else {
+-        for (const auto & backend_ptr : backends) {
+-            ggml_backend_t             backend = backend_ptr.get();
+-            ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
+-            ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
++    if (sched) {
++        if (model.no_alloc()) {
++            for (size_t i = 0; i < backends.size(); ++i) {
++                ggml_backend_t             backend = backends[i].get();
++                ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
++                ret[buft].compute += backend_buf_exp_size[i];
++            }
++        } else {
++            for (const auto & backend_ptr : backends) {
++                ggml_backend_t             backend = backend_ptr.get();
++                ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
++                ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
++            }
+         }
+     }
+     return ret;
+@@ -4740,3 +4811,135 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
  llama_context * llama_get_ctx_other(struct llama_context * ctx) {
      return ctx->get_cparams().ctx_other;
  }
@@ -3181,6 +3257,37 @@ index 33ad784..0d6eaf9 100644
 +    if (ctx->phonon_argmax_only != on) {
 +        ctx->phonon_argmax_only = on;
 +        ctx->phonon_need_reserve();
++    }
++}
++
++void llama_context::phonon_trim() {
++    synchronize();
++    phonon_res = nullptr;
++    for (auto & res : gf_res_prev) {
++        res.reset();
++    }
++    gf_res_prev_active = nullptr;
++    gf_res_reserve.reset();
++    sched.reset();
++    sched_need_reserve = true;
++    buf_output.reset();
++    logits     = {nullptr, 0};
++    embd       = {nullptr, 0};
++    embd_nextn = {nullptr, 0};
++    for (auto & layer_inp : embd_layer_inp) {
++        layer_inp = {nullptr, 0};
++    }
++    sampling.logits     = {nullptr, 0};
++    sampling.probs      = {nullptr, 0};
++    sampling.sampled    = {nullptr, 0};
++    sampling.candidates = {nullptr, 0};
++    phonon_ids.clear();
++    phonon_ids.shrink_to_fit();
++}
++
++void llama_phonon_trim(struct llama_context * ctx) {
++    if (ctx) {
++        ctx->phonon_trim();
 +    }
 +}
 +
@@ -3274,10 +3381,10 @@ index 33ad784..0d6eaf9 100644
 +    return true;
 +}
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 6938fb1..7c1c088 100644
+index 6938fb1..efe54a7 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -262,6 +262,16 @@ public:
+@@ -262,6 +262,18 @@ public:
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
@@ -3285,6 +3392,8 @@ index 6938fb1..7c1c088 100644
 +    const llm_graph_result * phonon_res = nullptr;
 +    // phonon: re-plan the compute buffers at the next decode (the graph's outputs changed: llama_phonon_capture_bx)
 +    void phonon_need_reserve() { sched_need_reserve = true; }
++    // phonon: release idle compute and host output buffers; next decode re-reserves automatically
++    void phonon_trim();
 +    // phonon: device argmax (llama_phonon_set_argmax): the graph also computes the argmax of each logits row and decode
 +    // copies those ids; with phonon_ids_only it skips the logits rows themselves
 +    bool phonon_argmax_only = false;
@@ -3295,10 +3404,10 @@ index 6938fb1..7c1c088 100644
      llm_graph_result * get_gf_res_prev();
  
 diff --git a/src/llama-ext.h b/src/llama-ext.h
-index fcd91e9..1a2e289 100644
+index fcd91e9..84c005c 100644
 --- a/src/llama-ext.h
 +++ b/src/llama-ext.h
-@@ -166,6 +166,33 @@ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uin
+@@ -166,6 +166,37 @@ LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uin
  
  LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
  
@@ -3323,6 +3432,10 @@ index fcd91e9..1a2e289 100644
 +LLAMA_API void llama_phonon_set_ids_only(struct llama_context * ctx, bool on);
 +LLAMA_API const int32_t * llama_phonon_argmax_ids(struct llama_context * ctx, int32_t * n);
 +LLAMA_API bool llama_phonon_copy_bx(struct llama_context * ctx, int32_t il, int32_t n_tokens, float * dst, size_t dst_stride);
++
++// phonon: release the backend scheduler's compute buffers and host output buffer while idle;
++// the next decode re-reserves them transparently via sched_reserve() / output_reserve().
++LLAMA_API void llama_phonon_trim(struct llama_context * ctx);
 +
 +// keep positions [0, n_pos) of seq 0: attention K/V past them are removed; each short-conv layer's state is set to
 +// conv_states[il] (d_conv x n_embd f32, element t + d_conv * channel: the conv inputs of positions n_pos - d_conv ..

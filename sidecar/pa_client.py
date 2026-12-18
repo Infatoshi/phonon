@@ -10,6 +10,8 @@ off for the rest of the session (one log line), so a failing GPU path never cost
 
 from __future__ import annotations
 
+import dataclasses
+import gc
 import os
 import select
 import struct
@@ -23,6 +25,108 @@ SNAP = os.path.expanduser(
     "~/.cache/huggingface/hub/models--mlx-community--parakeet-tdt-0.6b-v2/snapshots/"
     "8ae155301e23d820d82aa60d24817c900e69e487"
 )
+_SENTENCE_END = (".", "!", "?", "。", "！", "？", "…")
+_PA_OP_TRIM = 0xFFFFFFFD
+
+
+@dataclasses.dataclass
+class _PreprocessConfig:
+    sample_rate: int = 16000
+    normalize: str = "per_feature"
+    window_size: float = 0.025
+    window_stride: float = 0.01
+    window: str = "hann"
+    features: int = 128
+    n_fft: int = 512
+    dither: float = 0.0
+    pad_to: int = 0
+    pad_value: float = 0.0
+    preemph: float | None = 0.97
+    mag_power: float = 2.0
+
+
+@dataclasses.dataclass
+class AlignedToken:
+    id: int
+    start: float
+    duration: float
+    confidence: float = 1.0
+    text: str = ""
+
+    @property
+    def end(self) -> float:
+        return self.start + self.duration
+
+
+@dataclasses.dataclass
+class AlignedSentence:
+    text: str
+    tokens: list
+    start: float
+    end: float
+    duration: float
+    confidence: float
+
+
+@dataclasses.dataclass
+class AlignedResult:
+    text: str
+    sentences: list
+
+
+def _aligned_token_cls():
+    mod = sys.modules.get("parakeet_mlx.alignment")
+    return getattr(mod, "AlignedToken", AlignedToken) if mod is not None else AlignedToken
+
+
+def _decode_piece(token_id: int, vocabulary) -> str:
+    if 0 <= token_id < len(vocabulary):
+        piece = vocabulary[token_id]
+        if piece == "<unk>":
+            return ""
+        return piece.replace("▁", " ")
+    return ""
+
+
+def _tokens_to_result(tokens: list) -> AlignedResult:
+    sentences: list[AlignedSentence] = []
+    cur: list = []
+    for tok in tokens:
+        cur.append(tok)
+        stripped = tok.text.strip()
+        if stripped and stripped.endswith(_SENTENCE_END):
+            sentences.append(_make_sentence(cur))
+            cur = []
+    if cur:
+        sentences.append(_make_sentence(cur))
+    full_text = " ".join(s.text for s in sentences if s.text).strip()
+    return AlignedResult(text=full_text, sentences=sentences)
+
+
+def _make_sentence(tokens: list) -> AlignedSentence:
+    start = tokens[0].start
+    end = tokens[-1].start + tokens[-1].duration
+    conf = sum(t.confidence for t in tokens) / len(tokens)
+    text = "".join(t.text for t in tokens).strip()
+    return AlignedSentence(
+        text=text,
+        tokens=list(tokens),
+        start=start,
+        end=end,
+        duration=max(0.0, end - start),
+        confidence=conf,
+    )
+
+
+def _clear_mlx_cache_if_loaded() -> None:
+    mx = sys.modules.get("mlx.core")
+    if mx is not None:
+        clear = getattr(mx, "clear_cache", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:  # noqa: BLE001, S110 - best-effort cache trim
+                pass
 
 
 class LightModel:
@@ -30,10 +134,7 @@ class LightModel:
     durations, time_ratio. The MLX model (preprocessor config, generate) loads lazily, only for the fallback."""
 
     def __init__(self, snap=SNAP):
-        import dataclasses
         import json
-
-        from parakeet_mlx.audio import PreprocessArgs
 
         with open(f"{snap}/config.json") as f:
             c = json.load(f)
@@ -41,24 +142,47 @@ class LightModel:
         self.vocabulary = c["joint"]["vocabulary"]
         self.durations = c["decoding"]["durations"]
         p = c["preprocessor"]
+        self._preprocessor_raw = dict(p)
         self.time_ratio = (
             c["encoder"]["subsampling_factor"]
             / p["sample_rate"]
             * int(p["window_stride"] * p["sample_rate"])
         )
-        # the preprocessor config without the model (sample_rate for the wav reader, get_logmel for the fallback)
-        names = {f.name for f in dataclasses.fields(PreprocessArgs)}
-        self.preprocessor_config = PreprocessArgs(
+        # Pure-Python preprocessor metadata so Metal ASR never imports parakeet_mlx or mlx on startup.
+        names = {f.name for f in dataclasses.fields(_PreprocessConfig)}
+        self.preprocessor_config = _PreprocessConfig(
             **{k: v for k, v in p.items() if k in names}
         )
+        self._mlx_pre = None
         self._m = None
+
+    def mlx_preprocessor_config(self):
+        if self._mlx_pre is None:
+            from parakeet_mlx.audio import PreprocessArgs
+
+            names = {f.name for f in dataclasses.fields(PreprocessArgs)}
+            self._mlx_pre = PreprocessArgs(
+                **{k: v for k, v in self._preprocessor_raw.items() if k in names}
+            )
+        return self._mlx_pre
 
     def _full(self):
         if self._m is None:
+            import mlx.core as mx
             from parakeet_mlx import from_pretrained
 
+            mx.set_cache_limit(1 << 30)
             self._m = from_pretrained(self.snap)
         return self._m
+
+    def evict(self) -> bool:
+        """Drop a lazily-loaded MLX fallback model when Metal pa is active again."""
+        if self._m is None:
+            return False
+        self._m = None
+        gc.collect()
+        _clear_mlx_cache_if_loaded()
+        return True
 
     def generate(self, mel):
         return self._full().generate(mel)
@@ -68,6 +192,57 @@ class LightModel:
         if name.startswith("_"):
             raise AttributeError(name)
         return getattr(self._full(), name)
+
+
+class _MetalPreviewStream:
+    """Drop-in context manager for model.transcribe_stream() backed by MetalParakeet.
+
+    Used by startup warmup_stream and non-segment streaming (<16 GB Macs) so neither path
+    falls through LightModel.__getattr__ and loads a second 1.24 GB MLX copy of Parakeet.
+    """
+
+    accepts_numpy = True
+
+    def __init__(self, metal: MetalParakeet):
+        self._metal = metal
+        self._chunks: list[np.ndarray] = []
+        self._total = 0
+        self._prefix_text = ""
+        self.result = AlignedResult(text="", sentences=[])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._chunks.clear()
+        self._total = 0
+        self._prefix_text = ""
+        return False
+
+    def add_audio(self, chunk) -> None:
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return
+        self._chunks.append(arr)
+        self._total += arr.size
+        sr = getattr(self._metal.model.preprocessor_config, "sample_rate", 16000)
+        # Stay under Metal pa's 82 s window cap by committing the current text past 75 s.
+        max_samples = min(int(75.0 * sr), max(1600, self._metal.max_mel * 160 - 272))
+        if self._total > max_samples:
+            if self.result.text:
+                self._prefix_text = (
+                    f"{self._prefix_text} {self.result.text}".strip()
+                    if self._prefix_text
+                    else self.result.text
+                )
+            self._chunks = [arr]
+            self._total = arr.size
+        window = self._chunks[0] if len(self._chunks) == 1 else np.concatenate(self._chunks)
+        res = self._metal.transcribe_samples(window)
+        text = (getattr(res, "text", "") or "").strip()
+        if self._prefix_text:
+            text = f"{self._prefix_text} {text}".strip() if text else self._prefix_text
+        self.result = AlignedResult(text=text, sentences=getattr(res, "sentences", []))
 
 
 class MetalParakeet:
@@ -130,6 +305,7 @@ class MetalParakeet:
         self.p = self._spawn()
         self.last_ms = (0.0, 0.0, 0.0)
         self.last_spans, self.last_boost = [], (0, 0)
+        self._supports_trim = True
 
     def _spawn(self):
         return subprocess.Popen(
@@ -165,9 +341,36 @@ class MetalParakeet:
             "screen_terms",
             "last_rescore",
             "_encode",
+            "_supports_trim",
         ):
             raise AttributeError(name)
         return getattr(self.model, name)
+
+    def transcribe_stream(self, context_size=(128, 64)):
+        """Stream preview via Metal pa when active; delegate to MLX only if pa is dead."""
+        if self.dead:
+            return self.model.transcribe_stream(context_size=context_size)
+        return _MetalPreviewStream(self)
+
+    def trim(self) -> bool:
+        """Mark pa's Metal arena volatile/compact and evict any lazily-loaded MLX fallback."""
+        evicted = False
+        if hasattr(self.model, "evict"):
+            evicted = bool(self.model.evict())
+        else:
+            _clear_mlx_cache_if_loaded()
+        if self.dead or not self._supports_trim or self.p is None or self.p.poll() is not None:
+            return evicted
+        try:
+            self.p.stdin.write(struct.pack("<I", _PA_OP_TRIM))
+            self.p.stdin.flush()
+            (status,) = struct.unpack("<I", self._read(4, first=True, timeout_s=1.0))
+            return status == 0 or evicted
+        except Exception:  # noqa: BLE001 - older pa helper without trim opcode
+            self._supports_trim = False
+            self._stop_proc(stuck=True)
+            self.p = None
+            return evicted
 
     def set_terms(self, terms, entries=None):
         """Use these dictionary terms (canonical spellings) from the next window on; an empty list turns the
@@ -510,20 +713,52 @@ class MetalParakeet:
         if rows is None:  # a window within capacity that pa could not decode
             self._recover_or_off("pa could not decode a window")
             return None
+        if self._consecutive_failures > 0 and hasattr(self.model, "evict"):
+            # Recovered after a transient MLX fallback: drop the duplicate MLX weights.
+            self.model.evict()
         self._consecutive_failures = 0
         return rows
 
-    def transcribe_samples(self, samples):
-        import mlx.core as mx
-        from parakeet_mlx import tokenizer
-        from parakeet_mlx.alignment import (
-            AlignedToken,
-            sentences_to_result,
-            tokens_to_sentences,
-        )
-        from parakeet_mlx.audio import get_logmel
-        from parakeet_mlx.parakeet import DecodingConfig
+    def _transcribe_long_metal(self, samples: np.ndarray):
+        """Chunk audio longer than pa's window capacity across pa so MLX is not dual-loaded."""
+        sr = getattr(self.model.preprocessor_config, "sample_rate", 16000)
+        max_chunk = min(int(75.0 * sr), max(1600, self.max_mel * 160 - 272))
+        token_cls = _aligned_token_cls()
+        all_tokens = []
+        offset = 0
+        while offset < len(samples):
+            chunk = samples[offset : offset + max_chunk]
+            res = self.transcribe_samples(chunk)
+            if self.dead:
+                return self._mlx_fallback(samples)
+            shift_s = offset / sr
+            for sent in getattr(res, "sentences", None) or []:
+                for tok in getattr(sent, "tokens", None) or []:
+                    all_tokens.append(
+                        token_cls(
+                            tok.id,
+                            start=tok.start + shift_s,
+                            duration=tok.duration,
+                            confidence=tok.confidence,
+                            text=tok.text,
+                        )
+                    )
+            offset += max_chunk
+        return _tokens_to_result(all_tokens)
 
+    def _mlx_fallback(self, samples: np.ndarray):
+        import mlx.core as mx
+        from parakeet_mlx.audio import get_logmel
+
+        m = self.model
+        pre = (
+            m.mlx_preprocessor_config()
+            if hasattr(m, "mlx_preprocessor_config")
+            else m.preprocessor_config
+        )
+        return m.generate(get_logmel(mx.array(samples, dtype=mx.float32), pre))[0]
+
+    def transcribe_samples(self, samples):
         m = self.model
         if len(samples) < 1600:  # as asr_server.transcribe_samples
             samples = np.concatenate(
@@ -531,9 +766,19 @@ class MetalParakeet:
             )
         samples = np.asarray(samples, dtype=np.float32)
         frames = (len(samples) + 272) // 160  # get_logmel's frame count
+        if frames > self.max_mel and not self.dead:
+            return self._transcribe_long_metal(samples)
 
         def mel_rows():
-            mel = get_logmel(mx.array(samples, dtype=mx.float32), m.preprocessor_config)
+            import mlx.core as mx
+            from parakeet_mlx.audio import get_logmel
+
+            pre = (
+                m.mlx_preprocessor_config()
+                if hasattr(m, "mlx_preprocessor_config")
+                else m.preprocessor_config
+            )
+            mel = get_logmel(mx.array(samples, dtype=mx.float32), pre)
             return np.array(mel[0] if mel.ndim == 3 else mel, dtype=np.float32)
 
         rows = self.metal_rows(samples, frames, mel_rows)
@@ -555,21 +800,16 @@ class MetalParakeet:
             )
             self.log.flush()
         if rows is None:  # over capacity, or the helper is off: the MLX path
-            return m.generate(
-                get_logmel(mx.array(samples, dtype=mx.float32), m.preprocessor_config)
-            )[0]
+            return self._mlx_fallback(samples)
         tr = m.time_ratio
+        token_cls = _aligned_token_cls()
         hyp = [
-            AlignedToken(
+            token_cls(
                 t,
                 start=s * tr,
                 duration=m.durations[d] * tr,
                 confidence=c,
-                text=(
-                    ""
-                    if 0 <= t < len(m.vocabulary) and m.vocabulary[t] == "<unk>"
-                    else tokenizer.decode([t], m.vocabulary)
-                ),
+                text=_decode_piece(t, m.vocabulary),
             )
             for t, d, s, c in rows
         ]
@@ -593,7 +833,7 @@ class MetalParakeet:
                 first = hyp[a]
                 lead = " " if m.vocabulary[first.id].startswith("▁") else ""
                 out.append(
-                    AlignedToken(
+                    token_cls(
                         first.id,
                         start=first.start,
                         duration=hyp[b - 1].start + hyp[b - 1].duration - first.start,
@@ -603,7 +843,7 @@ class MetalParakeet:
                 )
                 prev = b
             hyp = out + hyp[prev:]
-        return sentences_to_result(tokens_to_sentences(hyp, DecodingConfig().sentence))
+        return _tokens_to_result(hyp)
 
 
 def _asr_terms():
@@ -625,7 +865,7 @@ def _encoder_frames(mel_frames):
 def _rewrite(hyp, reps, vocabulary):
     """AlignedTokens with each (row start, row end, text) span as one token carrying the text (after a space when
     its first piece starts a word), spanning the span's time, at its lowest confidence."""
-    from parakeet_mlx.alignment import AlignedToken
+    token_cls = _aligned_token_cls()
 
     out, prev = [], 0
     for a, b, text in sorted(reps):
@@ -635,7 +875,7 @@ def _rewrite(hyp, reps, vocabulary):
         first = hyp[a]
         lead = " " if vocabulary[first.id].startswith("▁") else ""
         out.append(
-            AlignedToken(
+            token_cls(
                 first.id,
                 start=first.start,
                 duration=hyp[b - 1].start + hyp[b - 1].duration - first.start,

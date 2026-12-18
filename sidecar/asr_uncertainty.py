@@ -32,11 +32,14 @@ Phonon's real-time desktop/mobile dictation pipeline:
 
 from __future__ import annotations
 
+import itertools
 import math
+import mmap
 import os
 import re
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -154,7 +157,140 @@ _PROGRAMMING_FOLLOWERS: frozenset[str] = frozenset(
     }
 )
 
-_ENGLISH_CACHE: frozenset[str] | None = None
+_MMAP_WORD_SET_MIN_BYTES = 256 * 1024
+
+
+class MmapWordSet(AbstractSet[str]):
+    """Read-only mmap + binary-search set over a sorted lowercase ASCII word file.
+
+    Avoids materializing ~197k Python str objects (~18.7 MiB dirty heap per process) while
+    sharing one clean OS page-cache mapping across sidecars.
+    """
+
+    __slots__ = ("_extra", "_len", "_mm", "_size")
+
+    def __init__(self, mm: mmap.mmap, size: int, extra: frozenset[str] = frozenset()) -> None:
+        self._mm: mmap.mmap | None = mm
+        self._size = size
+        self._extra = extra
+        self._len: int | None = None
+
+    def close(self) -> None:
+        mm = self._mm
+        if mm is not None:
+            self._mm = None
+            mm.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _bisect(self, target: bytes) -> bool:
+        mm = self._mm
+        if mm is None or self._size <= 0:
+            return False
+        lo, hi = 0, self._size
+        while lo < hi:
+            mid = (lo + hi) // 2
+            prev_nl = mm.rfind(b"\n", lo, mid)
+            line_start = lo if prev_nl == -1 else prev_nl + 1
+            line_end = mm.find(b"\n", line_start, hi)
+            if line_end == -1:
+                line_end = hi
+            word = mm[line_start:line_end].rstrip(b"\r")
+            if word == target:
+                return True
+            if word < target:
+                lo = line_end + 1
+            else:
+                hi = line_start
+        return False
+
+    def __contains__(self, item: object) -> bool:
+        if not isinstance(item, str) or not item:
+            return False
+        if item in self._extra:
+            return True
+        try:
+            target = item.encode("ascii")
+        except UnicodeEncodeError:
+            return False
+        return self._bisect(target)
+
+    def __bool__(self) -> bool:
+        return bool(self._extra) or self._size > 0
+
+    def __iter__(self) -> Iterator[str]:
+        mm = self._mm
+        if mm is not None and self._size > 0:
+            pos = 0
+            while pos < self._size:
+                end = mm.find(b"\n", pos, self._size)
+                if end == -1:
+                    end = self._size
+                raw = mm[pos:end].rstrip(b"\r")
+                if raw:
+                    yield raw.decode("ascii")
+                pos = end + 1
+        for word in self._extra:
+            if not self._bisect(word.encode("ascii")):
+                yield word
+
+    def __len__(self) -> int:
+        if self._len is None:
+            self._len = sum(1 for _ in self)
+        return self._len
+
+
+def _mmap_looks_sorted_ascii(mm: mmap.mmap, size: int) -> bool:
+    # Spot-check boundaries across the file so an unsorted custom word list falls back cleanly.
+    samples: list[bytes] = []
+    for frac in (0.0, 0.25, 0.5, 0.75, 0.999):
+        probe = min(size - 1, int(size * frac))
+        prev_nl = mm.rfind(b"\n", 0, probe)
+        start = 0 if prev_nl == -1 else prev_nl + 1
+        end = mm.find(b"\n", start, size)
+        if end == -1:
+            end = size
+        word = mm[start:end].rstrip(b"\r")
+        if not word:
+            continue
+        if not word.isascii() or word != word.lower() or word != word.strip():
+            return False
+        samples.append(word)
+    return len(samples) >= 2 and all(a <= b for a, b in itertools.pairwise(samples))
+
+
+def open_word_set(
+    path: str | Path, *, extra: frozenset[str] = frozenset()
+) -> AbstractSet[str] | None:
+    """Open a lowercase word file as an mmap-backed set when large, or a frozenset when small."""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    if not p.is_file():
+        return None
+    if st.st_size == 0:
+        return extra
+    if st.st_size >= _MMAP_WORD_SET_MIN_BYTES:
+        try:
+            with open(p, "rb") as fh:
+                mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+            if _mmap_looks_sorted_ascii(mm, st.st_size):
+                return MmapWordSet(mm, st.st_size, extra=extra)
+            mm.close()
+        except OSError:
+            pass
+    try:
+        with open(p, encoding="utf-8") as fh:
+            loaded = frozenset(w.strip().lower() for w in fh if w.strip())
+        return extra | loaded if extra else loaded
+    except OSError:
+        return None
+
+
+_ENGLISH_CACHE: AbstractSet[str] | None = None
 
 
 def _english_lexicon_paths() -> list[Path]:
@@ -176,28 +312,21 @@ def _english_lexicon_paths() -> list[Path]:
     return paths
 
 
-def load_english_words(path: str | Path | None = None) -> frozenset[str]:
+def load_english_words(path: str | Path | None = None) -> AbstractSet[str]:
     """Load Phonon's general English word list (lowercase) combined with core function words."""
     global _ENGLISH_CACHE
     if path is not None:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                return _CORE_ENGLISH_WORDS | frozenset(
-                    w.strip().lower() for w in fh if w.strip()
-                )
-        except OSError:
-            return _CORE_ENGLISH_WORDS
+        loaded = open_word_set(path, extra=_CORE_ENGLISH_WORDS)
+        return _CORE_ENGLISH_WORDS if loaded is None else loaded
 
     if _ENGLISH_CACHE is None:
-        loaded: frozenset[str] = frozenset()
+        loaded: AbstractSet[str] = _CORE_ENGLISH_WORDS
         for candidate in _english_lexicon_paths():
-            try:
-                with open(candidate, encoding="utf-8") as fh:
-                    loaded = frozenset(w.strip().lower() for w in fh if w.strip())
+            found = open_word_set(candidate, extra=_CORE_ENGLISH_WORDS)
+            if found is not None:
+                loaded = found
                 break
-            except OSError:
-                continue
-        _ENGLISH_CACHE = _CORE_ENGLISH_WORDS | loaded
+        _ENGLISH_CACHE = loaded
     return _ENGLISH_CACHE
 
 
