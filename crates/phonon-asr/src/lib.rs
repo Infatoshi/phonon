@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Where a sidecar reader thread nudges its owner after queueing an event, so an event loop can
 /// block instead of sleeping between polls. The nudge is an empty line on the owner's command
@@ -410,11 +410,27 @@ impl AsrSidecar {
         self.send(json!({"cmd":"warmup_stream", "path":path, "id":id}))
     }
 
+    /// Release idle caches in the ASR sidecar and Metal helper without unloading weights.
+    pub fn trim(&mut self) -> Result<()> {
+        self.send(trim_command())
+    }
+
     pub fn shutdown(&mut self) {
         let _ = self.send(json!({"cmd":"shutdown"}));
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn trim_command() -> serde_json::Value {
+    json!({"cmd": "trim"})
 }
 
 fn term_entries_command<E: Serialize>(
@@ -534,6 +550,7 @@ mod tests {
             screen_terms_command(&[]),
             serde_json::json!({"cmd":"screen_terms","terms":[]})
         );
+        assert_eq!(super::trim_command(), serde_json::json!({"cmd": "trim"}));
     }
 
     /// sidecar/model_pins.json holds the hashes the sidecar checks; it must pin the same commit.

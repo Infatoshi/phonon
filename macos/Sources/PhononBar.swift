@@ -1013,46 +1013,62 @@ enum ScreenContextCapture {
         }
     }
 
+    private static let warmedUp = OSAllocatedUnfairLock(initialState: false)
+
     /// The final correction waits for the screen read, and the first accurate text
     /// recognition in a process loads Vision's models (cold after a reboot it took
     /// ~14 s and held the first dictation). Recognize one rendered word at launch
-    /// so that load happens before the first dictation; no screen is captured.
+    /// only when Screen Recording permission is granted, so Vision models are not
+    /// loaded unnecessarily when screen capture cannot run.
     static func warmUp() {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        let shouldRun = warmedUp.withLock { done -> Bool in
+            if done { return false }
+            done = true
+            return true
+        }
+        guard shouldRun else { return }
         Task.detached(priority: .utility) {
-            let width = 192
-            let height = 48
-            guard
-                let context = CGContext(
-                    data: nil, width: width, height: height, bitsPerComponent: 8,
-                    bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
-                    bitmapInfo: CGImageAlphaInfo.none.rawValue)
-            else { return }
-            context.setFillColor(gray: 1, alpha: 1)
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-            let word = NSAttributedString(
-                string: "Phonon",
-                attributes: [.font: NSFont.systemFont(ofSize: 28), .foregroundColor: NSColor.black])
-            context.textPosition = CGPoint(x: 12, y: 12)
-            CTLineDraw(CTLineCreateWithAttributedString(word), context)
-            guard let image = context.makeImage() else { return }
-            _ = recognize(image)
+            autoreleasepool {
+                let width = 192
+                let height = 48
+                guard
+                    let context = CGContext(
+                        data: nil, width: width, height: height, bitsPerComponent: 8,
+                        bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(),
+                        bitmapInfo: CGImageAlphaInfo.none.rawValue)
+                else { return }
+                context.setFillColor(gray: 1, alpha: 1)
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                let word = NSAttributedString(
+                    string: "Phonon",
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 28), .foregroundColor: NSColor.black,
+                    ])
+                context.textPosition = CGPoint(x: 12, y: 12)
+                CTLineDraw(CTLineCreateWithAttributedString(word), context)
+                guard let image = context.makeImage() else { return }
+                _ = recognize(image)
+            }
         }
     }
 
     private static func recognize(_ image: CGImage) -> String {
         recognizeText { level in
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = level
-            // Language correction "fixes" identifiers toward English words and
-            // costs about 30% of the time; screen context exists to read exactly
-            // those identifiers. Measured 2026-10-29 (synthetic Retina screens,
-            // 316 dictionary terms, warm, M4 Max): on 96.9/96.1% of terms exact
-            // in 202/218 ms (code/UI screen), off 96.9/98.7% in 156/135 ms.
-            request.usesLanguageCorrection = false
-            try VNImageRequestHandler(cgImage: image).perform([request])
-            return (request.results ?? [])
-                .compactMap { $0.topCandidates(1).first?.string }
-                .joined(separator: "\n")
+            try autoreleasepool {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = level
+                // Language correction "fixes" identifiers toward English words and
+                // costs about 30% of the time; screen context exists to read exactly
+                // those identifiers. Measured 2026-10-29 (synthetic Retina screens,
+                // 316 dictionary terms, warm, M4 Max): on 96.9/96.1% of terms exact
+                // in 202/218 ms (code/UI screen), off 96.9/98.7% in 156/135 ms.
+                request.usesLanguageCorrection = false
+                try VNImageRequestHandler(cgImage: image).perform([request])
+                return (request.results ?? [])
+                    .compactMap { $0.topCandidates(1).first?.string }
+                    .joined(separator: "\n")
+            }
         }
     }
 
@@ -1360,16 +1376,32 @@ final class CueSounds {
     /// or trip `VoiceDetector` when sound feedback is enabled (GitHub #84).
     static let startCaptureBlankSeconds: TimeInterval = 0.35
 
-    private let start: AVAudioPlayer?
-    private let stop: AVAudioPlayer?
+    private var start: AVAudioPlayer?
+    private var stop: AVAudioPlayer?
 
-    init() {
-        start = CueSounds.load("record_start")
-        stop = CueSounds.load("record_stop")
+    init() {}
+
+    func warmUp() {
+        if start == nil { start = CueSounds.load("record_start") }
+        if stop == nil { stop = CueSounds.load("record_stop") }
     }
 
-    func playStart() { CueSounds.restart(start) }
-    func playStop() { CueSounds.restart(stop) }
+    func playStart() {
+        if start == nil { start = CueSounds.load("record_start") }
+        CueSounds.restart(start)
+    }
+
+    func playStop() {
+        if stop == nil { stop = CueSounds.load("record_stop") }
+        CueSounds.restart(stop)
+    }
+
+    func release() {
+        start?.stop()
+        stop?.stop()
+        start = nil
+        stop = nil
+    }
 
     private static func load(_ name: String) -> AVAudioPlayer? {
         guard let resources = Bundle.main.resourcePath else { return nil }
@@ -1614,7 +1646,13 @@ final class EngineClient {
         }
         readSource?.cancel()
         readSource = nil
-        process?.terminate()
+        if let process {
+            let deadline = Date().addingTimeInterval(0.3)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            if process.isRunning { process.terminate() }
+        }
         process = nil
     }
 }
@@ -2099,6 +2137,8 @@ final class MicRecorder {
             engine.inputNode.removeTap(onBus: 0)
         }
         engine.stop()
+        engine.reset()
+        tapFormat = nil
         configuredDeviceID = nil
         primed = false
     }
@@ -2726,6 +2766,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let capsuleHover = CapsuleHoverWatch()
     private var capsuleHoverArming: AnyCancellable?
     private var frontmostAppObserver: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var lastCaptureLevelSentAt: TimeInterval = 0
     private lazy var updates = UpdateController(store: appStore)
     private var updateMenuItem: NSMenuItem?
@@ -2813,7 +2856,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         startCaptureSocket()
 
         warmMicrophoneIfAuthorized()
+        if appStore.settings.soundFeedback { cues.warmUp() }
         if appStore.settings.screenContext { ScreenContextCapture.warmUp() }
+        installLifecycleObservers()
         // The https handler list is looked up once per process (7-11 ms,
         // 3 runs); do it now, off the main thread, not at the first key-down.
         Task.detached(priority: .utility) { _ = BrowserCatalog.httpsHandlers() }
@@ -3221,6 +3266,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             updateMicrophoneStatus()
         } else if !isRecording {
             recorder.releaseHardware()
+        }
+        if appStore.settings.soundFeedback {
+            cues.warmUp()
+        } else {
+            cues.release()
+        }
+        if appStore.settings.screenContext {
+            ScreenContextCapture.warmUp()
         }
         applyDockVisibility()
         refreshStatusTitle()
@@ -4937,6 +4990,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         // After the checks below settle `inputMonitoringAvailable`.
         defer { DispatchQueue.main.async { [weak self] in self?.refreshStatusTitle() } }
         warmMicrophoneIfAuthorized()
+        if appStore.settings.screenContext { ScreenContextCapture.warmUp() }
         guard CGPreflightListenEventAccess() else {
             if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
             appStore.inputMonitoringAvailable = false
@@ -5336,12 +5390,77 @@ final class AppController: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    private func installLifecycleObservers() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemSleep()
+            }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWake()
+            }
+        }
+        let pressure = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.handleMemoryPressure()
+            }
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
+    }
+
+    private func handleSystemSleep() {
+        AppIcons.clearCache()
+        liveText.clearWidthCache()
+        if !appStore.settings.soundFeedback { cues.release() }
+        if !isRecording {
+            recorder.releaseHardware()
+        }
+        if !isRecording && !processing {
+            engine.send(["cmd": "trim"])
+        }
+    }
+
+    private func handleSystemWake() {
+        warmMicrophoneIfAuthorized()
+    }
+
+    private func handleMemoryPressure() {
+        AppIcons.clearCache()
+        liveText.clearWidthCache()
+        if !appStore.settings.soundFeedback { cues.release() }
+        if !isRecording && !processing {
+            engine.send(["cmd": "trim"])
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
         if let frontmostAppObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
             self.frontmostAppObserver = nil
         }
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         captureServer?.stop()
         ducker.restoreNow()
         engineRestartWork?.cancel()

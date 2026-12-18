@@ -1419,6 +1419,20 @@ impl Engine {
         }
     }
 
+    /// Release idle caches in both sidecars when no dictation or polish is in flight.
+    pub fn trim_idle(&mut self) {
+        if !self.polish_requests.is_empty()
+            || !self.segment_streams.is_empty()
+            || !self.finishing.is_empty()
+        {
+            return;
+        }
+        let _ = self.asr.trim();
+        if let Some(polisher) = self.polisher.as_mut() {
+            let _ = polisher.trim();
+        }
+    }
+
     pub fn shutdown(mut self) {
         self.asr.shutdown();
         if let Some(polisher) = self.polisher.as_mut() {
@@ -1871,6 +1885,7 @@ pub fn run_engine_serve() -> Result<()> {
                             "msg": format!("reload dictionary: {error:#}")
                         })),
                     },
+                    "trim" => eng.trim_idle(),
                     "shutdown" => {
                         eprintln!("phonon engine: shutdown requested");
                         eng.shutdown();
