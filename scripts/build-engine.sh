@@ -60,8 +60,8 @@ prefix_map="-ffile-prefix-map=$llama_dir=llama.cpp -ffile-prefix-map=$project_di
 # llama.cpp only enables C and CXX in CMake, so .m files compile with CMAKE_C_FLAGS.
 metal_eager_libs='-DGGML_METAL_EAGER_LIBS=\"fa_aux,fa_f16,fa_vec_f16,mul_mv,mul_mv_mma,mul_mm,softmax,norm,unary,binbcast,reduce,rope,ssm,misc\"'
 cmake -S "$llama_dir" -B "$llama_dir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-	-DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_METAL=ON -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF \
-	-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF \
+	-DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DGGML_METAL=ON -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
+	-DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF \
 	-DCMAKE_C_FLAGS="$prefix_map $metal_eager_libs" -DCMAKE_CXX_FLAGS="$prefix_map" \
 	-DCMAKE_OSX_DEPLOYMENT_TARGET="$min_macos" >/dev/null
 ninja -C "$llama_dir/build" -j"$jobs" llama llama-common >/dev/null
