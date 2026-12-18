@@ -131,23 +131,7 @@ def test_metal_parakeet_trim_sends_opcode_and_evicts_fallback():
     assert struct.unpack("<I", mp.p.stdin.getvalue()) == (pa_client._PA_OP_TRIM,)
 
 
-def test_engine_tokenizer_and_trim_rpc(tmp_path: Path):
-    (tmp_path / "tokenizer_config.json").write_text(
-        json.dumps(
-            {
-                "bos_token": "<|startoftext|>",
-                "eos_token": "<|im_end|>",
-                "chat_template": (
-                    "{% for m in messages %}<|im_start|>{{ m.role }}\n"
-                    "{{ m.content }}<|im_end|>\n{% endfor %}"
-                    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
-                ),
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 7}), encoding="utf-8")
-
+def _make_fake_engine():
     class FakeEngine:
         bos_id = 1
         eos_id = 7
@@ -161,17 +145,81 @@ def test_engine_tokenizer_and_trim_rpc(tmp_path: Path):
                 return {"ok": True, "text": "hello world"}
             return {"ok": False}
 
-    tok = polish_server._EngineTokenizer(str(tmp_path), FakeEngine())
+    return FakeEngine()
+
+
+def test_engine_tokenizer_and_trim_rpc(tmp_path: Path, monkeypatch):
+    import hashlib
+
+    pins = json.loads((ROOT / "sidecar" / "model_pins.json").read_text(encoding="utf-8"))
+    fixtures = json.loads(
+        (ROOT / "fixtures" / "refiner_prompt_cases.json").read_text(encoding="utf-8")
+    )
+    assert (
+        polish_server._PINNED_REFINER_CHAT_TEMPLATE_SHA256
+        == pins["models"]["Infatoshi/phonon-refiner-1.7b"]["files"]["chat_template.jinja"]["sha256"]
+        == fixtures["sources_sha256"]["chat_template.jinja"]
+    )
+
+    sentinel_tpl = b"enable_thinking"  # triggers render_chat(..., enable_thinking=False)
+    (tmp_path / "chat_template.jinja").write_bytes(sentinel_tpl)
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 7}), encoding="utf-8")
+    monkeypatch.setattr(
+        polish_server,
+        "_PINNED_REFINER_CHAT_TEMPLATE_SHA256",
+        hashlib.sha256(sentinel_tpl).hexdigest(),
+    )
+
+    tok = polish_server._EngineTokenizer(str(tmp_path), _make_fake_engine())
+    assert tok._template is None  # zero-jinja fast path on pinned refiner template
     assert tok.eos_token_id == 7
     assert 7 in tok.eos_token_ids
-    rendered = tok.apply_chat_template(
-        [{"role": "user", "content": "hi"}], add_generation_prompt=True, tokenize=False
-    )
-    assert "<|im_start|>user\nhi<|im_end|>" in rendered
-    assert rendered.endswith("<|im_start|>assistant\n")
+    for case in fixtures["cases"]:
+        assert polish_server.render_chat(tok, case["system"], case["user"]) == case["prompt"]
     assert tok.encode("hi", add_special_tokens=False) == [10, 20]
     assert tok.encode("hi", add_special_tokens=True) == [1, 10, 20]
     assert tok.decode([10, 20]) == "hello world"
+
+
+def test_engine_tokenizer_jinja_supports_hf_generation_tag(tmp_path: Path):
+    import pytest
+
+    pytest.importorskip("jinja2")
+    # Mirrors Infatoshi/phonon-refiner-1.7b's custom HF {% generation %} tag + enable_thinking.
+    tpl = (
+        "{{- bos_token -}}"
+        "{%- set enable_thinking = enable_thinking | default(true) -%}"
+        "{%- for m in messages -%}"
+        "{{- '<|im_start|>' + m.role + '\n' -}}"
+        "{%- if m.role == 'assistant' -%}{%- generation -%}{{- m.content + '<|im_end|>\n' -}}{%- endgeneration -%}"
+        "{%- else -%}{{- m.content + '<|im_end|>\n' -}}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}"
+        "{%- if enable_thinking -%}{{- '<think>' -}}{%- else -%}{{- '<think></think>' -}}{%- endif -%}{%- endif -%}"
+    )
+    (tmp_path / "chat_template.jinja").write_text(tpl, encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 7}), encoding="utf-8")
+
+    tok = polish_server._EngineTokenizer(str(tmp_path), _make_fake_engine())
+    rendered = polish_server.render_chat(tok, "sys", "hi")
+    assert rendered == (
+        "<|startoftext|><|im_start|>system\nsys<|im_end|>\n"
+        "<|im_start|>user\nhi<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>"
+    )
+    with_asst = tok.apply_chat_template(
+        [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}],
+        add_generation_prompt=False,
+    )
+    assert with_asst == "<|startoftext|><|im_start|>user\nu<|im_end|>\n<|im_start|>assistant\na<|im_end|>\n"
 
 
 def test_stream_vad_history_is_bounded():

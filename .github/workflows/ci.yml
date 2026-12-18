@@ -19,7 +19,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo nextest run --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: PYTHONPATH=. uv run --with pytest --with numpy pytest
+      - run: PYTHONPATH=. uv run --with pytest --with numpy --with jinja2 pytest
       - run: uv run --with ruff ruff check sidecar tests scripts
       - run: swift test --package-path macos
 

@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import gc
+import hashlib
 import json
 import math
 import os
@@ -1013,8 +1015,82 @@ def _special_token_str(value) -> str | None:
     return None
 
 
+_PINNED_REFINER_CHAT_TEMPLATE_SHA256 = (
+    "f45005c50cd2a97329722bf3a2dee9f16c04cdf825a589b280fb7e99e6827818"
+)
+
+
+def _render_pinned_chatml(
+    messages,
+    *,
+    bos_token: str,
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+) -> str | None:
+    """Pure-Python render for the pinned refiner chat_template.jinja (no jinja2 import)."""
+    if not isinstance(messages, list):
+        return None
+    parts = [bos_token]
+    idx = 0
+    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        content = messages[0].get("content")
+        if content is not None and not isinstance(content, str):
+            return None
+        if content:
+            parts.append(f"<|im_start|>system\n{content}<|im_end|>\n")
+        idx = 1
+    for msg in messages[idx:]:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            return None
+        content = msg.get("content")
+        if content is not None and not isinstance(content, str):
+            return None
+        parts.append(f"<|im_start|>user\n{content or ''}<|im_end|>\n")
+    if add_generation_prompt:
+        think = "<think>" if enable_thinking else "<think></think>"
+        parts.append(f"<|im_start|>assistant\n{think}")
+    return "".join(parts)
+
+
+def _compile_jinja_template(template: str):
+    from jinja2.ext import Extension
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    class _GenerationTagExtension(Extension):
+        # HF chat templates wrap assistant turns in {% generation %}...{% endgeneration %}.
+        tags = frozenset({"generation"})
+
+        def parse(self, parser):
+            next(parser.stream)
+            return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=["jinja2.ext.loopcontrols", _GenerationTagExtension],
+    )
+    env.filters["tojson"] = (
+        lambda v, ensure_ascii=False, indent=None, separators=None, sort_keys=False: (
+            json.dumps(
+                v,
+                ensure_ascii=ensure_ascii,
+                indent=indent,
+                separators=separators,
+                sort_keys=sort_keys,
+            )
+        )
+    )
+
+    def _raise_exception(msg: str) -> None:
+        raise ValueError(msg)
+
+    env.globals["raise_exception"] = _raise_exception
+    env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
+    return env.from_string(template)
+
+
 class _EngineTokenizer:
-    """Lightweight tokenizer backed by `pe` (`tokenize`/`detok` RPCs) + Jinja2 chat template.
+    """Lightweight tokenizer backed by `pe` (`tokenize`/`detok` RPCs) + chat template.
 
     Avoids importing `mlx`, `mlx_lm`, `transformers`, `tokenizers`, and `numpy`, and avoids
     loading a duplicate 17+ MB `tokenizer.json` on the native `pe` path (~150-250 MiB saved).
@@ -1029,24 +1105,22 @@ class _EngineTokenizer:
         with open(tok_cfg_path, encoding="utf-8") as handle:
             tok_cfg = json.load(handle)
         template = None
+        template_bytes = b""
         jinja_path = os.path.join(model_dir, "chat_template.jinja")
         if os.path.isfile(jinja_path):
-            with open(jinja_path, encoding="utf-8") as handle:
-                template = handle.read()
+            with open(jinja_path, "rb") as handle:
+                template_bytes = handle.read()
+            template = template_bytes.decode("utf-8")
         elif isinstance(tok_cfg.get("chat_template"), str):
             template = tok_cfg["chat_template"]
+            template_bytes = template.encode("utf-8")
         if not template:
             raise ValueError("missing chat_template")
-        from jinja2.sandbox import ImmutableSandboxedEnvironment
-
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-        env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False)
-
-        def _raise_exception(msg: str) -> None:
-            raise ValueError(msg)
-
-        env.globals["raise_exception"] = _raise_exception
-        self._template = env.from_string(template)
+        self._pinned_chatml = (
+            hashlib.sha256(template_bytes).hexdigest()
+            == _PINNED_REFINER_CHAT_TEMPLATE_SHA256
+        )
+        self._template = None if self._pinned_chatml else _compile_jinja_template(template)
         self.chat_template = template
         self.bos_token = _special_token_str(tok_cfg.get("bos_token"))
         self.eos_token = _special_token_str(tok_cfg.get("eos_token"))
@@ -1099,13 +1173,24 @@ class _EngineTokenizer:
         tokenize: bool = False,
         **kwargs,
     ):
-        rendered = self._template.render(
-            messages=messages,
-            add_generation_prompt=add_generation_prompt,
-            bos_token=self.bos_token or "",
-            eos_token=self.eos_token or "",
-            **kwargs,
-        )
+        rendered = None
+        if self._pinned_chatml and not (set(kwargs) - {"enable_thinking", "preserve_thinking"}):
+            rendered = _render_pinned_chatml(
+                messages,
+                bos_token=self.bos_token or "",
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=bool(kwargs.get("enable_thinking", True)),
+            )
+        if rendered is None:
+            if self._template is None:
+                self._template = _compile_jinja_template(self.chat_template)
+            rendered = self._template.render(
+                messages=messages,
+                add_generation_prompt=add_generation_prompt,
+                bos_token=self.bos_token or "",
+                eos_token=self.eos_token or "",
+                **kwargs,
+            )
         if tokenize:
             return self.encode(rendered, add_special_tokens=False)
         return rendered
@@ -1504,7 +1589,11 @@ def main() -> None:
             engine = RefinerEngine(local_dir, engine_config, *engine_spec)
             try:
                 tokenizer = _EngineTokenizer(local_dir, engine)
-            except Exception:  # noqa: BLE001 - fall back to HF tokenizer if template/RPC unsupported
+            except Exception as tok_err:  # noqa: BLE001 - fall back to HF tokenizer if template/RPC unsupported
+                print(
+                    f"engine tokenizer fallback ({tok_err}); loading HF tokenizer",
+                    file=sys.stderr,
+                )
                 from mlx_lm.utils import load_tokenizer
 
                 tokenizer = load_tokenizer(local_dir)
