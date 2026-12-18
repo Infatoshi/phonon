@@ -133,6 +133,7 @@ struct Target {
     id<MTLCommandQueue> queue;
     id<MTLBuffer> wbuf, abuf, sync, kc, vc, ring;
     int ring_len = RING_SHORT;    // conv history positions per channel (Params.ring)
+    bool idle_volatile = false;
 
     // switch the conv history to every position (sessions); the one-shot path keeps working on it. The current
     // history is not carried over: callers rebuild it (a session open writes its prefix's).
@@ -141,6 +142,23 @@ struct Target {
         const int nc = (int) std::count(is_attn.begin(), is_attn.end(), false);
         ring = [dev newBufferWithLength:(size_t) nc * H * CTX * 4 options:MTLResourceStorageModeShared];
         ring_len = CTX;
+    }
+    void shrink_ring() {
+        if (ring_len == RING_SHORT) return;
+        const int nc = (int) std::count(is_attn.begin(), is_attn.end(), false);
+        ring = [dev newBufferWithLength:(size_t) nc * H * RING_SHORT * 4 options:MTLResourceStorageModeShared];
+        ring_len = RING_SHORT;
+    }
+    void set_volatile(bool on) {
+        if (idle_volatile == on) return;
+        const MTLPurgeableState st = on ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile;
+        if (kc) [kc setPurgeableState:st];
+        if (vc) [vc setPurgeableState:st];
+        if (ring && [ring setPurgeableState:st] == MTLPurgeableStateEmpty && !on) {
+            memset(ring.contents, 0, ring.length);
+        }
+        if (abuf) [abuf setPurgeableState:st];
+        idle_volatile = on;
     }
     NSString * src;
     int nsg = 8, n_tg = 0, n_vocab = 0, tn = 2, split = 8;  // tn, split: q4m verify tiles (mk.metal TN, SPLIT)
@@ -232,6 +250,7 @@ struct Target {
         pbuf = [dev newBufferWithLength:sizeof(Params) options:MTLResourceStorageModeShared];
         const double t0 = now();
         for (int nb : SHAPES) variant(nb);  // every shape compiled up front: no compile on the request path
+        src = nil;
         compile_s = now() - t0;
         reset();
         n_tg = multi ? 1 : tg_fixed > 0 ? tg_fixed : probe_grid();
@@ -861,6 +880,18 @@ struct NativeDrafter {
 
     // ---- encoding helpers (one compute encoder per call sequence)
     id<MTLComputeCommandEncoder> enc;
+    bool idle_volatile = false;
+    bool set_volatile(bool on) {
+        if (idle_volatile == on) return false;
+        const MTLPurgeableState st = on ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile;
+        bool purged_kv = false;
+        if (stage) [stage setPurgeableState:st];
+        if (abuf) [abuf setPurgeableState:st];
+        if (kc && [kc setPurgeableState:st] == MTLPurgeableStateEmpty) purged_kv = true;
+        if (vc && [vc setPurgeableState:st] == MTLPurgeableStateEmpty) purged_kv = true;
+        idle_volatile = on;
+        return purged_kv;
+    }
     void bind_common() {
         [enc setBuffer:wbuf offset:0 atIndex:1];
         [enc setBuffer:abuf offset:0 atIndex:2];
@@ -946,6 +977,7 @@ struct NativeDrafter {
     }
     void run(id<MTLCommandBuffer> cb) {
         [enc endEncoding];
+        enc = nil;
         [cb commit];
         while (cb.status < MTLCommandBufferStatusCompleted) {}
         t_gpu += std::max(0.0, cb_gpu_s(cb));
@@ -973,6 +1005,7 @@ struct NativeDrafter {
                 encode_inject((uint32_t) (start + s0 + r0), wide);
             }
             [enc endEncoding];
+            enc = nil;
             [cb commit];
         }
         return cb;
@@ -994,6 +1027,7 @@ struct NativeDrafter {
         feat_from(T->abuf, offs, H, 8, 0);
         encode_inject((uint32_t) pos0, false);
         [enc endEncoding];
+        enc = nil;
     }
     void inject_target(int pos0) {
         id<MTLCommandBuffer> cb = [T->queue commandBufferWithUnretainedReferences];
@@ -1096,17 +1130,13 @@ struct Engine {
     long n_drafted = 0, n_accepted = 0, n_steps = 0;
     double t_prefill = 0, t_decode = 0, t_draft = 0, t_inject = 0;
 
-    bool init(const char * target, const char * dir, const char * draft_kind, const char * draft_path) {
-        llama_log_set([](ggml_log_level level, const char * text, void *) { if (level >= GGML_LOG_LEVEL_ERROR) fputs(text, stderr); }, nullptr);
-        llama_backend_init();
-        // the target also lives in llama.cpp: prefill (mul_mm), tokenizer, and the drafter's shared embeddings / head
-        llama_model_params mp = llama_model_default_params();
-        mp.n_gpu_layers = 99;
-        lm = llama_model_load_from_file(target, mp);
-        if (!lm) return false;
-        vocab = llama_model_get_vocab(lm);
+    int lctx_n_ctx = 0;
+
+    bool init_lctx(int n_ctx) {
+        pbatch = common_batch();
+        if (lctx) { llama_free(lctx); lctx = nullptr; }
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = 2 * CTX;              // the llama.cpp path also serves the rare requests past the engine's context cap
+        cp.n_ctx = n_ctx;
         cp.n_batch = cp.n_ubatch = 512;  // prefill chunk: one graph for prompts up to 512 tokens (97% of requests)
         cp.n_seq_max = 1;
         cp.swa_full = true;              // SWA layers keep every position: the handoff copies them all
@@ -1131,7 +1161,29 @@ struct Engine {
         }
         lctx = llama_init_from_model(lm, cp);
         if (!lctx) return false;
+        lctx_n_ctx = n_ctx;
+        for (int il : feat_layers) llama_set_embeddings_layer_inp(lctx, (uint32_t) il, true);
+        if (capture_bx) {
+            llama_phonon_set_capture_bx(lctx, true);
+            llama_phonon_set_argmax(lctx, true);
+        }
+        pbatch = common_batch(lctx);
+        return true;
+    }
+
+    bool init(const char * target, const char * dir, const char * draft_kind, const char * draft_path) {
+        llama_log_set([](ggml_log_level level, const char * text, void *) { if (level >= GGML_LOG_LEVEL_ERROR) fputs(text, stderr); }, nullptr);
+        llama_backend_init();
+        // the target also lives in llama.cpp: prefill (mul_mm), tokenizer, and the drafter's shared embeddings / head
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 99;
+        lm = llama_model_load_from_file(target, mp);
+        if (!lm) return false;
+        vocab = llama_model_get_vocab(lm);
         const bool native = draft_kind && strcmp(draft_kind, "dflash2n") == 0;
+        // Size llama.cpp KV to CTX (2048) on the native/no-draft path (halves KV from 88 -> 44 MiB) and
+        // expand lazily to 2*CTX only if the 0.05% fallback path (>2048 tokens) runs.
+        if (!init_lctx(draft_path && !native ? 2 * CTX : CTX)) return false;
         if (draft_path && !native) {
             D = new Drafter;
             if (!D->init(draft_path, strcmp(draft_kind, "dspark") == 0, lctx)) { fprintf(stderr, "cannot load drafter\n"); return false; }
@@ -1152,7 +1204,6 @@ struct Engine {
         }
         for (int il : feat_layers) llama_set_embeddings_layer_inp(lctx, (uint32_t) il, true);
         cbuf.resize((size_t) 6 * H);
-        pbatch = common_batch(lctx);
         return true;
     }
 
@@ -1196,9 +1247,9 @@ struct Engine {
         return true;
     }
 
-    std::vector<int> tokenize(const std::string & s) {
+    std::vector<int> tokenize(const std::string & s, bool add_special = true) {
         std::vector<int> t(s.size() + 16);
-        const int n = llama_tokenize(vocab, s.c_str(), (int) s.size(), t.data(), (int) t.size(), true, true);
+        const int n = llama_tokenize(vocab, s.c_str(), (int) s.size(), t.data(), (int) t.size(), add_special, true);
         t.resize(std::max(n, 0));
         return t;
     }
@@ -1262,7 +1313,22 @@ struct Engine {
     bool dft_has_prefix = false;
     int n_prefix_hits = 0;
 
+    void ensure_active() {
+        T.set_volatile(false);
+        if (ND && ND->set_volatile(false)) dft_has_prefix = false;
+    }
+    void trim_idle() {
+        s_id = 0;
+        s_toks.clear();
+        s_toks.shrink_to_fit();
+        T.shrink_ring();
+        T.set_volatile(true);
+        if (ND) ND->set_volatile(true);
+        if (lctx) llama_phonon_trim(lctx);
+    }
+
     void set_prefix(const std::vector<int> & P) {
+        ensure_active();
         prefix = P;
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_forward(P, 0, prefix_feat, capture_bx ? &prefix_bx : nullptr);
@@ -1323,6 +1389,7 @@ struct Engine {
 
     // open: the state of the prefix tokens (from the prefix cache when they are its tokens). Returns the session id.
     int session_open(const std::vector<int> & P) {
+        ensure_active();
         if (!capture_bx) {  // graph changes (one buffer re-plan): conv input capture, device argmax per output row
             llama_phonon_set_capture_bx(lctx, true);
             llama_phonon_set_argmax(lctx, true);
@@ -1416,7 +1483,6 @@ struct Engine {
         std::vector<int> seq(s_toks.begin() + s_lv, s_toks.end());
         seq.insert(seq.end(), toks.begin(), toks.end());
         const int base = s_lv, first_out = n + from;  // absolute positions
-        std::vector<float> bx((size_t) n_conv() * H * 512);
         int done = 0;
         while (done < (int) seq.size()) {
             if (done > 0 && s_cancel.load()) { *cancelled = true; break; }
@@ -1437,14 +1503,15 @@ struct Engine {
                 if (n_am != n_out) { fprintf(stderr, "session forward: %d argmax ids for %d rows\n", n_am, n_out); exit(1); }
                 ids.insert(ids.end(), am, am + n_out);
             }
+            // Copy conv inputs directly into T.ring (avoids a 52 MiB temporary bx vector and extra memcpy).
+            float * ring = (float *) T.ring.contents;
             for (int il = 0; il < NL; ++il) {
                 if (T.is_attn[il]) continue;
-                if (!llama_phonon_copy_bx(lctx, il, m, bx.data() + (size_t) T.conv_idx[il] * H * 512, 512)) {
+                if (!llama_phonon_copy_bx(lctx, il, m, ring + (size_t) T.conv_idx[il] * H * CTX + p0, CTX)) {
                     fprintf(stderr, "conv input capture failed\n");
                     exit(1);
                 }
             }
-            ring_put(bx.data(), 512, p0, m);
             if (!kv_put(p0, p0 + m)) { fprintf(stderr, "session: K/V export failed\n"); exit(1); }
             done += m;
         }
@@ -1456,6 +1523,7 @@ struct Engine {
     // prefill in llama.cpp, then hand the state to the megakernel; returns the first generated token. With a
     // drafter, the prompt's target-layer inputs go into the drafter cache.
     int prefill(const std::vector<int> & toks) {
+        ensure_active();
         const double t0 = now();
         const int n = (int) toks.size(), np = (int) prefix.size();
         const bool hit = np > 0 && n > np && std::equal(prefix.begin(), prefix.end(), toks.begin());
@@ -1511,6 +1579,12 @@ struct Engine {
     // token (included).
     int n_fallback = 0;
     std::vector<int> llama_generate(const std::vector<int> & seq, int n) {
+        ensure_active();
+        if (!D && (int) seq.size() + n > lctx_n_ctx && lctx_n_ctx < 2 * CTX) {
+            const std::vector<int> saved_prefix = prefix;
+            if (!init_lctx(2 * CTX)) { fprintf(stderr, "failed to expand llama.cpp context\n"); exit(1); }
+            if (!saved_prefix.empty()) set_prefix(saved_prefix);
+        }
         ++n_fallback;
         std::vector<int> out, none;
         std::vector<float> feat;
@@ -2287,7 +2361,8 @@ int main(int argc, char ** argv) {
             //                                     current pass) -> {"ok"}
             //   {"op": "close", "session": s}                        -> {"ok"}
             //   {"op": "tokenize", "text": str} -> {"ok", "ids"};  {"op": "detok", "ids": [ids]} -> {"ok", "text"}
-            printf("{\"ready\": true, \"init_s\": %.3f}\n", now() - t0);
+            printf("{\"ready\": true, \"init_s\": %.3f, \"bos_id\": %d, \"eos_id\": %d}\n",
+                   now() - t0, (int) llama_vocab_bos(E.vocab), (int) llama_vocab_eos(E.vocab));
             fflush(stdout);
             std::mutex mu;
             std::condition_variable cv;
@@ -2315,79 +2390,95 @@ int main(int argc, char ** argv) {
                     q.pop_front();
                 }
                 if (line.empty()) continue;
-                const std::string op = read_str(line, "\"op\"");
-                if (!op.empty()) {
+                @autoreleasepool {
+                    const std::string op = read_str(line, "\"op\"");
+                    if (!op.empty()) {
+                        const double a = now();
+                        const long sid = read_int(line, "\"session\"", 0);
+                        char buf[256];
+                        if (op == "cancel") { E.s_cancel = false; reply("{\"ok\": true}"); continue; }
+                        if (op == "trim") { E.trim_idle(); reply("{\"ok\": true}"); continue; }
+                        if (op == "tokenize") {  // helpers for callers and tests: {"text": str} -> ids, {"ids": [..]} -> text
+                            const bool add_sp = read_int(line, "\"add_special\"", 1) != 0;
+                            reply("{\"ok\": true, \"ids\": " + ints_json(E.tokenize(read_str(line, "\"text\""), add_sp)) + "}");
+                            continue;
+                        }
+                        if (op == "detok") {
+                            reply("{\"ok\": true, \"text\": " + json_str(E.detok(read_ints(line, "\"ids\""))) + "}");
+                            continue;
+                        }
+                        if (op == "open") {
+                            E.s_cancel = false;
+                            const std::vector<int> p = read_ints(line, "\"prefix\"");
+                            if (p.empty() || (int) p.size() + 16 > CTX) { err("prefix empty or too long"); continue; }
+                            const int s = E.session_open(p);
+                            snprintf(buf, sizeof buf, "{\"ok\": true, \"session\": %d, \"n\": %zu, \"ms\": %.2f}", s, E.s_toks.size(), (now() - a) * 1e3);
+                            reply(buf);
+                            continue;
+                        }
+                        if (sid == 0 || sid != E.s_id) { err("no such session"); continue; }
+                        if (op == "close") {
+                            E.s_id = 0;
+                            E.s_toks.clear();
+                            E.s_toks.shrink_to_fit();
+                            E.T.shrink_ring();
+                            reply("{\"ok\": true}");
+                            continue;
+                        }
+                        if (op == "tokens") {
+                            reply("{\"ok\": true, \"n\": " + std::to_string(E.s_toks.size()) + ", \"tokens\": " + ints_json(E.s_toks) + "}");
+                            continue;
+                        }
+                        if (op == "rollback") {
+                            if (!E.session_rollback((int) read_int(line, "\"n\"", -1))) { err("bad rollback length"); continue; }
+                            reply("{\"ok\": true, \"n\": " + std::to_string(E.s_toks.size()) + "}");
+                            continue;
+                        }
+                        if (op == "forward") {
+                            const std::vector<int> t = read_ints(line, "\"tokens\"");
+                            const int from = (int) read_int(line, "\"logits_from\"", (long) t.size() - 1);
+                            if (t.empty() || from < 0 || from > (int) t.size()) { err("bad tokens or logits_from"); continue; }
+                            // (2..8 tokens within 8 of the cap go through llama.cpp: the verify shape writes 8 rows)
+                            if ((int) E.s_toks.size() + (int) t.size() > CTX) { err("context cap reached"); continue; }
+                            bool cancelled = false;
+                            const char * path = "";
+                            const std::vector<int> ids = E.session_forward(t, from, &cancelled, &path);
+                            snprintf(buf, sizeof buf, "\"n\": %zu, \"path\": \"%s\", \"ms\": %.2f%s}", E.s_toks.size(), path, (now() - a) * 1e3,
+                                     cancelled ? ", \"cancelled\": true" : "");
+                            reply("{\"ok\": " + std::string(cancelled ? "false" : "true") + ", \"ids\": " + ints_json(ids) + ", " + buf);
+                            continue;
+                        }
+                        err("unknown op");
+                        continue;
+                    }
+                    if (E.s_id != 0) {  // a one-shot request below reuses the engine's state
+                        E.s_id = 0;
+                        E.s_toks.clear();
+                        E.s_toks.shrink_to_fit();
+                        E.T.shrink_ring();
+                    }
+                    if (line.rfind("{\"prefix\"", 0) == 0) {
+                        std::vector<int> p = E.tokenize(read_str(line, "\"prefix\""));
+                        if (!p.empty()) p.pop_back();
+                        E.set_prefix(p);
+                        printf("{\"ok\": true, \"prefix_tokens\": %zu}\n", p.size());
+                        fflush(stdout);
+                        continue;
+                    }
+                    const size_t k = line.find("\"max_tokens\"");
+                    const int cap = k == std::string::npos ? 256 : atoi(line.c_str() + line.find(':', k) + 1);
+                    const long d0 = E.n_drafted, a0 = E.n_accepted;
+                    const int h0 = E.n_prefix_hits;
                     const double a = now();
-                    const long sid = read_int(line, "\"session\"", 0);
-                    char buf[256];
-                    if (op == "cancel") { E.s_cancel = false; reply("{\"ok\": true}"); continue; }
-                    if (op == "tokenize") {  // helpers for callers and tests: {"text": str} -> ids, {"ids": [..]} -> text
-                        reply("{\"ok\": true, \"ids\": " + ints_json(E.tokenize(read_str(line, "\"text\""))) + "}");
-                        continue;
-                    }
-                    if (op == "detok") {
-                        reply("{\"ok\": true, \"text\": " + json_str(E.detok(read_ints(line, "\"ids\""))) + "}");
-                        continue;
-                    }
-                    if (op == "open") {
-                        E.s_cancel = false;
-                        const std::vector<int> p = read_ints(line, "\"prefix\"");
-                        if (p.empty() || (int) p.size() + 16 > CTX) { err("prefix empty or too long"); continue; }
-                        const int s = E.session_open(p);
-                        snprintf(buf, sizeof buf, "{\"ok\": true, \"session\": %d, \"n\": %zu, \"ms\": %.2f}", s, E.s_toks.size(), (now() - a) * 1e3);
-                        reply(buf);
-                        continue;
-                    }
-                    if (sid == 0 || sid != E.s_id) { err("no such session"); continue; }
-                    if (op == "close") { E.s_id = 0; E.s_toks.clear(); reply("{\"ok\": true}"); continue; }
-                    if (op == "tokens") {
-                        reply("{\"ok\": true, \"n\": " + std::to_string(E.s_toks.size()) + ", \"tokens\": " + ints_json(E.s_toks) + "}");
-                        continue;
-                    }
-                    if (op == "rollback") {
-                        if (!E.session_rollback((int) read_int(line, "\"n\"", -1))) { err("bad rollback length"); continue; }
-                        reply("{\"ok\": true, \"n\": " + std::to_string(E.s_toks.size()) + "}");
-                        continue;
-                    }
-                    if (op == "forward") {
-                        const std::vector<int> t = read_ints(line, "\"tokens\"");
-                        const int from = (int) read_int(line, "\"logits_from\"", (long) t.size() - 1);
-                        if (t.empty() || from < 0 || from > (int) t.size()) { err("bad tokens or logits_from"); continue; }
-                        // (2..8 tokens within 8 of the cap go through llama.cpp: the verify shape writes 8 rows)
-                        if ((int) E.s_toks.size() + (int) t.size() > CTX) { err("context cap reached"); continue; }
-                        bool cancelled = false;
-                        const char * path = "";
-                        const std::vector<int> ids = E.session_forward(t, from, &cancelled, &path);
-                        snprintf(buf, sizeof buf, "\"n\": %zu, \"path\": \"%s\", \"ms\": %.2f%s}", E.s_toks.size(), path, (now() - a) * 1e3,
-                                 cancelled ? ", \"cancelled\": true" : "");
-                        reply("{\"ok\": " + std::string(cancelled ? "false" : "true") + ", \"ids\": " + ints_json(ids) + ", " + buf);
-                        continue;
-                    }
-                    err("unknown op");
-                    continue;
-                }
-                E.s_id = 0;  // a one-shot request below reuses the engine's state
-                if (line.rfind("{\"prefix\"", 0) == 0) {
-                    std::vector<int> p = E.tokenize(read_str(line, "\"prefix\""));
-                    if (!p.empty()) p.pop_back();
-                    E.set_prefix(p);
-                    printf("{\"ok\": true, \"prefix_tokens\": %zu}\n", p.size());
+                    const std::vector<int> p = E.tokenize(read_prompt(line));
+                    const std::vector<int> out = E.generate(p, cap);
+                    const std::string text = E.detok(out);
+                    printf("{\"ok\": true, \"text\": %s, \"prompt_tokens\": %zu, \"tokens\": %zu, \"prefix_hit\": %s, "
+                           "\"drafted\": %ld, \"accepted\": %ld, \"ms\": %.2f}\n",
+                           json_str(text).c_str(), p.size(), out.size(), E.n_prefix_hits > h0 ? "true" : "false",
+                           E.n_drafted - d0, E.n_accepted - a0, (now() - a) * 1e3);
                     fflush(stdout);
-                    continue;
                 }
-                const size_t k = line.find("\"max_tokens\"");
-                const int cap = k == std::string::npos ? 256 : atoi(line.c_str() + line.find(':', k) + 1);
-                const long d0 = E.n_drafted, a0 = E.n_accepted;
-                const int h0 = E.n_prefix_hits;
-                const double a = now();
-                const std::vector<int> p = E.tokenize(read_prompt(line));
-                const std::vector<int> out = E.generate(p, cap);
-                const std::string text = E.detok(out);
-                printf("{\"ok\": true, \"text\": %s, \"prompt_tokens\": %zu, \"tokens\": %zu, \"prefix_hit\": %s, "
-                       "\"drafted\": %ld, \"accepted\": %ld, \"ms\": %.2f}\n",
-                       json_str(text).c_str(), p.size(), out.size(), E.n_prefix_hits > h0 ? "true" : "false",
-                       E.n_drafted - d0, E.n_accepted - a0, (now() - a) * 1e3);
-                fflush(stdout);
             }
             reader.join();
         } else if (mode == "run" || mode == "logits") {

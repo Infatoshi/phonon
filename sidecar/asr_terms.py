@@ -148,19 +148,41 @@ def _english_paths():
     return paths
 
 
+def _load_open_word_set():
+    try:
+        if __package__:
+            from .asr_uncertainty import open_word_set
+            return open_word_set
+    except ImportError:
+        pass
+    for mod_name in ("asr_uncertainty", "sidecar.asr_uncertainty"):
+        try:
+            return __import__(mod_name, fromlist=["open_word_set"]).open_word_set
+        except ImportError:
+            continue
+    return None
+
+
 def english_words():
-    """The app's English word list (assets/english_words.txt, lowercase, one per line) as a frozenset; empty when
-    the file is missing (the guard then lets every term through)."""
+    """The app's English word list (assets/english_words.txt, lowercase, one per line), backed by a read-only
+    mmap when large; empty when the file is missing (the guard then lets every term through)."""
     global _ENGLISH
     if _ENGLISH is None:
+        open_word_set = _load_open_word_set()
         words = frozenset()
         for p in _english_paths():
-            try:
-                with open(p, encoding="utf-8") as f:
-                    words = frozenset(w.strip() for w in f if w.strip())
-                break
-            except OSError:
-                continue
+            if open_word_set is not None:
+                loaded = open_word_set(p)
+                if loaded is not None:
+                    words = loaded
+                    break
+            else:
+                try:
+                    with open(p, encoding="utf-8") as f:
+                        words = frozenset(w.strip() for w in f if w.strip())
+                    break
+                except OSError:
+                    continue
         _ENGLISH = words
     return _ENGLISH
 

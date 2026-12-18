@@ -748,11 +748,31 @@ impl PolishSidecar {
         Ok(())
     }
 
+    /// Release idle caches in the polish sidecar and native engine without unloading weights.
+    pub fn trim(&mut self) -> Result<()> {
+        writeln!(self.stdin, "{}", trim_request())?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
     pub fn shutdown(&mut self) {
         let _ = writeln!(self.stdin, "{}", json!({"command":"shutdown"}));
+        let _ = self.stdin.flush();
+        let deadline = Instant::now() + std::time::Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// One `trim` line for the serve-json sidecar.
+pub fn trim_request() -> serde_json::Value {
+    json!({"command": "trim"})
 }
 
 impl Drop for PolishSidecar {
@@ -781,7 +801,12 @@ pub fn stream_commit_request(text: &str, context: Option<&serde_json::Value>) ->
 
 #[cfg(test)]
 mod run_request_tests {
-    use super::{run_request, stream_commit_request};
+    use super::{run_request, stream_commit_request, trim_request};
+
+    #[test]
+    fn trim_request_matches_the_sidecar_wire() {
+        assert_eq!(trim_request(), serde_json::json!({"command": "trim"}));
+    }
 
     #[test]
     fn a_stream_commit_carries_the_same_context_as_its_run() {

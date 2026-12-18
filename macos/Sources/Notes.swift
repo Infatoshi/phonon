@@ -229,6 +229,7 @@ final class MeetingPlayer: ObservableObject {
         player?.pause()
         if let observer { player?.removeTimeObserver(observer) }
         observer = nil
+        player = nil
         playing = false
     }
 
