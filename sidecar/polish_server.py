@@ -1267,7 +1267,11 @@ class RefinerEngine:
         self._ready_timeout = ready_timeout
         self._prefix_text: str | None = None
         self._supports_trim = True
+        self._default_timeout: float | None = None
         self._start()
+
+    def set_default_timeout(self, timeout: float | None) -> None:
+        self._default_timeout = timeout
 
     def _start(self) -> None:
         import subprocess
@@ -1353,7 +1357,8 @@ class RefinerEngine:
             self.restart()
             self.process.stdin.write(json.dumps(request) + "\n")
             self.process.stdin.flush()
-        return self._reply(timeout)
+        effective_timeout = self._default_timeout if timeout is None else timeout
+        return self._reply(effective_timeout)
 
     def set_prefix(
         self,
@@ -1739,6 +1744,8 @@ def main() -> None:
         )
         try:
             engine = RefinerEngine(local_dir, engine_config, *engine_spec)
+            if hasattr(engine, "set_default_timeout"):
+                engine.set_default_timeout(ENGINE_PROBE_TIMEOUT_S)
             try:
                 tokenizer = _EngineTokenizer(
                     local_dir, engine, timeout=ENGINE_PROBE_TIMEOUT_S
@@ -1953,11 +1960,16 @@ def main() -> None:
         # rows) and checks each request's tokens against it the same way.
         if not args.no_prefix_cache:
             try:
-                engine_prefix_tokens = engine.set_prefix(
-                    prompt_prefix, timeout=ENGINE_PROBE_TIMEOUT_S
-                )
-            except TypeError:
-                engine_prefix_tokens = engine.set_prefix(prompt_prefix)
+                try:
+                    engine_prefix_tokens = engine.set_prefix(
+                        prompt_prefix, timeout=ENGINE_PROBE_TIMEOUT_S
+                    )
+                except TypeError:
+                    engine_prefix_tokens = engine.set_prefix(prompt_prefix)
+            except Exception as error:  # noqa: BLE001
+                engine.close()
+                emit({"ok": False, "error": f"refiner engine init failed: {error}"})
+                return
             print(
                 f"prefix cache: {engine_prefix_tokens} tokens (engine)", file=sys.stderr
             )
@@ -2140,7 +2152,13 @@ def main() -> None:
             def with_words(self, text: str, words: list[str]) -> str:
                 return with_transcript(text, words)
 
-        stream_prefix = encode_prompt(prompt_prefix)[:-1]
+        try:
+            stream_prefix = encode_prompt(prompt_prefix)[:-1]
+        except Exception as error:  # noqa: BLE001
+            if engine is not None:
+                engine.close()
+            emit({"ok": False, "error": f"refiner engine init failed: {error}"})
+            return
         eos = getattr(tokenizer, "eos_token_ids", None) or {tokenizer.eos_token_id}
         if engine is not None:
             # The session opens from the same prefix tokens the engine's one-shot prefix cache
@@ -2641,6 +2659,8 @@ def main() -> None:
                 emit({"ok": False, "error": f"warmup failed: {error}"})
                 traceback.print_exc(file=sys.stderr)
                 return True
+            if engine is not None and hasattr(engine, "set_default_timeout"):
+                engine.set_default_timeout(None)
             emit({"ok": True, "status": {"state": "ready", "message": ready_message}})
             return True
         if command == "prewarm":
@@ -2662,6 +2682,8 @@ def main() -> None:
             trim_idle()
             return True
         if command == "run":
+            if engine is not None and hasattr(engine, "set_default_timeout"):
+                engine.set_default_timeout(None)
             text = request.get("inputText") or ""
             if not text.strip():
                 stream_reset()
