@@ -368,7 +368,7 @@ def test_refiner_engine_restart_bounds_hung_prefix_restoration(tmp_path: Path):
 
     import pytest
 
-    # Run 1 accepts prefix then hangs on trim; run 2 sends ready then hangs on prefix restore.
+    # Run 1 hangs on trim; run 2 sends ready then hangs on prefix restore; run 3 works.
     marker = tmp_path / "starts.txt"
     helper = tmp_path / "fake_hung_prefix_pe.py"
     helper.write_text(
@@ -377,14 +377,22 @@ def test_refiner_engine_restart_bounds_hung_prefix_restoration(tmp_path: Path):
         "n = int(m.read_text()) + 1 if m.exists() else 1\n"
         "m.write_text(str(n))\n"
         "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "prefix = ''\n"
         "for line in sys.stdin:\n"
         "    req = json.loads(line)\n"
         "    if req.get('op') == 'trim':\n"
-        "        time.sleep(30)\n"
-        "    elif 'prefix' in req:\n"
-        "        if n >= 2:\n"
+        "        if n == 1:\n"
         "            time.sleep(30)\n"
-        "        print(json.dumps({'ok': True, 'prefix_tokens': 2}), flush=True)\n",
+        "        print(json.dumps({'ok': True}), flush=True)\n"
+        "    elif 'prefix' in req:\n"
+        "        if n == 2:\n"
+        "            time.sleep(30)\n"
+        "        prefix = req['prefix']\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': 2}), flush=True)\n"
+        "    elif req.get('op') == 'tokenize':\n"
+        "        print(json.dumps({'ok': True, 'ids': [10, 20]}), flush=True)\n"
+        "    elif 'prompt' in req:\n"
+        "        print(json.dumps({'ok': True, 'text': f'run={n} prefix={prefix}', 'tokens': 2, 'prompt_tokens': 4, 'prefix_hit': bool(prefix)}), flush=True)\n",
         encoding="utf-8",
     )
 
@@ -396,14 +404,144 @@ def test_refiner_engine_restart_bounds_hung_prefix_restoration(tmp_path: Path):
     )
     try:
         assert eng.set_prefix("sys prompt", timeout=1.0) == 2
+        # Direct trim raises cleanly within ready_timeout when replacement hangs on prefix.
         t0 = time.perf_counter()
         with pytest.raises(RuntimeError, match="did not answer"):
             eng.trim(timeout=0.15)
         elapsed = time.perf_counter() - t0
         assert elapsed < 2.0, f"restart prefix restore hung ({elapsed:.2f}s)"
         assert int(marker.read_text()) == 2
+        assert eng.process.poll() is not None  # failed run 2 was killed
+
+        # Now prove `_trim_idle_state` absorbs a failed restart without crashing the loop,
+        # and the very next correction request auto-restarts run 3 and succeeds!
+        # Reset marker so run 1 (existing dead) triggers a second failed attempt first,
+        # or test directly with run 3 succeeding on the next call after `_trim_idle_state`.
+        marker.write_text("1")  # next spawn is run 2 (hangs on prefix), then run 3 works
+        t1 = time.perf_counter()
+        polish_server._trim_idle_state(eng, None, [], None, trim_timeout=0.15)
+        assert (time.perf_counter() - t1) < 2.0
+        assert int(marker.read_text()) == 2
+        assert eng.process.poll() is not None
+
+        # Next correction request auto-restarts run 3, restores prefix, and succeeds.
+        gen = eng.generate("next dictation", max_tokens=16)
+        assert gen["ok"] is True
+        assert gen["text"] == "run=3 prefix=sys prompt"
+        assert gen["prefix_hit"] is True
+        assert int(marker.read_text()) == 3
+        assert eng.trim(timeout=0.5) is True
     finally:
         eng.close()
+
+
+def test_polish_server_command_loop_recovers_after_failed_trim_restart(tmp_path: Path, monkeypatch):
+    import os
+    import sys
+
+    # Build a minimal local refiner directory using a fake `pe` helper:
+    # - run 1 passes startup probe, then hangs on `trim`
+    # - run 2 replies `ready`, then hangs on `prefix` restoration
+    # - run 3 recovers on the queued `run` command and completes correction cleanly!
+    marker = tmp_path / "starts.txt"
+    helper = tmp_path / "fake_pe.py"
+    helper.write_text(
+        "import json, pathlib, sys, time\n"
+        f"m = pathlib.Path({str(marker)!r})\n"
+        "n = int(m.read_text()) + 1 if m.exists() else 1\n"
+        "m.write_text(str(n))\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "prefix = ''\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'trim':\n"
+        "        if n == 1:\n"
+        "            time.sleep(30)\n"
+        "        print(json.dumps({'ok': True}), flush=True)\n"
+        "    elif 'prefix' in req:\n"
+        "        if n == 2:\n"
+        "            time.sleep(30)\n"
+        "        prefix = req['prefix']\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': 4}), flush=True)\n"
+        "    elif req.get('op') == 'tokenize':\n"
+        "        text = req.get('text', '')\n"
+        "        ids = [10 + i for i in range(max(1, len(text.split())))]\n"
+        "        print(json.dumps({'ok': True, 'ids': ids}), flush=True)\n"
+        "    elif req.get('op') == 'detok':\n"
+        "        print(json.dumps({'ok': True, 'text': 'hello'}), flush=True)\n"
+        "    elif 'prompt' in req:\n"
+        "        prompt = req['prompt']\n"
+        f"        if {polish_server.ENGINE_PROBE_TEXT!r} in prompt:\n"
+        f"            out = {polish_server.ENGINE_PROBE_TEXT!r}\n"
+        "        else:\n"
+        "            out = 'Recovered correction output.'\n"
+        "        print(json.dumps({'ok': True, 'text': out, 'tokens': 4, 'prompt_tokens': 16, 'prefix_hit': bool(prefix)}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    tpl = (
+        "{{- bos_token -}}"
+        "{%- for m in messages -%}"
+        "{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think></think>' -}}{%- endif -%}"
+    )
+    (model_dir / "chat_template.jinja").write_text(tpl, encoding="utf-8")
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps({"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}),
+        encoding="utf-8",
+    )
+    (model_dir / "config.json").write_text(json.dumps({"eos_token_id": 2}), encoding="utf-8")
+    (model_dir / "phonon_refiner.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+    (model_dir / "phonon_engine.json").write_text(
+        json.dumps({"target": "fake.gguf"}), encoding="utf-8"
+    )
+    (model_dir / "fake.gguf").write_bytes(b"gguf")
+
+    r_fd, w_fd = os.pipe()
+    commands = [
+        {"command": "trim"},
+        {"command": "run", "inputText": "recovered correction output"},
+        {"command": "shutdown"},
+    ]
+    os.write(w_fd, "".join(json.dumps(c) + "\n" for c in commands).encode("utf-8"))
+    os.close(w_fd)
+
+    emitted: list[dict] = []
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    monkeypatch.setattr(polish_server, "ENGINE_READY_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(
+        polish_server,
+        "engine_command",
+        lambda *_a, **_kw: ([sys.executable, str(helper)], dict(os.environ)),
+    )
+    orig_trim_idle = polish_server._trim_idle_state
+    monkeypatch.setattr(
+        polish_server,
+        "_trim_idle_state",
+        lambda engine, stream, stream_prefix, mx: orig_trim_idle(
+            engine, stream, stream_prefix, mx, trim_timeout=0.15
+        ),
+    )
+    monkeypatch.setenv("PHONON_IDLE_TRIM_S", "0")
+    monkeypatch.setenv("PHONON_STREAM_REFINE", "0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["polish_server.py", "--model", str(model_dir), "--revision", "test"],
+    )
+    with os.fdopen(r_fd, "r", encoding="utf-8") as proto_in:
+        monkeypatch.setattr(polish_server, "PROTOCOL_IN", proto_in)
+        polish_server.main()
+
+    assert int(marker.read_text()) == 3
+    run_replies = [m for m in emitted if "outputText" in m]
+    assert len(run_replies) == 1, emitted
+    assert run_replies[0]["ok"] is True
+    assert run_replies[0]["outputText"] == "Recovered correction output."
 
 
 def test_trim_idle_with_open_session_and_hung_pe_restarts_without_hanging(tmp_path: Path):

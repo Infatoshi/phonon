@@ -1233,8 +1233,10 @@ class RefinerEngine:
         config: dict,
         command: list[str] | None = None,
         env: dict | None = None,
-        ready_timeout: float = ENGINE_READY_TIMEOUT_S,
+        ready_timeout: float | None = None,
     ):
+        if ready_timeout is None:
+            ready_timeout = ENGINE_READY_TIMEOUT_S
         if command is None:
             spec = engine_command(model_dir, config)
             if spec is None:
@@ -1275,7 +1277,11 @@ class RefinerEngine:
         self._start()
         self._supports_trim = True
         if self._prefix_text is not None:
-            return self.set_prefix(self._prefix_text, timeout=self._ready_timeout)
+            return self.set_prefix(
+                self._prefix_text,
+                timeout=self._ready_timeout,
+                _allow_restart=False,
+            )
         return None
 
     def close(self) -> None:
@@ -1312,14 +1318,41 @@ class RefinerEngine:
             raise RuntimeError(f"refiner engine exited (code {self.process.poll()})")
         return json.loads(line)
 
-    def call(self, request: dict, timeout: float | None = None) -> dict:
-        self.process.stdin.write(json.dumps(request) + "\n")
-        self.process.stdin.flush()
+    def call(
+        self,
+        request: dict,
+        timeout: float | None = None,
+        *,
+        _allow_restart: bool = True,
+    ) -> dict:
+        if _allow_restart and self.process.poll() is not None:
+            self.restart()
+        try:
+            self.process.stdin.write(json.dumps(request) + "\n")
+            self.process.stdin.flush()
+        except OSError:
+            if not _allow_restart:
+                raise
+            self.restart()
+            self.process.stdin.write(json.dumps(request) + "\n")
+            self.process.stdin.flush()
         return self._reply(timeout)
 
-    def set_prefix(self, text: str, timeout: float | None = None) -> int:
+    def set_prefix(
+        self,
+        text: str,
+        timeout: float | None = None,
+        *,
+        _allow_restart: bool = True,
+    ) -> int:
         self._prefix_text = text
-        return int(self.call({"prefix": text}, timeout=timeout)["prefix_tokens"])
+        return int(
+            self.call(
+                {"prefix": text},
+                timeout=timeout,
+                _allow_restart=_allow_restart,
+            )["prefix_tokens"]
+        )
 
     def generate(
         self, prompt: str, max_tokens: int, timeout: float | None = None
@@ -1386,24 +1419,35 @@ def _trim_idle_state(
     if engine is not None:
         proc_before = getattr(engine, "process", None)
         trimmed = False
-        if hasattr(engine, "trim"):
-            trimmed = bool(engine.trim(timeout=trim_timeout))
-        if (
-            open_sid
-            and not trimmed
-            and getattr(engine, "process", None) is proc_before
-            and hasattr(engine, "call")
-        ):
-            try:
-                engine.call({"op": "close", "session": open_sid}, timeout=trim_timeout)
-            except Exception as err:  # noqa: BLE001
-                print(
-                    f"refiner engine close failed ({err}); restarting engine",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                if hasattr(engine, "restart"):
-                    engine.restart()
+        try:
+            if hasattr(engine, "trim"):
+                trimmed = bool(engine.trim(timeout=trim_timeout))
+            if (
+                open_sid
+                and not trimmed
+                and getattr(engine, "process", None) is proc_before
+                and hasattr(engine, "call")
+            ):
+                try:
+                    engine.call(
+                        {"op": "close", "session": open_sid}, timeout=trim_timeout
+                    )
+                except Exception as err:  # noqa: BLE001
+                    print(
+                        f"refiner engine close failed ({err}); restarting engine",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if hasattr(engine, "restart"):
+                        engine.restart()
+        except Exception as err:  # noqa: BLE001
+            # Never let an idle-trim restart failure kill the serve loop; the next
+            # request will retry `restart()` via `RefinerEngine.call()`.
+            print(
+                f"refiner engine idle recovery failed ({err}); will retry on next request",
+                file=sys.stderr,
+                flush=True,
+            )
         if stream is not None and hasattr(stream.e, "invalidate"):
             stream.e.invalidate()
     elif mx is not None and callable(getattr(mx, "clear_cache", None)):
