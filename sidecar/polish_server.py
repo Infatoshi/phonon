@@ -1358,6 +1358,62 @@ class RefinerEngine:
         return True
 
 
+def _trim_idle_state(
+    engine,
+    stream,
+    stream_prefix: list[int],
+    mx,
+    *,
+    trim_timeout: float = 2.0,
+) -> None:
+    """Release idle state in the refiner stream and backend under bounded timeouts.
+
+    For the native engine, invalidate the Python session handle locally before calling
+    the timed `trim` RPC (which closes any open session in `pe` itself) so an
+    unresponsive `pe` cannot hang indefinitely in an untimed `op == "close"`.
+    """
+    open_sid = 0
+    if stream is not None:
+        stream.reset()
+        if engine is not None:
+            open_sid = int(getattr(stream.e, "session", 0) or 0)
+            if hasattr(stream.e, "invalidate"):
+                stream.e.invalidate()
+        else:
+            stream.e.rollback(len(stream_prefix))
+            if hasattr(stream.e, "trim_idle"):
+                stream.e.trim_idle()
+    if engine is not None:
+        proc_before = getattr(engine, "process", None)
+        trimmed = False
+        if hasattr(engine, "trim"):
+            trimmed = bool(engine.trim(timeout=trim_timeout))
+        if (
+            open_sid
+            and not trimmed
+            and getattr(engine, "process", None) is proc_before
+            and hasattr(engine, "call")
+        ):
+            try:
+                engine.call({"op": "close", "session": open_sid}, timeout=trim_timeout)
+            except Exception as err:  # noqa: BLE001
+                print(
+                    f"refiner engine close failed ({err}); restarting engine",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if hasattr(engine, "restart"):
+                    engine.restart()
+        if stream is not None and hasattr(stream.e, "invalidate"):
+            stream.e.invalidate()
+    elif mx is not None and callable(getattr(mx, "clear_cache", None)):
+        try:
+            mx.clear_cache()
+        except Exception:  # noqa: BLE001, S110 - best-effort cache trim
+            pass
+    gc.collect()
+
+
 def register_vendored_models() -> None:
     """Make mlx-lm load architectures newer than the pinned release (models/)."""
     import importlib
@@ -2600,29 +2656,7 @@ def main() -> None:
         return True
 
     def trim_idle() -> None:
-        if stream is not None:
-            stream.reset()
-            if engine is not None:
-                if hasattr(stream.e, "close"):
-                    try:
-                        stream.e.close()
-                    except Exception:  # noqa: BLE001
-                        stream.e.invalidate()
-            else:
-                stream.e.rollback(len(stream_prefix))
-                if hasattr(stream.e, "trim_idle"):
-                    stream.e.trim_idle()
-        if engine is not None:
-            if hasattr(engine, "trim"):
-                engine.trim()
-            if stream is not None and hasattr(stream.e, "invalidate"):
-                stream.e.invalidate()
-        elif mx is not None and callable(getattr(mx, "clear_cache", None)):
-            try:
-                mx.clear_cache()
-            except Exception:  # noqa: BLE001, S110 - best-effort cache trim
-                pass
-        gc.collect()
+        _trim_idle_state(engine, stream, stream_prefix, mx)
 
     try:  # run as sidecar/polish_server.py (sidecar dir on sys.path) or imported as a package
         from linereader import LineReader

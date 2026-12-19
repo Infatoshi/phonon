@@ -670,4 +670,50 @@ final class CaptureSocketServerTests: XCTestCase {
                 bundleID: "com.apple.Safari", bundleURL: URL(fileURLWithPath: "/Applications/Safari.app")))
         XCTAssertFalse(PillSuppressionPolicy.suppressesPill(bundleID: nil, bundleURL: nil))
     }
+
+    func testCancelAndDisconnectDuringProcessingCancelHostAndRequestDictationEnd() throws {
+        // Explicit cancel after capture.end (while WAV writing / processing is in flight).
+        let harness = try SocketHarness()
+        defer { harness.stop() }
+        let c1 = try harness.connect()
+        defer { close(c1) }
+        try harness.sendLine(c1, #"{"op":"hello","v":1,"client":"studiod"}"#)
+        _ = try harness.readMessage(c1)
+        try harness.sendLine(c1, #"{"op":"capture.begin","id":"wav1","sink":"deliver"}"#)
+        XCTAssertEqual(try harness.readMessage(c1)["op"] as? String, "capture.started")
+        try harness.sendLine(c1, #"{"op":"capture.end","id":"wav1"}"#)
+        harness.spin(until: { harness.host.ended == ["wav1"] })
+        try harness.sendLine(c1, #"{"op":"capture.cancel","id":"wav1"}"#)
+        XCTAssertEqual(try harness.readMessage(c1)["op"] as? String, "cancelled")
+        harness.spin(until: { harness.host.cancelled == ["wav1"] })
+        XCTAssertEqual(harness.host.cancelled, ["wav1"])
+
+        // Socket disconnect after capture.end (while WAV writing / processing is in flight).
+        let c2 = try harness.connect()
+        try harness.sendLine(c2, #"{"op":"hello","v":1,"client":"studiod"}"#)
+        _ = try harness.readMessage(c2)
+        try harness.sendLine(c2, #"{"op":"capture.begin","id":"wav2","sink":"deliver"}"#)
+        XCTAssertEqual(try harness.readMessage(c2)["op"] as? String, "capture.started")
+        try harness.sendLine(c2, #"{"op":"capture.end","id":"wav2"}"#)
+        harness.spin(until: { harness.host.ended == ["wav1", "wav2"] })
+        close(c2)
+        harness.spin(until: { harness.host.cancelled == ["wav1", "wav2"] })
+        XCTAssertEqual(harness.host.cancelled, ["wav1", "wav2"])
+
+        // Policy emits dictation_end for the abandoned pass ID so Rust clears `finishing`.
+        XCTAssertEqual(
+            AppController.DeliveredAbandonPolicy.dictationEndID(
+                processing: true, activeId: "p42", code: nil),
+            "p42")
+        XCTAssertEqual(
+            AppController.DeliveredAbandonPolicy.dictationEndID(
+                processing: true, activeId: "p42", code: "preempted"),
+            "p42")
+        XCTAssertNil(
+            AppController.DeliveredAbandonPolicy.dictationEndID(
+                processing: true, activeId: "p42", code: "engine_restart"))
+        XCTAssertNil(
+            AppController.DeliveredAbandonPolicy.dictationEndID(
+                processing: false, activeId: "p42", code: nil))
+    }
 }

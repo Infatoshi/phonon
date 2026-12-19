@@ -229,16 +229,41 @@ def test_stream_vad_history_is_bounded():
     assert len(vad.hist) == 1500
 
 
-def test_mmap_word_set_rejects_mid_file_inversion(tmp_path: Path):
+def test_mmap_word_set_rejects_mid_file_inversion_and_blank_line(tmp_path: Path):
+    # Exceed _MMAP_WORD_SET_MIN_BYTES (262,144 B) so open_word_set actually tests the mmap path.
+    words = [f"word{i:06d}" for i in range(40000)]
+    sorted_path = tmp_path / "sorted.txt"
+    sorted_path.write_text("\n".join(words) + "\n", encoding="utf-8")
+    assert sorted_path.stat().st_size > asr_uncertainty._MMAP_WORD_SET_MIN_BYTES
+    ws_ok = asr_uncertainty.open_word_set(sorted_path)
+    assert isinstance(ws_ok, asr_uncertainty.MmapWordSet)
+    try:
+        assert words[0] in ws_ok
+        assert words[-1] in ws_ok
+    finally:
+        ws_ok.close()
+
     # First 5 quartiles look sorted, but an isolated inversion sits between them.
-    words = [f"w{i:05d}" for i in range(15000)]
-    words[1800], words[1801] = words[1801], words[1800]
-    p = tmp_path / "inverted.txt"
-    p.write_text("\n".join(words) + "\n", encoding="utf-8")
-    ws = asr_uncertainty.open_word_set(p)
-    assert isinstance(ws, frozenset)
-    assert words[1800] in ws
-    assert words[1801] in ws
+    inverted = list(words)
+    inverted[4800], inverted[4801] = inverted[4801], inverted[4800]
+    inv_path = tmp_path / "inverted.txt"
+    inv_path.write_text("\n".join(inverted) + "\n", encoding="utf-8")
+    assert inv_path.stat().st_size > asr_uncertainty._MMAP_WORD_SET_MIN_BYTES
+    ws_inv = asr_uncertainty.open_word_set(inv_path)
+    assert isinstance(ws_inv, frozenset)
+    assert inverted[4800] in ws_inv
+    assert inverted[4801] in ws_inv
+
+    # Interior blank line would look like b"" during bisection and must fall back cleanly.
+    with_blank = list(words)
+    with_blank.insert(len(with_blank) // 2, "")
+    blank_path = tmp_path / "blank.txt"
+    blank_path.write_text("\n".join(with_blank) + "\n", encoding="utf-8")
+    assert blank_path.stat().st_size > asr_uncertainty._MMAP_WORD_SET_MIN_BYTES
+    ws_blank = asr_uncertainty.open_word_set(blank_path)
+    assert isinstance(ws_blank, frozenset)
+    assert words[0] in ws_blank
+    assert words[-1] in ws_blank
 
 
 def test_tokens_to_result_matches_parakeet_mlx_punctuation_and_whitespace():
@@ -331,6 +356,83 @@ def test_refiner_engine_trim_timeout_restarts_and_restores_prefix(tmp_path: Path
         assert gen["ok"] is True
         assert gen["text"] == "run=2 prefix=sys prompt"
         assert gen["prefix_hit"] is True
+    finally:
+        eng.close()
+
+
+def test_trim_idle_with_open_session_and_hung_pe_restarts_without_hanging(tmp_path: Path):
+    import sys
+    import time
+
+    from sidecar.stream_decode import PeEngine
+
+    # Fake pe helper: run 1 opens a session, then hangs on every subsequent request
+    # (including both `close` and `trim`). `_trim_idle_state` must NOT block forever on
+    # an untimed `close`; it must hit the bounded trim timeout, restart run 2, restore
+    # the prefix, and leave both one-shot and session ops working.
+    marker = tmp_path / "starts.txt"
+    helper = tmp_path / "fake_hung_pe.py"
+    helper.write_text(
+        "import json, pathlib, sys, time\n"
+        f"m = pathlib.Path({str(marker)!r})\n"
+        "n = int(m.read_text()) + 1 if m.exists() else 1\n"
+        "m.write_text(str(n))\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "prefix = ''\n"
+        "opened = False\n"
+        "sid = 0\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if n == 1 and opened:\n"
+        "        time.sleep(30)\n"
+        "    if 'prefix' in req and 'op' not in req:\n"
+        "        prefix = req['prefix']\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': len(prefix.split())}), flush=True)\n"
+        "    elif req.get('op') == 'open':\n"
+        "        sid += 1\n"
+        "        opened = True\n"
+        "        print(json.dumps({'ok': True, 'session': sid, 'n': len(req['prefix'])}), flush=True)\n"
+        "    elif req.get('op') == 'trim':\n"
+        "        print(json.dumps({'ok': True}), flush=True)\n"
+        "    elif 'prompt' in req:\n"
+        "        print(json.dumps({'ok': True, 'text': f'run={n} prefix={prefix}', 'tokens': 2, 'prompt_tokens': 4, 'prefix_hit': bool(prefix)}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    class FakeStream:
+        def __init__(self, pe_eng):
+            self.e = pe_eng
+            self.resets = 0
+
+        def reset(self):
+            self.resets += 1
+
+    eng = polish_server.RefinerEngine(
+        str(tmp_path),
+        {},
+        command=[sys.executable, str(helper)],
+        ready_timeout=5.0,
+    )
+    try:
+        assert eng.set_prefix("sys prompt") == 2
+        pe_eng = PeEngine(eng.call, [1, 10], {2})
+        pe_eng.open()
+        assert pe_eng.session == 1
+        stream = FakeStream(pe_eng)
+
+        t0 = time.perf_counter()
+        polish_server._trim_idle_state(eng, stream, [1, 10], None, trim_timeout=0.15)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 3.0, f"trim_idle hung ({elapsed:.2f}s) instead of bounding close/trim"
+        assert stream.resets == 1
+        assert pe_eng.session == 0
+        assert int(marker.read_text()) == 2
+
+        gen = eng.generate("hello", max_tokens=16)
+        assert gen["ok"] is True
+        assert gen["text"] == "run=2 prefix=sys prompt"
+        pe_eng.open()
+        assert pe_eng.session == 1
     finally:
         eng.close()
 
