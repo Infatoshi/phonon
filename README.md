@@ -90,8 +90,9 @@ that fails still ends on the CPU. `phonon-win.exe info` shows the setting and th
 On Windows and Linux, **Settings > System > Vulkan GPU** lists GPUs detected by the
 installed correction runtime. Choose **Auto** to use the first detected GPU, or pick a specific
 device to use when correction runs on Vulkan. Restart Phonon to apply changes. **Refresh** scans
-again without loading the model. If the selected GPU is unavailable or fails to start, correction
-falls back to the CPU.
+again without loading the model. Identical GPU models are distinguished by enumeration ID (if only
+one card with that name remains, it is selected); if the selected GPU is unavailable or fails to
+start, correction falls back to the CPU.
 
 ```
 phonon-win.exe info      # what first run downloads, and what is installed

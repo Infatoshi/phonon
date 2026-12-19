@@ -1594,6 +1594,10 @@ impl App {
                     Some(Ok(devices)) => devices.as_slice(),
                     _ => &[],
                 };
+                let resolved = app
+                    .vulkan_gpu
+                    .as_ref()
+                    .and_then(|saved| crate::polish::resolve_vulkan_device(devices, saved).ok());
                 let mut picked: Option<Option<crate::polish::VulkanDevice>> = None;
                 egui::ComboBox::from_id_salt("vulkan_gpu")
                     .selected_text(app.vulkan_gpu.as_ref().map_or("Auto", |d| d.name.as_str()))
@@ -1608,7 +1612,7 @@ impl App {
                         for device in devices {
                             let label = format!("{} ({})", device.name, device.id);
                             if ui
-                                .selectable_label(app.vulkan_gpu.as_ref() == Some(device), label)
+                                .selectable_label(resolved == Some(device), label)
                                 .clicked()
                             {
                                 picked = Some(Some(device.clone()));

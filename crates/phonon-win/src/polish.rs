@@ -412,21 +412,29 @@ fn vulkan_devices(listing: &str) -> Vec<VulkanDevice> {
         .collect()
 }
 
-fn selected_vulkan_device(listing: &str, selected: &VulkanDevice) -> Result<String> {
-    let matches: Vec<_> = vulkan_devices(listing)
-        .into_iter()
+pub fn resolve_vulkan_device<'a>(
+    devices: &'a [VulkanDevice],
+    selected: &VulkanDevice,
+) -> Result<&'a VulkanDevice> {
+    let matches: Vec<_> = devices
+        .iter()
         .filter(|device| device.name == selected.name)
         .collect();
     match matches.as_slice() {
-        [device] => Ok(device.id.clone()),
+        [device] => Ok(*device),
         [] => bail!("selected Vulkan GPU {} is unavailable", selected.name),
-        // shortcut: identical GPU names use enumeration IDs; use UUIDs if the runtime exposes them.
-        devices => devices
+        // Identical GPU names use enumeration IDs; use UUIDs if the runtime exposes them.
+        same_name => same_name
             .iter()
+            .copied()
             .find(|device| device.id == selected.id)
-            .map(|device| device.id.clone())
             .ok_or_else(|| anyhow!("selected Vulkan GPU {} is ambiguous", selected.name)),
     }
+}
+
+fn selected_vulkan_device(listing: &str, selected: &VulkanDevice) -> Result<String> {
+    let devices = vulkan_devices(listing);
+    Ok(resolve_vulkan_device(&devices, selected)?.id.clone())
 }
 
 /// Query the installed correction runtime without loading a model.
@@ -2038,9 +2046,34 @@ mod tests {
         );
         let missing = VulkanDevice {
             id: "Vulkan2".into(),
-            ..selected
+            ..selected.clone()
         };
         assert!(selected_vulkan_device(listing, &missing).is_err());
+        // If one of two identically named GPUs is removed, the unique remaining card resolves.
+        let single_remaining = "Vulkan0: NVIDIA GeForce RTX 3090 (24000 MiB)";
+        assert_eq!(
+            selected_vulkan_device(single_remaining, &selected).unwrap(),
+            "Vulkan0"
+        );
+        // UI resolver matches by name after enumeration ID reordering.
+        let reordered = vec![
+            VulkanDevice {
+                id: "Vulkan0".into(),
+                name: "AMD Radeon Vega 10 Graphics".into(),
+            },
+            VulkanDevice {
+                id: "Vulkan1".into(),
+                name: "NVIDIA GeForce GTX 1650".into(),
+            },
+        ];
+        let saved = VulkanDevice {
+            id: "Vulkan0".into(),
+            name: "NVIDIA GeForce GTX 1650".into(),
+        };
+        assert_eq!(
+            resolve_vulkan_device(&reordered, &saved).unwrap().id,
+            "Vulkan1"
+        );
     }
 
     #[test]
