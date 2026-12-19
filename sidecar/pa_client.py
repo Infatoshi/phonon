@@ -25,7 +25,6 @@ SNAP = os.path.expanduser(
     "~/.cache/huggingface/hub/models--mlx-community--parakeet-tdt-0.6b-v2/snapshots/"
     "8ae155301e23d820d82aa60d24817c900e69e487"
 )
-_SENTENCE_END = (".", "!", "?", "。", "！", "？", "…")
 _PA_OP_TRIM = 0xFFFFFFFD
 
 
@@ -73,6 +72,13 @@ class AlignedResult:
     text: str
     sentences: list
 
+    def __post_init__(self) -> None:
+        self.text = self.text.strip()
+
+    @property
+    def tokens(self) -> list:
+        return [token for sentence in self.sentences for token in sentence.tokens]
+
 
 def _aligned_token_cls():
     mod = sys.modules.get("parakeet_mlx.alignment")
@@ -91,26 +97,39 @@ def _decode_piece(token_id: int, vocabulary) -> str:
 def _tokens_to_result(tokens: list) -> AlignedResult:
     sentences: list[AlignedSentence] = []
     cur: list = []
-    for tok in tokens:
+    for idx, tok in enumerate(tokens):
         cur.append(tok)
-        stripped = tok.text.strip()
-        if stripped and stripped.endswith(_SENTENCE_END):
+        text = tok.text
+        is_punctuation = (
+            "!" in text
+            or "?" in text
+            or "。" in text
+            or "？" in text
+            or "！" in text
+            or (
+                "." in text
+                and (idx == len(tokens) - 1 or " " in tokens[idx + 1].text)
+            )
+        )
+        if is_punctuation:
             sentences.append(_make_sentence(cur))
             cur = []
     if cur:
         sentences.append(_make_sentence(cur))
-    full_text = " ".join(s.text for s in sentences if s.text).strip()
+    full_text = "".join(s.text for s in sentences).strip()
     return AlignedResult(text=full_text, sentences=sentences)
 
 
 def _make_sentence(tokens: list) -> AlignedSentence:
-    start = tokens[0].start
-    end = tokens[-1].start + tokens[-1].duration
-    conf = sum(t.confidence for t in tokens) / len(tokens)
-    text = "".join(t.text for t in tokens).strip()
+    ordered = sorted(tokens, key=lambda t: t.start)
+    start = ordered[0].start
+    end = ordered[-1].start + ordered[-1].duration
+    confidences = np.array([t.confidence for t in ordered], dtype=np.float64)
+    conf = float(np.exp(np.mean(np.log(confidences + 1e-10))))
+    text = "".join(t.text for t in ordered)
     return AlignedSentence(
         text=text,
-        tokens=list(tokens),
+        tokens=ordered,
         start=start,
         end=end,
         duration=max(0.0, end - start),
@@ -230,11 +249,7 @@ class _MetalPreviewStream:
         max_samples = min(int(75.0 * sr), max(1600, self._metal.max_mel * 160 - 272))
         if self._total > max_samples:
             if self.result.text:
-                self._prefix_text = (
-                    f"{self._prefix_text} {self.result.text}".strip()
-                    if self._prefix_text
-                    else self.result.text
-                )
+                self._prefix_text = self.result.text
             self._chunks = [arr]
             self._total = arr.size
         window = self._chunks[0] if len(self._chunks) == 1 else np.concatenate(self._chunks)

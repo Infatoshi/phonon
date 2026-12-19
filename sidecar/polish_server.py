@@ -1235,8 +1235,6 @@ class RefinerEngine:
         env: dict | None = None,
         ready_timeout: float = ENGINE_READY_TIMEOUT_S,
     ):
-        import subprocess
-
         if command is None:
             spec = engine_command(model_dir, config)
             if spec is None:
@@ -1245,21 +1243,39 @@ class RefinerEngine:
         proc_env = dict(os.environ if env is None else env)
         proc_env.setdefault("GGML_METAL_EAGER_LIBS", PE_EAGER_METAL_LIBS)
         proc_env.setdefault("GGML_METAL_RESIDENCY_KEEP_ALIVE_S", "10")
+        self._command = list(command)
+        self._env = proc_env
+        self._ready_timeout = ready_timeout
+        self._prefix_text: str | None = None
+        self._supports_trim = True
+        self._start()
+
+    def _start(self) -> None:
+        import subprocess
+
         self.process = subprocess.Popen(
-            command,
+            self._command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
             bufsize=1,
-            env=proc_env,
+            env=self._env,
         )
-        ready = self._reply(ready_timeout)
+        ready = self._reply(self._ready_timeout)
         if not ready.get("ready"):
+            self.close()
             raise RuntimeError(f"refiner engine did not start: {ready}")
         self.init_seconds = float(ready.get("init_s", 0.0))
         self.bos_id = ready.get("bos_id")
         self.eos_id = ready.get("eos_id")
-        self._supports_trim = True
+
+    def restart(self) -> int | None:
+        """Restart the engine child process and restore any cached prompt prefix."""
+        self.close()
+        self._start()
+        if self._prefix_text is not None:
+            return self.set_prefix(self._prefix_text)
+        return None
 
     def close(self) -> None:
         try:
@@ -1301,6 +1317,7 @@ class RefinerEngine:
         return self._reply(timeout)
 
     def set_prefix(self, text: str) -> int:
+        self._prefix_text = text
         return int(self.call({"prefix": text})["prefix_tokens"])
 
     def generate(
@@ -1308,14 +1325,32 @@ class RefinerEngine:
     ) -> dict:
         return self.call({"max_tokens": max_tokens, "prompt": prompt}, timeout)
 
-    def trim(self) -> bool:
-        """Ask `pe` to release/mark volatile idle Metal buffers without unloading weights."""
-        if not self._supports_trim or self.process.poll() is not None:
+    def trim(self, timeout: float = 2.0) -> bool:
+        """Ask `pe` to release/mark volatile idle Metal buffers without unloading weights.
+
+        If `pe` times out or exits during trim, restart it and restore the cached prefix
+        so subsequent corrections and `_EngineTokenizer` calls stay functional.
+        """
+        if not self._supports_trim:
+            return False
+        if self.process.poll() is not None:
+            print(
+                "refiner engine exited before trim; restarting engine",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.restart()
             return False
         try:
-            res = self.call({"op": "trim"}, timeout=2.0)
-        except Exception:  # noqa: BLE001
+            res = self.call({"op": "trim"}, timeout=timeout)
+        except Exception as err:  # noqa: BLE001
+            print(
+                f"refiner engine trim failed ({err}); restarting engine",
+                file=sys.stderr,
+                flush=True,
+            )
             self._supports_trim = False
+            self.restart()
             return False
         if not res.get("ok"):
             self._supports_trim = False
@@ -2580,6 +2615,8 @@ def main() -> None:
         if engine is not None:
             if hasattr(engine, "trim"):
                 engine.trim()
+            if stream is not None and hasattr(stream.e, "invalidate"):
+                stream.e.invalidate()
         elif mx is not None and callable(getattr(mx, "clear_cache", None)):
             try:
                 mx.clear_cache()

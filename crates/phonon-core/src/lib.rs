@@ -168,6 +168,9 @@ pub struct Engine {
     /// with the WAV: the release ASR runs while the WAV is written, and the result goes out
     /// once the WAV's speech gate has spoken.
     finishing: HashMap<String, StreamFinish>,
+    /// Stream finish IDs abandoned before ASR answered (e.g. empty WAV capture): ignore their
+    /// late ASR result/error instead of forwarding a stray event.
+    abandoned_finishes: std::collections::HashSet<String>,
     /// The dictionary envelope of the open stream's last commit: (transcript, screen text,
     /// envelope). Building one costs about 0.18 ms per word (M4 Max, 40 ms at 228 words);
     /// when the speaker stops inside the last chunk the final polish asks for the same one.
@@ -368,6 +371,7 @@ impl Engine {
             stream_screen_text: None,
             active_screen_terms: Vec::new(),
             finishing: HashMap::new(),
+            abandoned_finishes: std::collections::HashSet::new(),
             stream_envelope: None,
             stream_category: None,
             stream_bundle: None,
@@ -490,6 +494,12 @@ impl Engine {
                                 load_ms: None,
                             });
                         }
+                    } else if id
+                        .as_deref()
+                        .filter(|_| !partial)
+                        .is_some_and(|request_id| self.abandoned_finishes.remove(request_id))
+                    {
+                        // Stream was abandoned after `stream_finish` went out (empty WAV capture).
                     } else if let Some(finish) = id
                         .as_deref()
                         .filter(|_| !partial)
@@ -540,6 +550,12 @@ impl Engine {
                     }
                     if let Some(request_id) = id.as_deref() {
                         self.dictation.asr_done(request_id, Instant::now());
+                    }
+                    if id
+                        .as_deref()
+                        .is_some_and(|request_id| self.abandoned_finishes.remove(request_id))
+                    {
+                        continue;
                     }
                     if let Some(request_id) =
                         id.as_deref().filter(|i| self.finishing.contains_key(*i))
@@ -1057,6 +1073,7 @@ impl Engine {
             self.stream_screen_text = None;
             // a dictation the bar finished but never sent a WAV for (empty capture)
             self.finishing.clear();
+            self.abandoned_finishes.remove(stream_id);
             self.stream_envelope = None;
             self.stream_category = None;
             self.stream_bundle = None;
@@ -1243,6 +1260,65 @@ impl Engine {
         self.asr.stream_stop(id)
     }
 
+    fn clear_stream_state(&mut self, id: Option<&str>) -> bool {
+        let had_segment = clear_stream_maps(
+            id,
+            &mut self.segment_streams,
+            &mut self.finishing,
+            &mut self.abandoned_finishes,
+        );
+        if let Some(stream_id) = id {
+            if self
+                .stream_screen_text
+                .as_ref()
+                .is_some_and(|(sid, _)| sid == stream_id)
+            {
+                self.stream_screen_text = None;
+            }
+            if self
+                .stream_category
+                .as_ref()
+                .is_some_and(|(sid, _)| sid == stream_id)
+            {
+                self.stream_category = None;
+            }
+            if self
+                .stream_bundle
+                .as_ref()
+                .is_some_and(|(sid, _, _)| sid == stream_id)
+            {
+                self.stream_bundle = None;
+            }
+            if self.live_text_stream.as_deref() == Some(stream_id) {
+                self.live_text_stream = None;
+            }
+        } else {
+            self.stream_screen_text = None;
+            self.stream_category = None;
+            self.stream_bundle = None;
+            self.live_text_stream = None;
+        }
+        if had_segment {
+            self.stream_envelope = None;
+            self.stream_commit_category = (None, None);
+        }
+        had_segment
+    }
+
+    /// Abandon an open dictation stream without producing a transcript (discarded dictation
+    /// or microphone start failure), releasing stream state so idle trim can reclaim memory.
+    pub fn stream_abandon(&mut self, id: Option<&str>) -> Result<()> {
+        self.dictation.key_up(Instant::now());
+        self.clear_screen_terms();
+        self.clear_stream_state(id);
+        if let Some(polisher) = self.polisher.as_mut() {
+            if self.llm_ready {
+                let _ = polisher.stream_reset();
+            }
+        }
+        self.asr.stream_abandon(id)
+    }
+
     pub fn polish(&mut self, text: &str, id: Option<&str>) -> Result<()> {
         self.polish_with_context(text, "", id)
     }
@@ -1371,12 +1447,21 @@ impl Engine {
 
     /// Dictation started. Best effort: a sidecar that is not ready simply
     /// misses the hint.
-    /// `{"cmd":"dictation_end"}`: the bar ended a dictation without a WAV or a stream to finish
-    /// (a discarded or too-short one, a microphone that failed to start). Releases the key hold
-    /// that `prewarm` / `stream_start` took; nothing reaches the sidecars.
-    pub fn dictation_end(&mut self) {
+    /// `{"cmd":"dictation_end","id":"..."}`: the bar ended a dictation without a WAV or a
+    /// stream to finish (a discarded or too-short one, a microphone that failed to start).
+    /// Releases the key hold that `prewarm` / `stream_start` took and clears any pending
+    /// segment or finishing entry for `id` so idle trim is not blocked.
+    pub fn dictation_end(&mut self, id: Option<&str>) {
         self.dictation.key_up(Instant::now());
         self.clear_screen_terms();
+        if self.clear_stream_state(id) {
+            let _ = self.asr.stream_abandon(id);
+            if let Some(polisher) = self.polisher.as_mut() {
+                if self.llm_ready {
+                    let _ = polisher.stream_reset();
+                }
+            }
+        }
     }
 
     pub fn prewarm_polish(&mut self) -> Result<()> {
@@ -1434,10 +1519,41 @@ impl Engine {
     }
 
     pub fn shutdown(mut self) {
-        self.asr.shutdown();
+        self.asr.send_shutdown();
         if let Some(polisher) = self.polisher.as_mut() {
-            polisher.shutdown();
+            polisher.send_shutdown();
         }
+        let deadline = Instant::now() + std::time::Duration::from_millis(300);
+        self.asr.wait_shutdown_until(deadline);
+        if let Some(polisher) = self.polisher.as_mut() {
+            polisher.wait_shutdown_until(deadline);
+        }
+    }
+}
+
+fn clear_stream_maps(
+    id: Option<&str>,
+    segment_streams: &mut HashMap<String, Vec<String>>,
+    finishing: &mut HashMap<String, StreamFinish>,
+    abandoned_finishes: &mut std::collections::HashSet<String>,
+) -> bool {
+    if let Some(stream_id) = id {
+        let had_segment = segment_streams.remove(stream_id).is_some();
+        if let Some(finish) = finishing.remove(stream_id) {
+            if finish.text.is_none() && !finish.failed {
+                abandoned_finishes.insert(stream_id.to_string());
+            }
+        }
+        had_segment
+    } else {
+        let had_segment = !segment_streams.is_empty();
+        segment_streams.clear();
+        for (stream_id, finish) in finishing.drain() {
+            if finish.text.is_none() && !finish.failed {
+                abandoned_finishes.insert(stream_id);
+            }
+        }
+        had_segment
     }
 }
 
@@ -1787,6 +1903,12 @@ pub fn run_engine_serve() -> Result<()> {
                             emit(&json!({"type":"error","id":id,"msg":format!("{e:#}")}));
                         }
                     }
+                    "stream_abandon" => {
+                        let id = v.get("id").and_then(|x| x.as_str());
+                        if let Err(e) = eng.stream_abandon(id) {
+                            emit(&json!({"type":"error","id":id,"msg":format!("{e:#}")}));
+                        }
+                    }
                     "stream_finish" => {
                         let id = v.get("id").and_then(|x| x.as_str());
                         if let Err(e) = eng.stream_finish(id) {
@@ -1822,7 +1944,10 @@ pub fn run_engine_serve() -> Result<()> {
                             emit(&json!({"type":"error","id":id,"msg":format!("{e:#}")}));
                         }
                     }
-                    "dictation_end" => eng.dictation_end(),
+                    "dictation_end" => {
+                        let id = v.get("id").and_then(|x| x.as_str());
+                        eng.dictation_end(id);
+                    }
                     "meeting_span" => match meeting::SpanRequest::from_command(&v) {
                         Ok(request) => {
                             for ev in eng.queue_meeting_span(request) {
@@ -2512,5 +2637,53 @@ mod tests {
             "Please benchmark Blackwell with the longer prompt."
         );
         assert_eq!(output.applied.len(), 1);
+    }
+
+    #[test]
+    fn abandoned_stream_and_empty_capture_unblock_trim_and_suppress_late_finish() {
+        let mut segment_streams: HashMap<String, Vec<String>> = HashMap::new();
+        let mut finishing: HashMap<String, StreamFinish> = HashMap::new();
+        let mut abandoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // Case 1: segment stream abandoned before finish.
+        segment_streams.insert("p1".into(), vec!["hello".into()]);
+        assert!(super::clear_stream_maps(
+            Some("p1"),
+            &mut segment_streams,
+            &mut finishing,
+            &mut abandoned
+        ));
+        assert!(segment_streams.is_empty());
+        assert!(abandoned.is_empty());
+
+        // Case 2: empty WAV capture arrives after stream_finish put p2 in finishing.
+        finishing.insert("p2".into(), StreamFinish::default());
+        assert!(!super::clear_stream_maps(
+            Some("p2"),
+            &mut segment_streams,
+            &mut finishing,
+            &mut abandoned
+        ));
+        assert!(finishing.is_empty());
+        // Late ASR finish for p2 is recorded for suppression.
+        assert!(abandoned.remove("p2"));
+        assert!(!abandoned.contains("p2"));
+
+        // Case 3: already-completed finish entry does not add a stale suppression entry.
+        finishing.insert(
+            "p3".into(),
+            StreamFinish {
+                text: Some(("done".into(), 0.1)),
+                ..StreamFinish::default()
+            },
+        );
+        super::clear_stream_maps(
+            Some("p3"),
+            &mut segment_streams,
+            &mut finishing,
+            &mut abandoned,
+        );
+        assert!(finishing.is_empty());
+        assert!(!abandoned.contains("p3"));
     }
 }

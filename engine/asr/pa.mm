@@ -104,92 +104,196 @@ static float bf16_round(float x) {  // round to nearest even bf16 (the MLX model
     return x;
 }
 
-// Try to map an existing 256-byte-aligned FP16 weight cache (<path>.fp16.bin + .idx) so weights stay clean
-// file-backed pages instead of 1.24 GB of dirty anonymous RAM. Returns true only when size/mtime match.
-static bool try_load_fp16_cache(const char * path, const struct stat & sst, id<MTLDevice> dev,
-                                __strong id<MTLBuffer> & wbuf, std::map<std::string, uint32_t> & woff, size_t & wsize) {
+// Single-file atomic FP16 weight cache (<path>.fp16.bin): raw 256-byte-aligned FP16 payload in [0, wmap)
+// followed by a fixed footer at offset wmap binding source identity, safetensors header layout, and payload samples.
+// Tensor offsets are always computed from the validated safetensors header, never read from untrusted cache data.
+static constexpr uint64_t kFp16CacheMagic = 0x5041465031365632ULL;  // "PAFP16V2"
+struct Fp16CacheFooter {
+    uint64_t magic;
+    uint64_t src_size;
+    int64_t src_mtime_sec;
+    int64_t src_mtime_nsec;
+    uint64_t src_ino;
+    uint64_t src_fingerprint;
+    uint64_t wsize;
+    uint64_t wmap;
+    uint64_t bin_sample_hash;
+};
+
+static uint64_t fnv1a_update(uint64_t h, const void * data, size_t len) {
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < len; ++i) { h ^= (uint64_t) p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static bool pread_all(int fd, void * dst, size_t len, off_t off) {
+    uint8_t * p = (uint8_t *) dst;
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t r = pread(fd, p + done, len - done, off + (off_t) done);
+        if (r <= 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+}
+
+static bool pwrite_all(int fd, const void * src, size_t len, off_t off) {
+    const uint8_t * p = (const uint8_t *) src;
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t w = pwrite(fd, p + done, len - done, off + (off_t) done);
+        if (w <= 0) return false;
+        done += (size_t) w;
+    }
+    return true;
+}
+
+static void sample_offsets(size_t len, size_t (&offs)[4], size_t & count, size_t & chunk) {
+    chunk = std::min<size_t>(4096, len);
+    if (len == 0) { count = 0; return; }
+    if (len <= chunk) { offs[0] = 0; count = 1; return; }
+    const size_t last = len - chunk;
+    offs[0] = 0;
+    offs[1] = last / 3;
+    offs[2] = (last * 2) / 3;
+    offs[3] = last;
+    count = 4;
+}
+
+static bool sample_fd_hash(int fd, size_t len, uint64_t seed, uint64_t & out) {
+    size_t offs[4], count = 0, chunk = 0;
+    sample_offsets(len, offs, count, chunk);
+    std::vector<uint8_t> buf(chunk);
+    uint64_t h = seed;
+    for (size_t i = 0; i < count; ++i) {
+        if (!pread_all(fd, buf.data(), chunk, (off_t) offs[i])) return false;
+        h = fnv1a_update(h, buf.data(), chunk);
+    }
+    out = h;
+    return true;
+}
+
+static uint64_t sample_mem_hash(const void * base, size_t len, uint64_t seed) {
+    size_t offs[4], count = 0, chunk = 0;
+    sample_offsets(len, offs, count, chunk);
+    const uint8_t * p = (const uint8_t *) base;
+    uint64_t h = seed;
+    for (size_t i = 0; i < count; ++i) h = fnv1a_update(h, p + offs[i], chunk);
+    return h;
+}
+
+struct SafetensorEntry { std::string name; int type; size_t a, b; };  // type 0 F32, 1 BF16, 2 F16
+
+// Try to map an existing single-file FP16 weight cache (<path>.fp16.bin) validated against source metadata,
+// safetensors header layout, and payload samples so weights stay clean file-backed pages.
+static bool try_load_fp16_cache(const char * path, const struct stat & sst, uint64_t src_fingerprint,
+                                const std::vector<SafetensorEntry> & ts, const std::vector<size_t> & dst,
+                                size_t expected_wsize, id<MTLDevice> dev, __strong id<MTLBuffer> & wbuf,
+                                std::map<std::string, uint32_t> & woff, size_t & wsize) {
     const std::string cbin = std::string(path) + ".fp16.bin";
-    const std::string cidx = std::string(path) + ".fp16.idx";
-    std::ifstream idx(cidx);
-    if (!idx.good()) return false;
-    std::string tag;
-    long long src_size = -1, src_mtime = -1;
-    size_t cached_wsize = 0;
-    if (!(idx >> tag >> src_size >> src_mtime >> cached_wsize) || tag != "#pa-fp16-v1") return false;
-    if (src_size != (long long) sst.st_size || src_mtime != (long long) sst.st_mtime || cached_wsize == 0) return false;
-    std::map<std::string, uint32_t> tmp_woff;
-    std::string name;
-    uint32_t off = 0;
-    while (idx >> name >> off) tmp_woff[name] = off;
-    if (tmp_woff.empty()) return false;
     const int bfd = open(cbin.c_str(), O_RDONLY);
     if (bfd < 0) return false;
     struct stat bst;
     const size_t page = getpagesize();
-    const size_t wmap = (cached_wsize + page - 1) / page * page;
-    if (fstat(bfd, &bst) != 0 || ((size_t) bst.st_size != cached_wsize && (size_t) bst.st_size != wmap)) { close(bfd); return false; }
+    const size_t wmap = (expected_wsize + page - 1) / page * page;
+    const size_t expected_fsize = wmap + sizeof(Fp16CacheFooter);
+    if (fstat(bfd, &bst) != 0 || (size_t) bst.st_size != expected_fsize) { close(bfd); return false; }
+    Fp16CacheFooter ftr;
+    if (!pread_all(bfd, &ftr, sizeof(ftr), (off_t) wmap)) { close(bfd); return false; }
+    if (ftr.magic != kFp16CacheMagic || ftr.src_size != (uint64_t) sst.st_size ||
+        ftr.src_mtime_sec != (int64_t) sst.st_mtimespec.tv_sec ||
+        ftr.src_mtime_nsec != (int64_t) sst.st_mtimespec.tv_nsec ||
+        ftr.src_ino != (uint64_t) sst.st_ino || ftr.src_fingerprint != src_fingerprint ||
+        ftr.wsize != expected_wsize || ftr.wmap != wmap) {
+        close(bfd);
+        return false;
+    }
+    uint64_t bin_hash = 0;
+    if (!sample_fd_hash(bfd, wmap, 14695981039346656037ULL, bin_hash) || bin_hash != ftr.bin_sample_hash) {
+        close(bfd);
+        return false;
+    }
     void * ptr = mmap(nullptr, wmap, PROT_READ, MAP_SHARED, bfd, 0);
     close(bfd);
     if (ptr == MAP_FAILED) return false;
     id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:ptr length:wmap options:MTLResourceStorageModeShared deallocator:nil];
     if (!buf) { munmap(ptr, wmap); return false; }
     wbuf = buf;
-    woff = std::move(tmp_woff);
-    wsize = cached_wsize;
+    woff.clear();
+    for (size_t i = 0; i < ts.size(); ++i) woff[ts[i].name] = (uint32_t) dst[i];
+    wsize = expected_wsize;
     return true;
 }
 
 // model.safetensors -> one shared fp16 buffer: names -> half offsets (256-byte aligned tensors; each layer's
 // linear_q, linear_k, linear_v back to back, as the fused q / k / v projection reads them). F32 (rounded to bf16
-// first, the app's MLX dtype), BF16 and F16 sources. Cached on disk as <path>.fp16.bin/.idx so weights map clean.
+// first, the app's MLX dtype), BF16 and F16 sources. Cached atomically on disk as <path>.fp16.bin.
 static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<MTLBuffer> & wbuf, std::map<std::string, uint32_t> & woff,
                              size_t & wsize) {
     const int fd = open(path, O_RDONLY);
     if (fd < 0) { fprintf(stderr, "cannot open %s\n", path); return false; }
     struct stat sst;
-    if (fstat(fd, &sst) != 0) { close(fd); fprintf(stderr, "cannot stat %s\n", path); return false; }
-    if (try_load_fp16_cache(path, sst, dev, wbuf, woff, wsize)) { close(fd); return true; }
-#ifdef F_NOCACHE
-    fcntl(fd, F_NOCACHE, 1);
-#endif
+    if (fstat(fd, &sst) != 0 || sst.st_size < 8) { close(fd); fprintf(stderr, "cannot stat %s\n", path); return false; }
     const size_t fsize = (size_t) sst.st_size;
-    const uint8_t * map = (const uint8_t *) mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED || fsize < 8) {
-        if (map != MAP_FAILED) munmap((void *) map, fsize);
-        fprintf(stderr, "cannot map %s\n", path);
+    uint64_t hlen = 0;
+    if (!pread_all(fd, &hlen, 8, 0) || hlen == 0 || hlen > fsize - 8 || hlen > (64u << 20)) {
+        close(fd);
+        fprintf(stderr, "%s: bad header\n", path);
         return false;
     }
-    uint64_t hlen;
-    memcpy(&hlen, map, 8);
-    if (hlen + 8 > fsize) { munmap((void *) map, fsize); fprintf(stderr, "%s: bad header\n", path); return false; }
-    const std::string h((const char *) map + 8, hlen);
-    const uint8_t * data = map + 8 + hlen;
-    struct T { std::string name; int type; size_t a, b; };  // type 0 F32, 1 BF16, 2 F16
+    std::string h((size_t) hlen, '\0');
+    if (!pread_all(fd, h.data(), (size_t) hlen, 8)) {
+        close(fd);
+        fprintf(stderr, "%s: cannot read header\n", path);
+        return false;
+    }
+    const size_t data_len = fsize - 8 - (size_t) hlen;
+    using T = SafetensorEntry;
     std::vector<T> ts;
     // the header is {"name": {"dtype": "...", "shape": [...], "data_offsets": [a, b]}, ..., "__metadata__": {...}}
-    size_t p = h.find('{') + 1;
+    const size_t start_brace = h.find('{');
+    if (start_brace == std::string::npos) { close(fd); fprintf(stderr, "%s: bad header json\n", path); return false; }
+    size_t p = start_brace + 1;
     while (true) {
         const size_t q0 = h.find('"', p);
         if (q0 == std::string::npos) break;
         const size_t q1 = h.find('"', q0 + 1);
+        if (q1 == std::string::npos) { close(fd); fprintf(stderr, "%s: malformed header\n", path); return false; }
         const std::string name = h.substr(q0 + 1, q1 - q0 - 1);
-        const size_t ob = h.find('{', q1), oe = h.find('}', ob);
+        const size_t ob = h.find('{', q1), oe = ob == std::string::npos ? std::string::npos : h.find('}', ob);
+        if (ob == std::string::npos || oe == std::string::npos) { close(fd); fprintf(stderr, "%s: malformed header\n", path); return false; }
         const std::string body = h.substr(ob, oe - ob);
         p = oe + 1;
         if (name == "__metadata__") continue;
-        const size_t dt = body.find("\"dtype\""), d0 = body.find('"', dt + 7) + 1, d1 = body.find('"', d0);
-        const std::string dtype = body.substr(d0, d1 - d0);
-        const size_t of = body.find("\"data_offsets\""), lb = body.find('[', of);
+        const size_t dt = body.find("\"dtype\"");
+        const size_t d0_q = dt == std::string::npos ? std::string::npos : body.find('"', dt + 7);
+        const size_t d1 = d0_q == std::string::npos ? std::string::npos : body.find('"', d0_q + 1);
+        const size_t of = body.find("\"data_offsets\"");
+        const size_t lb = of == std::string::npos ? std::string::npos : body.find('[', of);
+        if (d0_q == std::string::npos || d1 == std::string::npos || lb == std::string::npos) {
+            close(fd);
+            fprintf(stderr, "%s: malformed tensor entry %s\n", path, name.c_str());
+            return false;
+        }
+        const std::string dtype = body.substr(d0_q + 1, d1 - d0_q - 1);
         T t;
         t.name = name;
         t.type = dtype == "F32" ? 0 : dtype == "BF16" ? 1 : dtype == "F16" ? 2 : -1;
-        if (t.type < 0) { munmap((void *) map, fsize); fprintf(stderr, "%s: tensor %s has dtype %s\n", path, name.c_str(), dtype.c_str()); return false; }
+        if (t.type < 0) { close(fd); fprintf(stderr, "%s: tensor %s has dtype %s\n", path, name.c_str(), dtype.c_str()); return false; }
         const size_t lbh = ob + lb;  // the '[' of data_offsets, in the whole header
+        const size_t comma = h.find(',', lbh);
+        if (comma == std::string::npos || comma >= oe) { close(fd); fprintf(stderr, "%s: bad offsets for %s\n", path, name.c_str()); return false; }
         t.a = strtoull(h.c_str() + lbh + 1, nullptr, 10);
-        t.b = strtoull(h.c_str() + h.find(',', lbh) + 1, nullptr, 10);
+        t.b = strtoull(h.c_str() + comma + 1, nullptr, 10);
+        const size_t elem_sz = t.type == 0 ? 4 : 2;
+        if (t.a > t.b || t.b > data_len || (t.b - t.a) % elem_sz != 0) {
+            close(fd);
+            fprintf(stderr, "%s: invalid data_offsets [%zu, %zu] for %s\n", path, t.a, t.b, name.c_str());
+            return false;
+        }
         ts.push_back(t);
     }
+    if (ts.empty()) { close(fd); fprintf(stderr, "%s: no tensors\n", path); return false; }
     std::sort(ts.begin(), ts.end(), [](const T & x, const T & y) { return x.name < y.name; });
     std::map<std::string, size_t> at;
     for (size_t i = 0; i < ts.size(); ++i) at[ts[i].name] = i;
@@ -217,7 +321,18 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
         const size_t n = (ts[i].b - ts[i].a) / (ts[i].type == 0 ? 4 : 2);
         off += (n * 2 + 255) / 256 * 128;  // halves, 256-byte aligned (q / k / v sizes are multiples of 256 bytes)
     }
+    if (off == 0 || off > UINT32_MAX) { close(fd); fprintf(stderr, "%s: weight layout overflow\n", path); return false; }
     wsize = off * 2;
+    uint64_t src_fp = fnv1a_update(14695981039346656037ULL, h.data(), h.size());
+    if (!sample_fd_hash(fd, fsize, src_fp, src_fp)) { close(fd); fprintf(stderr, "%s: cannot sample source\n", path); return false; }
+    if (try_load_fp16_cache(path, sst, src_fp, ts, dst, wsize, dev, wbuf, woff, wsize)) { close(fd); return true; }
+#ifdef F_NOCACHE
+    fcntl(fd, F_NOCACHE, 1);
+#endif
+    const uint8_t * map = (const uint8_t *) mmap(nullptr, fsize, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) { fprintf(stderr, "cannot map %s\n", path); return false; }
+    const uint8_t * data = map + 8 + hlen;
     const T * tsp = ts.data();
     const size_t * dstp = dst.data();
     const size_t nts = ts.size();
@@ -251,32 +366,37 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
             }
         });
     };
-    // Prefer writing a reusable clean-mapped FP16 cache next to model.safetensors.
+    // Prefer writing a single atomic clean-mapped FP16 cache next to model.safetensors.
     bool mapped_cache = false;
     const std::string cbin = std::string(path) + ".fp16.bin";
-    const std::string cidx = std::string(path) + ".fp16.idx";
-    const std::string pids = std::to_string((long) getpid());
-    const std::string tbin = cbin + ".tmp." + pids;
-    const std::string tidx = cidx + ".tmp." + pids;
-    const int tfd = open(tbin.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    const std::string tbin = cbin + ".tmp." + std::to_string((long) getpid()) + "." + std::to_string((unsigned) arc4random());
+    const int tfd = open(tbin.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
     if (tfd >= 0) {
         const size_t page = getpagesize();
         const size_t wmap = (wsize + page - 1) / page * page;
-        if (ftruncate(tfd, (off_t) wmap) == 0) {
+        const size_t total_len = wmap + sizeof(Fp16CacheFooter);
+        if (ftruncate(tfd, (off_t) total_len) == 0) {
             void * wout = mmap(nullptr, wmap, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
             if (wout != MAP_FAILED) {
                 convert_into((_Float16 *) wout);
+                const uint64_t bin_hash = sample_mem_hash(wout, wmap, 14695981039346656037ULL);
                 const bool synced = msync(wout, wmap, MS_SYNC) == 0;
                 munmap(wout, wmap);
+                Fp16CacheFooter ftr = {
+                    kFp16CacheMagic,
+                    (uint64_t) sst.st_size,
+                    (int64_t) sst.st_mtimespec.tv_sec,
+                    (int64_t) sst.st_mtimespec.tv_nsec,
+                    (uint64_t) sst.st_ino,
+                    src_fp,
+                    (uint64_t) wsize,
+                    (uint64_t) wmap,
+                    bin_hash,
+                };
+                const bool wrote_ftr = synced && pwrite_all(tfd, &ftr, sizeof(ftr), (off_t) wmap) && fsync(tfd) == 0;
                 close(tfd);
-                FILE * fidx = synced ? fopen(tidx.c_str(), "w") : nullptr;
-                if (fidx) {
-                    fprintf(fidx, "#pa-fp16-v1 %lld %lld %zu\n", (long long) sst.st_size, (long long) sst.st_mtime, wsize);
-                    for (size_t i = 0; i < ts.size(); ++i) fprintf(fidx, "%s %u\n", ts[i].name.c_str(), (uint32_t) dst[i]);
-                    const bool ok_idx = fclose(fidx) == 0;
-                    if (ok_idx && rename(tbin.c_str(), cbin.c_str()) == 0 && rename(tidx.c_str(), cidx.c_str()) == 0) {
-                        mapped_cache = try_load_fp16_cache(path, sst, dev, wbuf, woff, wsize);
-                    }
+                if (wrote_ftr && rename(tbin.c_str(), cbin.c_str()) == 0) {
+                    mapped_cache = try_load_fp16_cache(path, sst, src_fp, ts, dst, wsize, dev, wbuf, woff, wsize);
                 }
             } else {
                 close(tfd);
@@ -284,7 +404,7 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
         } else {
             close(tfd);
         }
-        if (!mapped_cache) { unlink(tbin.c_str()); unlink(tidx.c_str()); }
+        if (!mapped_cache) unlink(tbin.c_str());
     }
     if (!mapped_cache) {
         wbuf = [dev newBufferWithLength:wsize options:MTLResourceStorageModeShared];
@@ -295,6 +415,7 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
             return false;
         }
         convert_into((_Float16 *) wbuf.contents);
+        woff.clear();
         for (size_t i = 0; i < ts.size(); ++i) woff[ts[i].name] = (uint32_t) dst[i];
     }
     madvise((void *) map, fsize, MADV_DONTNEED);
@@ -824,6 +945,8 @@ int main(int argc, char ** argv) {
         const uint32_t aXtab = take((size_t) 1025 * 4 * HDd);
         const uint32_t aTrie = take(trie_cap), aSpans = take(3 + 4 * (size_t) cmaxout);
         const uint32_t aPe_persist = pos_cache_on ? 0u : take((size_t) pad32(PT) * D);
+        const bool dump_mel = !serve && getenv("PA_DUMP_MEL") != nullptr;
+        const uint32_t aMel_persist = dump_mel ? take((size_t) cTmb * F0) : 0u;
         const uint32_t scratch_base = o;
 
         // Ephemeral stage sizes (half-precision Conformer buffers sized in half pairs = floats / 2).
@@ -846,10 +969,13 @@ int main(int argc, char ** argv) {
         const uint32_t szEmb = align64((size_t) pad32(1025) * HDd / 2);
 
         // Stage 1 (log-mel): aWav -> aPow -> aLmel -> aMel
-        const uint32_t aMel = scratch_base, aWav = aMel + szMel, aPow = aWav + szWav, aLmel = aPow + szPow;
+        const uint32_t aMel = dump_mel ? aMel_persist : scratch_base;
+        const uint32_t aWav = dump_mel ? scratch_base : (aMel + szMel);
+        const uint32_t aPow = aWav + szWav, aLmel = aPow + szPow;
         const uint32_t end_mel = aLmel + szLmel;
         // Stage 2 (subsampling): aMel -> aS1 -> aS2 -> aS2p -> aS3 -> aS3p -> aFlat -> aX
-        const uint32_t aS1 = aMel + szMel, aS2 = aS1 + szS1, aS2p = scratch_base, aS3 = aS2p + szS2;
+        const uint32_t aS1 = dump_mel ? scratch_base : (aMel + szMel);
+        const uint32_t aS2 = aS1 + szS1, aS2p = scratch_base, aS3 = aS2p + szS2;
         const uint32_t aS3p = scratch_base, aFlat = scratch_base + std::max(szS2, szX);
         const uint32_t end_sub = std::max({ aS2 + szS2, aS3 + szS3, aFlat + szFlat });
         // Stage 3 (Conformer): aX + aXn + disjoint per-subblock fp16 scratch
@@ -1093,8 +1219,8 @@ int main(int argc, char ** argv) {
                    trie.empty() ? ~0u : aTrie, aSpans, cmaxout };
         if (!trie.empty()) memcpy((uint32_t *) A + aTrie, trie.data(), trie.size() * 4);
         // the rel-pos projections linear_pos(pos_emb) depend on T only: computed once per T (bucket) and cached
-        auto build_caches = [&]() {
-            if (!pos_cache_on) return;
+        auto build_caches = [&]() -> bool {
+            if (!pos_cache_on) return true;
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             [e setBuffer:wbuf offset:0 atIndex:1];
@@ -1116,9 +1242,16 @@ int main(int argc, char ** argv) {
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                fprintf(stderr, "pa: cache build failed (status %ld: %s)\n", (long) cb.status,
+                        cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+                cached_pos = false;
+                return false;
+            }
             cached_pos = true;
+            return true;
         };
-        build_caches();
+        if (!build_caches()) return 1;
 
         // one pass over the window in A + aMel (set_window done): command buffer 1 = encoder + joint.enc projection,
         // then the TDT decode: command buffers of decode slots (pa.metal: five indirect dispatches each, sized by the
@@ -1242,8 +1375,9 @@ int main(int argc, char ** argv) {
             Rescorer rs;
             uint32_t eTv = 0;  // encoder frames of the last window decoded (its E at A + aE); 0: none
             bool abuf_volatile = false;
-            auto ensure_abuf = [&]() {
-                if (!abuf_volatile) return;
+            const bool force_empty_trim = getenv("PA_TRIM_PURGE_EMPTY") && atoi(getenv("PA_TRIM_PURGE_EMPTY"));
+            auto ensure_abuf = [&]() -> bool {
+                if (!abuf_volatile) return true;
                 const MTLPurgeableState prev = [abuf setPurgeableState:MTLPurgeableStateNonVolatile];
                 abuf_volatile = false;
                 if (prev == MTLPurgeableStateEmpty) {
@@ -1252,9 +1386,10 @@ int main(int argc, char ** argv) {
                     memset(A + aDbg, 0, (size_t) (4 * 512) * 4);
                     memset(A + aDbgL, 0, (size_t) (1030 + 2 * 640) * 4);
                     write_abuf_constants();
-                    build_caches();
+                    if (!build_caches()) return false;
                     if (!trie.empty()) memcpy((uint32_t *) A + aTrie, trie.data(), trie.size() * 4);
                 }
+                return true;
             };
             for (;;) {
                 uint32_t n = 0;
@@ -1265,14 +1400,15 @@ int main(int argc, char ** argv) {
                         rs.release();
                         eTv = 0;
                         if (!abuf_volatile) {
-                            [abuf setPurgeableState:MTLPurgeableStateVolatile];
+                            [abuf setPurgeableState:force_empty_trim ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile];
                             abuf_volatile = true;
                         }
                         const uint32_t st = 0;
                         fwrite(&st, 4, 1, stdout);
                         fflush(stdout);
+                    } else if (!ensure_abuf()) {
+                        keep_going = false;
                     } else if (n == 0xFFFFFFFEu) {
-                        ensure_abuf();
                         const double tr = now();
                         uint32_t nj = 0;
                         if (fread(&nj, 4, 1, stdin) != 1 || nj > 4096) {
@@ -1333,7 +1469,6 @@ int main(int argc, char ** argv) {
                             }
                         }
                     } else if (n == ~0u) {
-                        ensure_abuf();
                         uint32_t m = 0;
                         if (fread(&m, 4, 1, stdin) != 1) {
                             keep_going = false;
@@ -1355,7 +1490,6 @@ int main(int argc, char ** argv) {
                             }
                         }
                     } else {
-                        ensure_abuf();
                         gpu_mel = (n >> 31) != 0;
                         n &= 0x7fffffffu;
                         const uint32_t frames = gpu_mel ? (n + 272) / 160 : n, words = gpu_mel ? n : n * F0;

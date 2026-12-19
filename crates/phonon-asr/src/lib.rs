@@ -393,6 +393,12 @@ impl AsrSidecar {
         self.send(json!({"cmd":"stream_stop", "id":id}))
     }
 
+    /// Abandon an open stream (preview or segment) without emitting a transcript,
+    /// releasing its audio buffers so idle trimming can reclaim memory.
+    pub fn stream_abandon(&mut self, id: Option<&str>) -> Result<()> {
+        self.send(json!({"cmd":"stream_abandon", "id":id}))
+    }
+
     /// Start a segment stream: chunks are cut at pauses and each closed segment is
     /// transcribed while the speaker keeps talking (AsrEvent::Segment).
     pub fn stream_start_segments(&mut self, id: Option<&str>) -> Result<()> {
@@ -415,9 +421,11 @@ impl AsrSidecar {
         self.send(trim_command())
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn send_shutdown(&mut self) {
         let _ = self.send(json!({"cmd":"shutdown"}));
-        let deadline = Instant::now() + Duration::from_millis(300);
+    }
+
+    pub fn wait_shutdown_until(&mut self, deadline: Instant) {
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 return;
@@ -426,6 +434,11 @@ impl AsrSidecar {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.send_shutdown();
+        self.wait_shutdown_until(Instant::now() + Duration::from_millis(300));
     }
 }
 

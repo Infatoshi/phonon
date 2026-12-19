@@ -60,7 +60,8 @@ def test_model_source_resolves_a_pinned_hub_id_and_verifies_it(monkeypatch):
     assert calls == verified == [(hub, pin)]
 
 
-def test_model_source_builds_the_fine_tuned_model_from_its_onnx_files(monkeypatch):
+def test_model_source_builds_the_fine_tuned_model_from_its_onnx_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     downloads = []
 
     def fake(model_id, revision=None, allow_patterns=None):

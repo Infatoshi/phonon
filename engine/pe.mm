@@ -151,7 +151,8 @@ struct Target {
     }
     void set_volatile(bool on) {
         if (idle_volatile == on) return;
-        const MTLPurgeableState st = on ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile;
+        static const bool force_empty = getenv("PE_TRIM_PURGE_EMPTY") && atoi(getenv("PE_TRIM_PURGE_EMPTY"));
+        const MTLPurgeableState st = on ? (force_empty ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile) : MTLPurgeableStateNonVolatile;
         if (kc) [kc setPurgeableState:st];
         if (vc) [vc setPurgeableState:st];
         if (ring && [ring setPurgeableState:st] == MTLPurgeableStateEmpty && !on) {
@@ -904,7 +905,8 @@ struct NativeDrafter {
     bool idle_volatile = false;
     bool set_volatile(bool on) {
         if (idle_volatile == on) return false;
-        const MTLPurgeableState st = on ? MTLPurgeableStateVolatile : MTLPurgeableStateNonVolatile;
+        static const bool force_empty = getenv("PE_TRIM_PURGE_EMPTY") && atoi(getenv("PE_TRIM_PURGE_EMPTY"));
+        const MTLPurgeableState st = on ? (force_empty ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile) : MTLPurgeableStateNonVolatile;
         bool purged_kv = false;
         if (stage) [stage setPurgeableState:st];
         if (abuf) [abuf setPurgeableState:st];
@@ -1358,8 +1360,17 @@ struct Engine {
         if (lctx) llama_phonon_trim(lctx);
     }
 
+    void ensure_lctx_cap(int need, bool replay_prefix) {
+        if (!D && need > lctx_n_ctx && lctx_n_ctx < 2 * CTX) {
+            const std::vector<int> saved_prefix = replay_prefix ? prefix : std::vector<int>{};
+            if (!init_lctx(2 * CTX)) { fprintf(stderr, "failed to expand llama.cpp context\n"); exit(1); }
+            if (!saved_prefix.empty()) set_prefix(saved_prefix);
+        }
+    }
+
     void set_prefix(const std::vector<int> & P) {
         ensure_active();
+        ensure_lctx_cap((int) P.size(), false);
         prefix = P;
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_forward(P, 0, prefix_feat, capture_bx ? &prefix_bx : nullptr);
@@ -1613,11 +1624,7 @@ struct Engine {
     int n_fallback = 0;
     std::vector<int> llama_generate(const std::vector<int> & seq, int n) {
         ensure_active();
-        if (!D && (int) seq.size() + n > lctx_n_ctx && lctx_n_ctx < 2 * CTX) {
-            const std::vector<int> saved_prefix = prefix;
-            if (!init_lctx(2 * CTX)) { fprintf(stderr, "failed to expand llama.cpp context\n"); exit(1); }
-            if (!saved_prefix.empty()) set_prefix(saved_prefix);
-        }
+        ensure_lctx_cap((int) seq.size() + n, true);
         ++n_fallback;
         std::vector<int> out, none;
         std::vector<float> feat;

@@ -227,3 +227,191 @@ def test_stream_vad_history_is_bounded():
     chunk = np.zeros(stream_vad.FRAME * 2000, dtype=np.float32)
     vad.feed(chunk)
     assert len(vad.hist) == 1500
+
+
+def test_mmap_word_set_rejects_mid_file_inversion(tmp_path: Path):
+    # First 5 quartiles look sorted, but an isolated inversion sits between them.
+    words = [f"w{i:05d}" for i in range(15000)]
+    words[1800], words[1801] = words[1801], words[1800]
+    p = tmp_path / "inverted.txt"
+    p.write_text("\n".join(words) + "\n", encoding="utf-8")
+    ws = asr_uncertainty.open_word_set(p)
+    assert isinstance(ws, frozenset)
+    assert words[1800] in ws
+    assert words[1801] in ws
+
+
+def test_tokens_to_result_matches_parakeet_mlx_punctuation_and_whitespace():
+    tok = pa_client.AlignedToken
+    # 3.14, file.py, U.S. must NOT insert a space after an internal period.
+    for pieces, expected_text, expected_sentences in [
+        ([" 3", ".", "14"], "3.14", 1),
+        ([" file", ".", "py"], "file.py", 1),
+        ([" U", ".", "S", "."], "U.S.", 1),
+        (
+            [" Hello", " world", ".", " Next", " sentence", "."],
+            "Hello world. Next sentence.",
+            2,
+        ),
+    ]:
+        tokens = [
+            tok(id=i, text=piece, start=i * 0.1, duration=0.1, confidence=0.9)
+            for i, piece in enumerate(pieces)
+        ]
+        res = pa_client._tokens_to_result(tokens)
+        assert res.text == expected_text
+        assert len(res.sentences) == expected_sentences
+        assert len(res.tokens) == len(pieces)
+
+
+def test_metal_preview_stream_rollover_does_not_duplicate_prefix():
+    mp = object.__new__(pa_client.MetalParakeet)
+    mp.model = type(
+        "M", (), {"preprocessor_config": pa_client._PreprocessConfig(sample_rate=16000)}
+    )()
+    mp.max_mel = 20  # max_samples = 20 * 160 - 272 = 2928
+    labels = iter(["A", "B", "C", "D"])
+    mp.transcribe_samples = lambda _w: pa_client.AlignedResult(text=next(labels), sentences=[])
+
+    with pa_client._MetalPreviewStream(mp) as st:
+        chunk = np.zeros(2000, dtype=np.float32)
+        st.add_audio(chunk)
+        assert st.result.text == "A"
+        st.add_audio(chunk)  # rollover 1: prefix becomes "A", window -> "B"
+        assert st.result.text == "A B"
+        st.add_audio(chunk)  # rollover 2: prefix must become "A B", NOT "A A B"
+        assert st.result.text == "A B C"
+        st.add_audio(chunk)  # rollover 3
+        assert st.result.text == "A B C D"
+
+
+def test_refiner_engine_trim_timeout_restarts_and_restores_prefix(tmp_path: Path):
+    import sys
+
+    # Fake pe helper: first process hangs on `trim`, restarted process answers normally.
+    marker = tmp_path / "starts.txt"
+    helper = tmp_path / "fake_pe.py"
+    helper.write_text(
+        "import json, pathlib, sys, time\n"
+        f"m = pathlib.Path({str(marker)!r})\n"
+        "n = int(m.read_text()) + 1 if m.exists() else 1\n"
+        "m.write_text(str(n))\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "prefix = ''\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'trim':\n"
+        "        if n == 1:\n"
+        "            time.sleep(5)\n"
+        "        print(json.dumps({'ok': True}), flush=True)\n"
+        "    elif 'prefix' in req:\n"
+        "        prefix = req['prefix']\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': len(prefix.split())}), flush=True)\n"
+        "    elif req.get('op') == 'tokenize':\n"
+        "        print(json.dumps({'ok': True, 'ids': [10, 20]}), flush=True)\n"
+        "    elif 'prompt' in req:\n"
+        "        print(json.dumps({'ok': True, 'text': f'run={n} prefix={prefix}', 'tokens': 2, 'prompt_tokens': 4, 'prefix_hit': bool(prefix)}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    eng = polish_server.RefinerEngine(
+        str(tmp_path),
+        {},
+        command=[sys.executable, str(helper)],
+        ready_timeout=5.0,
+    )
+    try:
+        assert eng.set_prefix("sys prompt") == 2
+        # Timeout kills run 1, restarts run 2, and restores the cached prefix.
+        assert eng.trim(timeout=0.15) is False
+        assert int(marker.read_text()) == 2
+        tok_res = eng.call({"op": "tokenize", "text": "hi", "add_special": 0})
+        assert tok_res["ok"] is True
+        gen = eng.generate("hello", max_tokens=16)
+        assert gen["ok"] is True
+        assert gen["text"] == "run=2 prefix=sys prompt"
+        assert gen["prefix_hit"] is True
+    finally:
+        eng.close()
+
+
+def test_asr_server_cached_converted_model_uses_converted_models_dir(tmp_path: Path, monkeypatch):
+    import hashlib
+
+    from sidecar import asr_server, cache_gc, model_pins
+
+    monkeypatch.setattr(cache_gc, "phonon_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(model_pins, "default_marker_dir", lambda: str(tmp_path / "markers"))
+    repo = "Infatoshi/test-asr"
+    rev = "abcdef123456"
+    folder = tmp_path / "converted-models" / f"{repo.replace('/', '--')}@{rev}"
+    folder.mkdir(parents=True)
+    weights = b"weights-bytes"
+    (folder / "model.safetensors").write_bytes(weights)
+    (folder / "config.json").write_text("{}", encoding="utf-8")
+    sha = hashlib.sha256(weights).hexdigest()
+    entry = {
+        "mlx_layout": {"files": ["config.json"]},
+        "converted": {"model.safetensors": {"size": len(weights), "sha256": sha}},
+    }
+    marker = model_pins._marker_path(str(tmp_path / "markers"), repo + "@converted")
+    assert marker is not None
+    assert not model_pins.check_snapshot(
+        str(folder), rev, {"model.safetensors": entry["converted"]["model.safetensors"]}, marker, lambda _m: None
+    )
+    assert asr_server._cached_converted_dir(repo, rev, entry) == str(folder)
+
+
+def test_asr_server_stream_abandon_unblocks_trim(monkeypatch):
+    import os
+    import sys
+
+    from sidecar import asr_server
+
+    trimmed = []
+
+    class FakeModel:
+        def trim(self):
+            trimmed.append("trimmed")
+            return True
+
+    class FakeSegStream:
+        def __init__(self):
+            self.fed = 0
+
+        def feed(self, pcm, work=True):
+            self.fed += len(pcm)
+            return []
+
+    r_fd, w_fd = os.pipe()
+    commands = [
+        {"cmd": "stream_start", "id": "p1", "segments": True},
+        {"cmd": "trim"},  # must be skipped while segment stream p1 is open
+        {"cmd": "stream_stop", "id": "p1"},  # preserves segment stream for normal stop
+        {"cmd": "trim"},  # still skipped
+        {"cmd": "stream_abandon", "id": "p1"},  # clears segment stream
+        {"cmd": "trim"},  # now executes model.trim()
+        {"cmd": "shutdown"},
+    ]
+    payload = "".join(json.dumps(c) + "\n" for c in commands).encode("utf-8")
+    os.write(w_fd, payload)
+    os.close(w_fd)
+
+    emitted = []
+    monkeypatch.setattr(asr_server, "emit", emitted.append)
+    monkeypatch.setattr(asr_server, "model_source", lambda _m, _r: "/fake")
+    monkeypatch.setattr(asr_server, "metal_asr_config", lambda: {"pa": "/fake/pa"})
+    monkeypatch.setattr(
+        asr_server, "load_metal_asr", lambda _cfg, _src: (FakeModel(), "fake metal")
+    )
+    monkeypatch.setattr(asr_server, "stream_transcriber", lambda _m, _req: FakeSegStream())
+    monkeypatch.setenv("PHONON_IDLE_TRIM_S", "0")
+    monkeypatch.setenv("PHONON_ASR_MODEL", "/fake")
+    with os.fdopen(r_fd, "r", encoding="utf-8") as fake_stdin:
+        monkeypatch.setattr(sys, "stdin", fake_stdin)
+        asr_server.main()
+
+    assert trimmed == ["trimmed"]
+    # Normal stream_start and shutdown emitted, NO stray transcript emitted for abandoned p1.
+    assert any(e.get("type") == "stream_started" and e.get("id") == "p1" for e in emitted)
+    assert not any(e.get("type") == "result" and e.get("id") == "p1" for e in emitted)
