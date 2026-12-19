@@ -406,7 +406,7 @@ def _cached_converted_dir(model_id: str, revision: str | None, entry: dict) -> s
     data_dir = phonon_data_dir()
     if not data_dir:
         return None
-    folder = os.path.join(data_dir, "asr-converted", f"{model_id.replace('/', '--')}@{revision}")
+    folder = os.path.join(data_dir, "converted-models", f"{model_id.replace('/', '--')}@{revision}")
     required = ["model.safetensors", *layout.get("files", ())]
     if not all(os.path.isfile(os.path.join(folder, name)) for name in required):
         return None
@@ -638,7 +638,10 @@ def main() -> None:
         except Exception:  # noqa: BLE001
             traceback.print_exc(file=sys.stderr)
 
-    from linereader import LineReader
+    try:
+        from linereader import LineReader
+    except ImportError:
+        from sidecar.linereader import LineReader
 
     def trim_idle() -> None:
         if hasattr(model, "trim"):
@@ -826,6 +829,11 @@ def main() -> None:
             except Exception as e:  # noqa: BLE001
                 emit({"type": "error", "id": rid, "msg": f"stream chunk failed: {e}"})
                 traceback.print_exc(file=sys.stderr)
+            continue
+        if cmd == "stream_abandon":
+            rid = req.get("id")
+            if rid is None or stream_id is None or rid == stream_id:
+                close_stream()
             continue
         if cmd == "stream_stop" and segments is not None:
             continue  # the stream stays until stream_finish

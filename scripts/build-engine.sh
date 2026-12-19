@@ -43,14 +43,15 @@ if [[ -z ${SDKROOT:-} ]] &&
 	done
 fi
 
-if [[ ! -f "$llama_dir/.phonon-patched" ]]; then
+patch_stamp="$llama_commit:$(shasum -a 256 "$project_dir/third_party/llama.cpp/phonon-engine.patch" | awk '{print $1}')"
+if [[ ! -f "$llama_dir/.phonon-patched" ]] || [[ "$(cat "$llama_dir/.phonon-patched")" != "$patch_stamp" ]]; then
 	rm -rf "$llama_dir"
 	mkdir -p "$llama_dir"
 	git -C "$llama_dir" init -q
 	git -C "$llama_dir" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$llama_commit"
 	git -C "$llama_dir" checkout -q FETCH_HEAD
 	git -C "$llama_dir" apply "$project_dir/third_party/llama.cpp/phonon-engine.patch"
-	touch "$llama_dir/.phonon-patched"
+	printf '%s\n' "$patch_stamp" > "$llama_dir/.phonon-patched"
 fi
 
 # Assertion messages carry source paths; keep the builder's home directory out

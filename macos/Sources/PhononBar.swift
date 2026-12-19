@@ -1647,7 +1647,7 @@ final class EngineClient {
         readSource?.cancel()
         readSource = nil
         if let process {
-            let deadline = Date().addingTimeInterval(0.3)
+            let deadline = Date().addingTimeInterval(0.5)
             while process.isRunning && Date() < deadline {
                 Thread.sleep(forTimeInterval: 0.01)
             }
@@ -4112,9 +4112,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             e2eTrace?.recordingStartedNs = DispatchTime.now().uptimeNanoseconds
         } catch {
             isRecording = false
-            // The engine heard `prewarm` and maybe `stream_start`: end both there.
+            // The engine heard `prewarm` and maybe `stream_start`: abandon the stream so
+            // segment state and audio buffers do not pin memory until the next dictation.
             if streamActive {
-                engine.send(["cmd": "stream_stop", "id": activeId ?? "p\(pass)"])
+                engine.send(["cmd": "stream_abandon", "id": activeId ?? "p\(pass)"])
                 streamActive = false
             } else {
                 engine.send(["cmd": "dictation_end", "id": activeId ?? "p\(pass)"])
@@ -4277,9 +4278,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         dropScreenContext()
         clearScreenTerms()
         if streamActive {
-            // Without stream_finish or a transcribe the engine emits no result for it; the
-            // next stream_start replaces it.
-            engine.send(["cmd": "stream_stop", "id": activeId ?? "p\(pass)"])
+            // Abandon the stream explicitly so segment buffers clear and idle trim can run.
+            engine.send(["cmd": "stream_abandon", "id": activeId ?? "p\(pass)"])
             streamActive = false
         } else {
             // No stream to stop, but the engine heard the key go down (`prewarm`): tell it the

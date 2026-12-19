@@ -755,10 +755,12 @@ impl PolishSidecar {
         Ok(())
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn send_shutdown(&mut self) {
         let _ = writeln!(self.stdin, "{}", json!({"command":"shutdown"}));
         let _ = self.stdin.flush();
-        let deadline = Instant::now() + std::time::Duration::from_millis(300);
+    }
+
+    pub fn wait_shutdown_until(&mut self, deadline: Instant) {
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 return;
@@ -767,6 +769,11 @@ impl PolishSidecar {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.send_shutdown();
+        self.wait_shutdown_until(Instant::now() + std::time::Duration::from_millis(300));
     }
 }
 

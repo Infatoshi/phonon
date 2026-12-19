@@ -32,7 +32,6 @@ Phonon's real-time desktop/mobile dictation pipeline:
 
 from __future__ import annotations
 
-import itertools
 import math
 import mmap
 import os
@@ -241,23 +240,21 @@ class MmapWordSet(AbstractSet[str]):
         return self._len
 
 
-def _mmap_looks_sorted_ascii(mm: mmap.mmap, size: int) -> bool:
-    # Spot-check boundaries across the file so an unsorted custom word list falls back cleanly.
-    samples: list[bytes] = []
-    for frac in (0.0, 0.25, 0.5, 0.75, 0.999):
-        probe = min(size - 1, int(size * frac))
-        prev_nl = mm.rfind(b"\n", 0, probe)
-        start = 0 if prev_nl == -1 else prev_nl + 1
-        end = mm.find(b"\n", start, size)
-        if end == -1:
-            end = size
-        word = mm[start:end].rstrip(b"\r")
-        if not word:
-            continue
-        if not word.isascii() or word != word.lower() or word != word.strip():
-            return False
-        samples.append(word)
-    return len(samples) >= 2 and all(a <= b for a, b in itertools.pairwise(samples))
+def _file_is_sorted_ascii(path: Path) -> bool:
+    # Verify every line is lowercase, stripped ASCII in non-decreasing byte order
+    # before exposing the file through binary search in MmapWordSet.
+    prev = b""
+    count = 0
+    with open(path, "rb") as fh:
+        for line in fh:
+            word = line.rstrip(b"\r\n")
+            if not word:
+                continue
+            if not word.isascii() or word != word.lower() or word != word.strip() or word < prev:
+                return False
+            prev = word
+            count += 1
+    return count > 0
 
 
 def open_word_set(
@@ -275,11 +272,10 @@ def open_word_set(
         return extra
     if st.st_size >= _MMAP_WORD_SET_MIN_BYTES:
         try:
-            with open(p, "rb") as fh:
-                mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
-            if _mmap_looks_sorted_ascii(mm, st.st_size):
+            if _file_is_sorted_ascii(p):
+                with open(p, "rb") as fh:
+                    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
                 return MmapWordSet(mm, st.st_size, extra=extra)
-            mm.close()
         except OSError:
             pass
     try:
