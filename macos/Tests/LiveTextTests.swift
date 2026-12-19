@@ -532,5 +532,13 @@ final class LiveTextTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(phase, 0.0, "phase at \(t) must be >= 0")
             XCTAssertLessThanOrEqual(phase, 1.0, "phase at \(t) must be <= 1")
         }
+
+        // Default-off regression: when Live text is disabled (listening = false),
+        // voice events must never wake the permanently ordered-in overlay panel.
+        let disabled = LiveTextState(clock: { now })
+        disabled.listening = false
+        XCTAssertFalse(disabled.noteVoice())
+        XCTAssertFalse(disabled.showsCard)
+        XCTAssertFalse(disabled.isCorrecting)
     }
 }

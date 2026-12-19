@@ -2979,6 +2979,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// covers the transcript the engine committed for it (`source`); later partial words
     /// show after it as the uncorrected tail.
     private func showLiveText(_ text: String, source: String, complete: Bool) {
+        guard liveTextPass else { return }
         let shown = PreviewRevisionPolicy.safeFinalText(source: source, candidate: text)
         let sourceWords = LiveTextPolicy.words(source)
         let covered = sourceWords.count
@@ -3955,6 +3956,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         liveTextPass =
             delivered == nil && appStore.settings.liveText && engineStreamRefine
             && state.streamingPreviewEnabled
+        liveText.listening = liveTextPass
         if liveTextPass { liveTrace.begin() }
         let denylist = appStore.settings.screenContextDenylist
         let initialBundleID = ContextPolicy.appIdentifier(
@@ -4014,8 +4016,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                     // the dot answers the voice at once, before any word is recognized
                     self.liveText.noteLevel(a)
                     if voice, self.liveText.noteVoice() { self.presentLiveText() }
-                } else if voice {
-                    self.liveText.noteVoice()
                 }
                 self.liveTrace.voice(voice)
             }

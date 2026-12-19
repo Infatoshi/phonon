@@ -439,6 +439,10 @@ final class ScreenRenderTests: XCTestCase {
             ("live_text_6_lines_scrolled", 1_001, { state in
                 state.applyDraft(six, coveredWords: 80, complete: true)
             }),
+            ("live_text_5_lines_correcting", 1_001, { state in
+                state.applyDraft(six, coveredWords: 80, complete: true)
+                state.listening = false
+            }),
             ("live_text_tail", 1_001, tailScene),
             ("live_text_tail_appearing_040ms", 1_000.04, tailScene),
             ("live_text_dot_only", 1_000, { state in state.noteVoice() }),
