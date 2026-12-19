@@ -2467,7 +2467,7 @@ int main(int argc, char ** argv) {
                         const long sid = read_int(line, "\"session\"", 0);
                         char buf[256];
                         if (op == "cancel") { E.s_cancel = false; reply("{\"ok\": true}"); continue; }
-                        if (op == "trim") { E.trim_idle(); reply("{\"ok\": true}"); continue; }
+                        if (op == "trim") { { std::lock_guard<std::mutex> g(mu); active_sid = 0; } E.trim_idle(); reply("{\"ok\": true}"); continue; }
                         if (op == "tokenize") {  // helpers for callers and tests: {"text": str} -> ids, {"ids": [..]} -> text
                             const bool add_sp = read_int(line, "\"add_special\"", 1) != 0;
                             reply("{\"ok\": true, \"ids\": " + ints_json(E.tokenize(read_str(line, "\"text\""), add_sp)) + "}");
