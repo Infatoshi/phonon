@@ -544,6 +544,59 @@ def test_polish_server_command_loop_recovers_after_failed_trim_restart(tmp_path:
     assert run_replies[0]["outputText"] == "Recovered correction output."
 
 
+def test_polish_server_startup_bounds_hung_tokenizer_probe(tmp_path: Path, monkeypatch):
+    import os
+    import sys
+    import time
+
+    # Helper reports ready, then hangs on its very first tokenize RPC (inside _EngineTokenizer).
+    helper = tmp_path / "hung_tok_pe.py"
+    helper.write_text(
+        "import json, sys, time\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    time.sleep(30)\n",
+        encoding="utf-8",
+    )
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "chat_template.jinja").write_text("{{ bos_token }}", encoding="utf-8")
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps({"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}),
+        encoding="utf-8",
+    )
+    (model_dir / "config.json").write_text(json.dumps({"eos_token_id": 2}), encoding="utf-8")
+    (model_dir / "phonon_refiner.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+    (model_dir / "phonon_engine.json").write_text(
+        json.dumps({"target": "fake.gguf"}), encoding="utf-8"
+    )
+    (model_dir / "fake.gguf").write_bytes(b"gguf")
+
+    emitted: list[dict] = []
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    monkeypatch.setattr(polish_server, "ENGINE_PROBE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(polish_server, "ENGINE_READY_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(
+        polish_server,
+        "engine_command",
+        lambda *_a, **_kw: ([sys.executable, str(helper)], dict(os.environ)),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["polish_server.py", "--model", str(model_dir), "--revision", "test"],
+    )
+
+    t0 = time.perf_counter()
+    polish_server.main()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"startup hung on tokenizer probe ({elapsed:.2f}s)"
+    errors = [m for m in emitted if m.get("ok") is False]
+    assert len(errors) == 1 and "did not answer" in errors[0].get("error", ""), emitted
+
+
 def test_trim_idle_with_open_session_and_hung_pe_restarts_without_hanging(tmp_path: Path):
     import sys
     import time
