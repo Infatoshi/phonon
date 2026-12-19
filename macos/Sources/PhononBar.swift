@@ -5556,6 +5556,11 @@ extension AppController: CaptureHost {
         if isRecording {
             discardDictation()
         } else if processing {
+            if let id = DeliveredAbandonPolicy.dictationEndID(
+                processing: processing, activeId: activeId, code: code)
+            {
+                engine.send(["cmd": "dictation_end", "id": id])
+            }
             if let pendingTranscribe { MicRecorder.discardWav(at: pendingTranscribe.path) }
             pendingTranscribe = nil
             submittedTranscribe = nil
@@ -5575,6 +5580,18 @@ extension AppController: CaptureHost {
             delivered?.context?.cancel()
             delivered = nil
             PasteGuard.deliveredCaptureActive = false
+        }
+    }
+
+    enum DeliveredAbandonPolicy {
+        /// Pass ID that needs `dictation_end` when a delivered capture is abandoned while
+        /// processing (e.g. cancelled or disconnected while WAV writing is pending after
+        /// `stream_finish`), so Rust releases its `finishing` entry and unblocks idle trim.
+        static func dictationEndID(processing: Bool, activeId: String?, code: String?) -> String? {
+            guard processing, code != "engine_restart", let activeId, !activeId.isEmpty else {
+                return nil
+            }
+            return activeId
         }
     }
 

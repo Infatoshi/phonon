@@ -241,15 +241,16 @@ class MmapWordSet(AbstractSet[str]):
 
 
 def _file_is_sorted_ascii(path: Path) -> bool:
-    # Verify every line is lowercase, stripped ASCII in non-decreasing byte order
-    # before exposing the file through binary search in MmapWordSet.
+    # Verify every line is non-empty, lowercase, stripped ASCII in non-decreasing byte order
+    # before exposing the file through binary search in MmapWordSet (blank lines would look
+    # like empty keys to bisection and could hide earlier words).
     prev = b""
     count = 0
     with open(path, "rb") as fh:
         for line in fh:
             word = line.rstrip(b"\r\n")
             if not word:
-                continue
+                return False
             if not word.isascii() or word != word.lower() or word != word.strip() or word < prev:
                 return False
             prev = word
