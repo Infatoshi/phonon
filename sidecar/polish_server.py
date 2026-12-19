@@ -1214,13 +1214,14 @@ class _EngineTokenizer:
     ) -> list[int]:
         if not text:
             return []
+        effective_timeout = ENGINE_PROBE_TIMEOUT_S if timeout is None else timeout
         res = self._engine.call(
             {
                 "op": "tokenize",
                 "text": text,
                 "add_special": 1 if add_special_tokens else 0,
             },
-            timeout=timeout,
+            timeout=effective_timeout,
         )
         if not res.get("ok"):
             raise RuntimeError(f"engine tokenize failed: {res}")
@@ -1229,11 +1230,14 @@ class _EngineTokenizer:
             return ids[1:]
         return ids
 
-    def decode(self, ids) -> str:
+    def decode(self, ids, *, timeout: float | None = None) -> str:
         id_list = [int(i) for i in ids]
         if not id_list:
             return ""
-        res = self._engine.call({"op": "detok", "ids": id_list})
+        effective_timeout = ENGINE_PROBE_TIMEOUT_S if timeout is None else timeout
+        res = self._engine.call(
+            {"op": "detok", "ids": id_list}, timeout=effective_timeout
+        )
         if not res.get("ok"):
             raise RuntimeError(f"engine detok failed: {res}")
         return str(res.get("text", ""))
@@ -2659,8 +2663,6 @@ def main() -> None:
                 emit({"ok": False, "error": f"warmup failed: {error}"})
                 traceback.print_exc(file=sys.stderr)
                 return True
-            if engine is not None and hasattr(engine, "set_default_timeout"):
-                engine.set_default_timeout(None)
             emit({"ok": True, "status": {"state": "ready", "message": ready_message}})
             return True
         if command == "prewarm":
@@ -2683,7 +2685,9 @@ def main() -> None:
             return True
         if command == "run":
             if engine is not None and hasattr(engine, "set_default_timeout"):
-                engine.set_default_timeout(None)
+                engine.set_default_timeout(
+                    ENGINE_PROBE_TIMEOUT_S if request.get("startup") else None
+                )
             text = request.get("inputText") or ""
             if not text.strip():
                 stream_reset()

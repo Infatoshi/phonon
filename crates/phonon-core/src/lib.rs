@@ -599,7 +599,7 @@ impl Engine {
                             source_text: STARTUP_LLM_PRIME_TEXT.into(),
                             ..Default::default()
                         });
-                        if let Err(error) = polisher.polish(STARTUP_LLM_PRIME_TEXT) {
+                        if let Err(error) = polisher.polish_startup(STARTUP_LLM_PRIME_TEXT) {
                             self.polish_requests.pop();
                             out.push(EngineEvent::Error {
                                 id: Some(STARTUP_LLM_PRIME_ID.into()),
@@ -833,7 +833,7 @@ impl Engine {
                     ..Default::default()
                 });
                 let startup_input = self.dictionary.prepare_polish_input(&startup_text);
-                if let Err(error) = polisher.polish(&startup_input) {
+                if let Err(error) = polisher.polish_startup(&startup_input) {
                     self.polish_requests.pop();
                     out.push(EngineEvent::Error {
                         id: Some(STARTUP_LLM_AUDIO_ID.into()),
@@ -857,7 +857,7 @@ impl Engine {
                 });
                 let startup_input =
                     startup_demo_dictionary().prepare_polish_input(STARTUP_LLM_TEXT);
-                if let Err(error) = polisher.polish(&startup_input) {
+                if let Err(error) = polisher.polish_startup(&startup_input) {
                     self.polish_requests.pop();
                     out.push(EngineEvent::Error {
                         id: Some(STARTUP_LLM_ID.into()),
