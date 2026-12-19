@@ -533,6 +533,7 @@ int main(int argc, char ** argv) {
             const size_t csz = (size_t) lseek(cfd, 0, SEEK_END);
             const uint16_t * c = (const uint16_t *) mmap(nullptr, csz, PROT_READ, MAP_SHARED, cfd, 0);
             close(cfd);
+            if (c == MAP_FAILED) { fprintf(stderr, "cannot map %s\n", cb.c_str()); return 1; }
             std::string line;
             size_t n = 0, bad = 0, elems = 0;
             while (std::getline(f, line)) {

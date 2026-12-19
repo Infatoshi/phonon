@@ -788,8 +788,8 @@ struct NativeDrafter {
         nl_d = (int) g.num("dflash.block_count");
         const GGUFTensor & out_w = g.t("output.weight");
         const GGUFTensor & d2t_t = g.t("d2t");
-        if (out_w.ne.size() < 2 || d2t_t.ne.size() < 1) {
-            fprintf(stderr, "drafter output.weight or d2t has invalid tensor rank\n");
+        if (out_w.ne.size() < 2 || d2t_t.ne.size() < 1 || out_w.ne[0] != (uint64_t) H) {
+            fprintf(stderr, "drafter output.weight or d2t has invalid tensor shape\n");
             return false;
         }
         nvd = (int) out_w.ne[1];
@@ -1172,7 +1172,12 @@ struct Engine {
             GGUF probe;
             std::string err;
             if (!probe.open(draft_path, &err)) { fprintf(stderr, "%s\n", err.c_str()); return false; }
-            const llama_token mask_id = (llama_token) probe.num("tokenizer.ggml.mask_token_id");
+            const double mask_d = probe.num("tokenizer.ggml.mask_token_id");
+            if (!std::isfinite(mask_d) || std::floor(mask_d) != mask_d || mask_d < 0.0 || mask_d >= (double) T.n_vocab) {
+                fprintf(stderr, "drafter mask_token_id %.17g out of vocab range [0, %d)\n", mask_d, T.n_vocab);
+                return false;
+            }
+            const llama_token mask_id = (llama_token) mask_d;
             if (!ND->init(draft_path, &T, mask_id, dir)) { fprintf(stderr, "cannot load native drafter\n"); return false; }
             feat_layers = ND->layers;
         }
@@ -2391,7 +2396,9 @@ int main(int argc, char ** argv) {
                         continue;
                     }
                     if (op == "detok") {
-                        reply("{\"ok\": true, \"text\": " + json_str(E.detok(read_ints(line, "\"ids\""))) + "}");
+                        const std::vector<int> ids = read_ints(line, "\"ids\"");
+                        if (!tokens_valid(ids)) { err("token out of range"); continue; }
+                        reply("{\"ok\": true, \"text\": " + json_str(E.detok(ids)) + "}");
                         continue;
                     }
                     if (op == "open") {
@@ -2415,14 +2422,22 @@ int main(int argc, char ** argv) {
                         continue;
                     }
                     if (op == "rollback") {
-                        if (!E.session_rollback((int) read_int(line, "\"n\"", -1))) { err("bad rollback length"); continue; }
+                        const long rn = read_int(line, "\"n\"", -1);
+                        if (rn < 1 || rn > (long) E.s_toks.size() || !E.session_rollback((int) rn)) {
+                            err("bad rollback length");
+                            continue;
+                        }
                         reply("{\"ok\": true, \"n\": " + std::to_string(E.s_toks.size()) + "}");
                         continue;
                     }
                     if (op == "forward") {
                         const std::vector<int> t = read_ints(line, "\"tokens\"");
-                        const int from = (int) read_int(line, "\"logits_from\"", (long) t.size() - 1);
-                        if (t.empty() || from < 0 || from > (int) t.size()) { err("bad tokens or logits_from"); continue; }
+                        const long raw_from = read_int(line, "\"logits_from\"", (long) t.size() - 1);
+                        if (t.empty() || raw_from < 0 || raw_from > (long) t.size()) {
+                            err("bad tokens or logits_from");
+                            continue;
+                        }
+                        const int from = (int) raw_from;
                         if (!tokens_valid(t)) { err("token out of range"); continue; }
                         // (2..8 tokens within 8 of the cap go through llama.cpp: the verify shape writes 8 rows)
                         if ((int) E.s_toks.size() + (int) t.size() > CTX) { err("context cap reached"); continue; }
