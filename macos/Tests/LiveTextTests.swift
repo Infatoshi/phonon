@@ -507,4 +507,30 @@ final class LiveTextTests: XCTestCase {
             frame.height, LiveTextPanel.topMargin + LiveTextMetrics.maxCardHeight,
             "room is reserved for the card to grow to five lines")
     }
+
+    func testOverlayHasRoomForCorrectionNoteAtFiveLinesAndSweepBounds() {
+        XCTAssertGreaterThanOrEqual(
+            LiveTextPanel.size.height,
+            LiveTextPanel.topMargin + LiveTextMetrics.maxCardHeight + LiveTextPanel.correctionNoteReserve,
+            "5-line card plus CorrectionNote pill and shadow must fit inside LiveTextPanel")
+
+        let now: TimeInterval = 10
+        let state = LiveTextState(clock: { now })
+        state.listening = true
+        XCTAssertFalse(state.isCorrecting)
+        _ = state.setTranscript("hello world")
+        XCTAssertFalse(state.isCorrecting, "still listening")
+        state.listening = false
+        XCTAssertTrue(state.isCorrecting, "key up with words waiting for final correction")
+        state.applyFinal("Hello, world.")
+        XCTAssertFalse(state.isCorrecting, "final text landed and card is leaving")
+        state.reset()
+        XCTAssertFalse(state.isCorrecting)
+
+        for t in [-5.0, -0.1, 0.0, 0.3, 1.0, 1.25, 1.3, 100.7] {
+            let phase = LiveSweep.phase(at: t)
+            XCTAssertGreaterThanOrEqual(phase, 0.0, "phase at \(t) must be >= 0")
+            XCTAssertLessThanOrEqual(phase, 1.0, "phase at \(t) must be <= 1")
+        }
+    }
 }
