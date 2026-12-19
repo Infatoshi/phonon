@@ -106,19 +106,31 @@ bool GGUF::open(const char * path, std::string * err) {
             GGUFTensor t;
             t.name = c.str();
             const uint32_t nd = c.get<uint32_t>();
+            if (nd > 8) throw std::runtime_error("gguf: too many dimensions");
             uint64_t n_el = 1;
-            for (uint32_t d = 0; d < nd; ++d) { t.ne.push_back(c.get<uint64_t>()); n_el *= t.ne.back(); }
+            for (uint32_t d = 0; d < nd; ++d) {
+                const uint64_t dim = c.get<uint64_t>();
+                if (dim == 0 || dim > UINT64_MAX / n_el) {
+                    throw std::runtime_error("gguf: invalid tensor dimensions");
+                }
+                t.ne.push_back(dim);
+                n_el *= dim;
+            }
             t.type = c.get<uint32_t>();
             t.offset = c.get<uint64_t>();
             uint64_t bs, be;
             type_size(t.type, &bs, &be);
-            t.nbytes = n_el / be * bs;
+            if (bs == 0 || be == 0 || (n_el % be) != 0 || (n_el / be) > UINT64_MAX / bs) {
+                throw std::runtime_error("gguf: unsupported or invalid tensor type/size");
+            }
+            t.nbytes = (n_el / be) * bs;
             infos.push_back(t);
         }
         auto ait = kv.find("general.alignment");
         const uint64_t align = (ait != kv.end() && !ait->second.num.empty()) ? (uint64_t) ait->second.num[0] : 32;
         if (align == 0) throw std::runtime_error("gguf: zero alignment");
         const uint64_t pos = (uint64_t) (c.p - (const uint8_t *) map);
+        if (pos > UINT64_MAX - (align - 1)) throw std::runtime_error("gguf: alignment overflow");
         const uint64_t data = (pos + align - 1) / align * align;
         for (auto & t : infos) {
             if (t.offset > file_size || data > file_size - t.offset || t.nbytes > file_size - (t.offset + data)) {

@@ -826,8 +826,18 @@ struct NativeDrafter {
         sel_next = off("selector_successor.weight", 8);
         tok_embd = T->w("token_embd.weight");
         const GGUFTensor & dt = g.t("d2t");
+        if (dt.type != 27 || dt.nbytes != (uint64_t) nvd * sizeof(int64_t)) {
+            fprintf(stderr, "d2t tensor must be I64 with %d elements\n", nvd);
+            return false;
+        }
         d2t.resize(nvd);
-        memcpy(d2t.data(), (const uint8_t *) g.map + dt.offset, nvd * sizeof(int64_t));
+        memcpy(d2t.data(), (const uint8_t *) g.map + dt.offset, (size_t) nvd * sizeof(int64_t));
+        for (int i = 0; i < nvd; ++i) {
+            if (d2t[i] < 0 || d2t[i] >= T->n_vocab) {
+                fprintf(stderr, "d2t[%d] = %lld out of vocab range [0, %d)\n", i, (long long) d2t[i], T->n_vocab);
+                return false;
+            }
+        }
         // arena
         uint32_t o = 0;
         auto take = [&](uint32_t n) { const uint32_t r = o; o += (n + 15) / 16 * 16; return r; };
@@ -1541,6 +1551,7 @@ struct Engine {
 
     std::vector<int> generate(const std::vector<int> & prompt, int max_new) {
         std::vector<int> out;
+        if (max_new <= 0) return out;
         if ((int) prompt.size() + 16 > CTX) {  // the prompt alone does not fit: llama.cpp path
             out = llama_generate(prompt, max_new);
             if (!out.empty() && llama_vocab_is_eog(vocab, out.back())) out.pop_back();
@@ -2310,13 +2321,17 @@ int main(int argc, char ** argv) {
             std::condition_variable cv;
             std::deque<std::string> q;
             bool eof = false;
+            long active_sid = 0;
             std::thread reader([&] {
                 std::string l;
                 while (std::getline(std::cin, l)) {
                     const bool is_cancel = read_str(l, "\"op\"") == "cancel";
+                    const long csid = is_cancel ? read_int(l, "\"session\"", 0) : 0;
                     {
                         std::lock_guard<std::mutex> g(mu);
-                        if (is_cancel) E.s_cancel = true;
+                        if (is_cancel && active_sid != 0 && (csid == 0 || csid == active_sid)) {
+                            E.s_cancel = true;
+                        }
                         q.push_back(l);
                     }
                     cv.notify_one();
@@ -2326,6 +2341,12 @@ int main(int argc, char ** argv) {
             });
             auto reply = [](const std::string & s) { fputs(s.c_str(), stdout); fputc('\n', stdout); fflush(stdout); };
             auto err = [&](const char * m) { reply(std::string("{\"ok\": false, \"error\": \"") + m + "\"}"); };
+            auto tokens_valid = [&](const std::vector<int> & toks) {
+                for (int tok : toks) {
+                    if (tok < 0 || tok >= E.T.n_vocab) return false;
+                }
+                return true;
+            };
             std::string line;
             for (;;) {
                 {
@@ -2334,9 +2355,16 @@ int main(int argc, char ** argv) {
                     if (q.empty()) break;
                     line = q.front();
                     q.pop_front();
+                    const long req_sid = read_int(line, "\"session\"", 0);
+                    const long match_sid = req_sid != 0 ? req_sid : active_sid;
                     bool has_queued_cancel = false;
-                    for (const std::string & ql : q) {
-                        if (read_str(ql, "\"op\"") == "cancel") { has_queued_cancel = true; break; }
+                    if (match_sid != 0) {
+                        for (const std::string & ql : q) {
+                            if (read_str(ql, "\"op\"") == "cancel") {
+                                const long csid = read_int(ql, "\"session\"", 0);
+                                if (csid == 0 || csid == match_sid) { has_queued_cancel = true; break; }
+                            }
+                        }
                     }
                     E.s_cancel = has_queued_cancel;
                 }
@@ -2359,13 +2387,18 @@ int main(int argc, char ** argv) {
                         E.s_cancel = false;
                         const std::vector<int> p = read_ints(line, "\"prefix\"");
                         if (p.empty() || (int) p.size() + 16 > CTX) { err("prefix empty or too long"); continue; }
+                        if (!tokens_valid(p)) { err("token out of range"); continue; }
                         const int s = E.session_open(p);
+                        { std::lock_guard<std::mutex> g(mu); active_sid = s; }
                         snprintf(buf, sizeof buf, "{\"ok\": true, \"session\": %d, \"n\": %zu, \"ms\": %.2f}", s, E.s_toks.size(), (now() - a) * 1e3);
                         reply(buf);
                         continue;
                     }
                     if (sid == 0 || sid != E.s_id) { err("no such session"); continue; }
-                    if (op == "close") { E.s_id = 0; E.s_toks.clear(); reply("{\"ok\": true}"); continue; }
+                    if (op == "close") {
+                        { std::lock_guard<std::mutex> g(mu); active_sid = 0; }
+                        E.s_id = 0; E.s_toks.clear(); reply("{\"ok\": true}"); continue;
+                    }
                     if (op == "tokens") {
                         reply("{\"ok\": true, \"n\": " + std::to_string(E.s_toks.size()) + ", \"tokens\": " + ints_json(E.s_toks) + "}");
                         continue;
@@ -2379,6 +2412,7 @@ int main(int argc, char ** argv) {
                         const std::vector<int> t = read_ints(line, "\"tokens\"");
                         const int from = (int) read_int(line, "\"logits_from\"", (long) t.size() - 1);
                         if (t.empty() || from < 0 || from > (int) t.size()) { err("bad tokens or logits_from"); continue; }
+                        if (!tokens_valid(t)) { err("token out of range"); continue; }
                         // (2..8 tokens within 8 of the cap go through llama.cpp: the verify shape writes 8 rows)
                         if ((int) E.s_toks.size() + (int) t.size() > CTX) { err("context cap reached"); continue; }
                         bool cancelled = false;
@@ -2392,6 +2426,7 @@ int main(int argc, char ** argv) {
                     err("unknown op");
                     continue;
                 }
+                { std::lock_guard<std::mutex> g(mu); active_sid = 0; }
                 E.s_id = 0;  // a one-shot request below reuses the engine's state
                 if (line.rfind("{\"prefix\"", 0) == 0) {
                     std::vector<int> p = E.tokenize(read_str(line, "\"prefix\""));
@@ -2401,8 +2436,7 @@ int main(int argc, char ** argv) {
                     fflush(stdout);
                     continue;
                 }
-                const size_t k = line.find("\"max_tokens\"");
-                const int cap = k == std::string::npos ? 256 : atoi(line.c_str() + line.find(':', k) + 1);
+                const int cap = std::max(0, (int) read_int(line, "\"max_tokens\"", 256));
                 const long d0 = E.n_drafted, a0 = E.n_accepted;
                 const int h0 = E.n_prefix_hits;
                 const double a = now();
@@ -2424,8 +2458,7 @@ int main(int argc, char ** argv) {
             while (std::getline(in, line)) {
                 if (line.empty()) continue;
                 prompts.push_back(read_prompt(line));
-                const size_t k = line.find("\"max_tokens\"");
-                caps.push_back(k == std::string::npos ? 256 : atoi(line.c_str() + line.find(':', k) + 1));
+                caps.push_back(std::max(0, (int) read_int(line, "\"max_tokens\"", 256)));
             }
             if (mode == "logits") {
                 // logit probe: after a llama.cpp prefill of each prompt, the same 8 rows (first generated token +
