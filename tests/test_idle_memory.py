@@ -356,6 +356,52 @@ def test_refiner_engine_trim_timeout_restarts_and_restores_prefix(tmp_path: Path
         assert gen["ok"] is True
         assert gen["text"] == "run=2 prefix=sys prompt"
         assert gen["prefix_hit"] is True
+        # Transient timeout must NOT permanently disable native trim on the restarted engine.
+        assert eng.trim(timeout=0.5) is True
+    finally:
+        eng.close()
+
+
+def test_refiner_engine_restart_bounds_hung_prefix_restoration(tmp_path: Path):
+    import sys
+    import time
+
+    import pytest
+
+    # Run 1 accepts prefix then hangs on trim; run 2 sends ready then hangs on prefix restore.
+    marker = tmp_path / "starts.txt"
+    helper = tmp_path / "fake_hung_prefix_pe.py"
+    helper.write_text(
+        "import json, pathlib, sys, time\n"
+        f"m = pathlib.Path({str(marker)!r})\n"
+        "n = int(m.read_text()) + 1 if m.exists() else 1\n"
+        "m.write_text(str(n))\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'trim':\n"
+        "        time.sleep(30)\n"
+        "    elif 'prefix' in req:\n"
+        "        if n >= 2:\n"
+        "            time.sleep(30)\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': 2}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    eng = polish_server.RefinerEngine(
+        str(tmp_path),
+        {},
+        command=[sys.executable, str(helper)],
+        ready_timeout=0.3,
+    )
+    try:
+        assert eng.set_prefix("sys prompt", timeout=1.0) == 2
+        t0 = time.perf_counter()
+        with pytest.raises(RuntimeError, match="did not answer"):
+            eng.trim(timeout=0.15)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 2.0, f"restart prefix restore hung ({elapsed:.2f}s)"
+        assert int(marker.read_text()) == 2
     finally:
         eng.close()
 

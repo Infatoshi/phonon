@@ -1273,8 +1273,9 @@ class RefinerEngine:
         """Restart the engine child process and restore any cached prompt prefix."""
         self.close()
         self._start()
+        self._supports_trim = True
         if self._prefix_text is not None:
-            return self.set_prefix(self._prefix_text)
+            return self.set_prefix(self._prefix_text, timeout=self._ready_timeout)
         return None
 
     def close(self) -> None:
@@ -1316,9 +1317,9 @@ class RefinerEngine:
         self.process.stdin.flush()
         return self._reply(timeout)
 
-    def set_prefix(self, text: str) -> int:
+    def set_prefix(self, text: str, timeout: float | None = None) -> int:
         self._prefix_text = text
-        return int(self.call({"prefix": text})["prefix_tokens"])
+        return int(self.call({"prefix": text}, timeout=timeout)["prefix_tokens"])
 
     def generate(
         self, prompt: str, max_tokens: int, timeout: float | None = None
@@ -1349,7 +1350,6 @@ class RefinerEngine:
                 file=sys.stderr,
                 flush=True,
             )
-            self._supports_trim = False
             self.restart()
             return False
         if not res.get("ok"):
