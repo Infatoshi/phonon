@@ -1096,7 +1096,13 @@ class _EngineTokenizer:
     loading a duplicate 17+ MB `tokenizer.json` on the native `pe` path (~150-250 MiB saved).
     """
 
-    def __init__(self, model_dir: str, engine: RefinerEngine):
+    def __init__(
+        self,
+        model_dir: str,
+        engine: RefinerEngine,
+        *,
+        timeout: float | None = None,
+    ):
         if not callable(getattr(engine, "call", None)):
             raise TypeError("engine does not support RPC tokenization")
         tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
@@ -1142,7 +1148,8 @@ class _EngineTokenizer:
             eos_ids.add(int(engine.eos_id))
         if not eos_ids and self.eos_token:
             probe_eos = engine.call(
-                {"op": "tokenize", "text": self.eos_token, "add_special": 0}
+                {"op": "tokenize", "text": self.eos_token, "add_special": 0},
+                timeout=timeout,
             )
             if probe_eos.get("ok") and probe_eos.get("ids"):
                 eos_ids.add(int(probe_eos["ids"][-1]))
@@ -1151,7 +1158,10 @@ class _EngineTokenizer:
         self.eos_token_ids = eos_ids
         self.eos_token_id = min(eos_ids)
         self._bos_id = getattr(engine, "bos_id", None)
-        probe = engine.call({"op": "tokenize", "text": "hello", "add_special": 0})
+        probe = engine.call(
+            {"op": "tokenize", "text": "hello", "add_special": 0},
+            timeout=timeout,
+        )
         if not probe.get("ok") or not isinstance(probe.get("ids"), list):
             raise RuntimeError(f"engine tokenize failed: {probe}")
         self._strip_bos = (
@@ -1195,7 +1205,13 @@ class _EngineTokenizer:
             return self.encode(rendered, add_special_tokens=False)
         return rendered
 
-    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+    def encode(
+        self,
+        text: str,
+        add_special_tokens: bool = True,
+        *,
+        timeout: float | None = None,
+    ) -> list[int]:
         if not text:
             return []
         res = self._engine.call(
@@ -1203,7 +1219,8 @@ class _EngineTokenizer:
                 "op": "tokenize",
                 "text": text,
                 "add_special": 1 if add_special_tokens else 0,
-            }
+            },
+            timeout=timeout,
         )
         if not res.get("ok"):
             raise RuntimeError(f"engine tokenize failed: {res}")
@@ -1723,8 +1740,13 @@ def main() -> None:
         try:
             engine = RefinerEngine(local_dir, engine_config, *engine_spec)
             try:
-                tokenizer = _EngineTokenizer(local_dir, engine)
-            except Exception as tok_err:  # noqa: BLE001 - fall back to HF tokenizer if template/RPC unsupported
+                tokenizer = _EngineTokenizer(
+                    local_dir, engine, timeout=ENGINE_PROBE_TIMEOUT_S
+                )
+            except Exception as tok_err:
+                proc = getattr(engine, "process", None)
+                if proc is not None and proc.poll() is not None:
+                    raise
                 print(
                     f"engine tokenizer fallback ({tok_err}); loading HF tokenizer",
                     file=sys.stderr,
@@ -1738,11 +1760,18 @@ def main() -> None:
             probe_prompt = render_chat(
                 tokenizer, REFINER_SYSTEM_PROMPT, ENGINE_PROBE_TEXT
             ) + think_prefill_for(tokenizer)
+            probe_tokens = (
+                tokenizer.encode(
+                    ENGINE_PROBE_TEXT,
+                    add_special_tokens=False,
+                    timeout=ENGINE_PROBE_TIMEOUT_S,
+                )
+                if isinstance(tokenizer, _EngineTokenizer)
+                else tokenizer.encode(ENGINE_PROBE_TEXT, add_special_tokens=False)
+            )
             probe = engine.generate(
                 probe_prompt,
-                refiner_token_budget(
-                    len(tokenizer.encode(ENGINE_PROBE_TEXT, add_special_tokens=False))
-                ),
+                refiner_token_budget(len(probe_tokens)),
                 timeout=ENGINE_PROBE_TIMEOUT_S,
             )
             if not probe.get("ok") or not engine_probe_passed(probe.get("text", "")):
@@ -1923,7 +1952,12 @@ def main() -> None:
         # The engine keeps its own prefix state (llama.cpp KV + conv, drafter
         # rows) and checks each request's tokens against it the same way.
         if not args.no_prefix_cache:
-            engine_prefix_tokens = engine.set_prefix(prompt_prefix)
+            try:
+                engine_prefix_tokens = engine.set_prefix(
+                    prompt_prefix, timeout=ENGINE_PROBE_TIMEOUT_S
+                )
+            except TypeError:
+                engine_prefix_tokens = engine.set_prefix(prompt_prefix)
             print(
                 f"prefix cache: {engine_prefix_tokens} tokens (engine)", file=sys.stderr
             )
