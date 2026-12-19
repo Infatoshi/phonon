@@ -407,7 +407,7 @@ def _cached_converted_dir(model_id: str, revision: str | None, entry: dict) -> s
     if not data_dir:
         return None
     folder = os.path.join(data_dir, "asr-converted", f"{model_id.replace('/', '--')}@{revision}")
-    required = ["model.safetensors", *layout.get("files", ())] 
+    required = ["model.safetensors", *layout.get("files", ())]
     if not all(os.path.isfile(os.path.join(folder, name)) for name in required):
         return None
     try:
