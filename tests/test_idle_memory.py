@@ -597,6 +597,139 @@ def test_polish_server_startup_bounds_hung_tokenizer_probe(tmp_path: Path, monke
     assert len(errors) == 1 and "did not answer" in errors[0].get("error", ""), emitted
 
 
+def _write_fake_refiner_dir(model_dir: Path) -> None:
+    model_dir.mkdir(parents=True, exist_ok=True)
+    tpl = (
+        "{{- bos_token -}}"
+        "{%- for m in messages -%}"
+        "{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' -}}"
+        "{%- endfor -%}"
+        "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think></think>' -}}{%- endif -%}"
+    )
+    (model_dir / "chat_template.jinja").write_text(tpl, encoding="utf-8")
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps({"bos_token": "<|startoftext|>", "eos_token": "<|im_end|>"}),
+        encoding="utf-8",
+    )
+    (model_dir / "config.json").write_text(json.dumps({"eos_token_id": 2}), encoding="utf-8")
+    (model_dir / "phonon_refiner.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+    (model_dir / "phonon_engine.json").write_text(
+        json.dumps({"target": "fake.gguf"}), encoding="utf-8"
+    )
+    (model_dir / "fake.gguf").write_bytes(b"gguf")
+
+
+def test_polish_server_startup_bounds_hung_stream_init(tmp_path: Path, monkeypatch):
+    import os
+    import sys
+    import time
+
+    # Helper passes initial tokenizer + generate probe + set_prefix, then hangs on
+    # the streaming-init tokenize(prompt_prefix) RPC before entering the command loop.
+    helper = tmp_path / "hung_stream_init_pe.py"
+    helper.write_text(
+        "import json, sys, time\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "prefix_set = False\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'tokenize':\n"
+        "        if prefix_set:\n"
+        "            time.sleep(30)\n"
+        "        print(json.dumps({'ok': True, 'ids': [10, 20, 30]}), flush=True)\n"
+        "    elif 'prefix' in req:\n"
+        "        prefix_set = True\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': 4}), flush=True)\n"
+        "    elif 'prompt' in req:\n"
+        f"        print(json.dumps({{'ok': True, 'text': {polish_server.ENGINE_PROBE_TEXT!r}, 'tokens': 4, 'prompt_tokens': 16, 'prefix_hit': False}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    model_dir = tmp_path / "model"
+    _write_fake_refiner_dir(model_dir)
+
+    emitted: list[dict] = []
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    monkeypatch.setattr(polish_server, "ENGINE_PROBE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(polish_server, "ENGINE_READY_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(
+        polish_server,
+        "engine_command",
+        lambda *_a, **_kw: ([sys.executable, str(helper)], dict(os.environ)),
+    )
+    monkeypatch.setenv("PHONON_STREAM_REFINE", "1")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["polish_server.py", "--model", str(model_dir), "--revision", "test"],
+    )
+
+    t0 = time.perf_counter()
+    polish_server.main()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"startup hung during stream init ({elapsed:.2f}s)"
+    errors = [m for m in emitted if m.get("ok") is False]
+    assert len(errors) == 1 and "did not answer" in errors[0].get("error", ""), emitted
+
+
+def test_polish_server_startup_bounds_hung_warmup(tmp_path: Path, monkeypatch):
+    import os
+    import sys
+    import time
+
+    # Helper passes initial probes, set_prefix, and streaming init, then hangs on warmup.
+    helper = tmp_path / "hung_warmup_pe.py"
+    helper.write_text(
+        "import json, sys, time\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'tokenize':\n"
+        "        print(json.dumps({'ok': True, 'ids': [10, 20, 30]}), flush=True)\n"
+        "    elif 'prefix' in req:\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': 4}), flush=True)\n"
+        "    elif 'prompt' in req:\n"
+        "        if 'warmup pass' in req['prompt']:\n"
+        "            time.sleep(30)\n"
+        f"        print(json.dumps({{'ok': True, 'text': {polish_server.ENGINE_PROBE_TEXT!r}, 'tokens': 4, 'prompt_tokens': 16, 'prefix_hit': False}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    model_dir = tmp_path / "model"
+    _write_fake_refiner_dir(model_dir)
+
+    r_fd, w_fd = os.pipe()
+    commands = [{"command": "warmup"}, {"command": "shutdown"}]
+    os.write(w_fd, "".join(json.dumps(c) + "\n" for c in commands).encode("utf-8"))
+    os.close(w_fd)
+
+    emitted: list[dict] = []
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    monkeypatch.setattr(polish_server, "ENGINE_PROBE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(polish_server, "ENGINE_READY_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(
+        polish_server,
+        "engine_command",
+        lambda *_a, **_kw: ([sys.executable, str(helper)], dict(os.environ)),
+    )
+    monkeypatch.setenv("PHONON_STREAM_REFINE", "1")
+    monkeypatch.setenv("PHONON_IDLE_TRIM_S", "0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["polish_server.py", "--model", str(model_dir), "--revision", "test"],
+    )
+
+    t0 = time.perf_counter()
+    with os.fdopen(r_fd, "r", encoding="utf-8") as proto_in:
+        monkeypatch.setattr(polish_server, "PROTOCOL_IN", proto_in)
+        polish_server.main()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"startup hung during warmup ({elapsed:.2f}s)"
+    errors = [m for m in emitted if m.get("ok") is False]
+    assert len(errors) == 1 and "warmup failed" in errors[0].get("error", ""), emitted
+
+
 def test_trim_idle_with_open_session_and_hung_pe_restarts_without_hanging(tmp_path: Path):
     import sys
     import time
