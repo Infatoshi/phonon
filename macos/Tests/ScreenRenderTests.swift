@@ -439,7 +439,7 @@ final class ScreenRenderTests: XCTestCase {
             ("live_text_6_lines_scrolled", 1_001, { state in
                 state.applyDraft(six, coveredWords: 80, complete: true)
             }),
-            ("live_text_5_lines_correcting", 1_001, { state in
+            ("live_text_5_lines_correcting", 1_001.55, { state in
                 state.applyDraft(six, coveredWords: 80, complete: true)
                 state.listening = false
             }),
@@ -476,12 +476,15 @@ final class ScreenRenderTests: XCTestCase {
             let pill = PillState()
             pill.mode = .listening
             pill.level = 0.6
+            let canvasHeight = ceil(
+                LiveTextPanel.size.height + LiveTextPanel.gap + LiveTextPanel.capsuleHeight
+                    + PanelGeometry.bottomInset + 8)
             let view = VStack(spacing: LiveTextPanel.gap) {
                 LiveTextView(state: state, fixedTime: at)
                 PillView(state: pill)
             }
             .padding(.bottom, PanelGeometry.bottomInset)
-            .frame(width: 520, height: 200, alignment: .bottom)
+            .frame(width: 520, height: canvasHeight, alignment: .bottom)
             .background(Color(red: 0.07, green: 0.066, blue: 0.063))
             // ImageRenderer, not cacheDisplay: the layer cache drops SwiftUI's blur.
             let renderer = ImageRenderer(content: view.environment(\.colorScheme, .dark))
