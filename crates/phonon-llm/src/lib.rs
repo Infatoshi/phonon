@@ -708,6 +708,14 @@ impl PolishSidecar {
         self.polish_with_context(text, None)
     }
 
+    /// Startup verification request (`startup: true`): keeps the sidecar's native
+    /// engine timeout active until the mandatory startup checks complete.
+    pub fn polish_startup(&mut self, text: &str) -> Result<()> {
+        writeln!(self.stdin, "{}", startup_run_request(text))?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
     /// `context` (app category, site, approved style preferences, text-box
     /// text) rides along for a correction model that reads it; the sidecar
     /// ignores keys it does not use.
@@ -797,6 +805,11 @@ pub fn run_request(text: &str, context: Option<&serde_json::Value>) -> serde_jso
         request["context"] = context.clone();
     }
     request
+}
+
+/// One startup verification `run` line (`startup: true` keeps bounded engine timeouts).
+pub fn startup_run_request(text: &str) -> serde_json::Value {
+    json!({"command": "run", "inputText": text, "startup": true})
 }
 
 /// One `stream_commit` line: a `run` line by another name, context included.

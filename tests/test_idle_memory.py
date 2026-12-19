@@ -730,6 +730,74 @@ def test_polish_server_startup_bounds_hung_warmup(tmp_path: Path, monkeypatch):
     assert len(errors) == 1 and "warmup failed" in errors[0].get("error", ""), emitted
 
 
+def test_polish_server_startup_bounds_hung_prime_after_warmup(tmp_path: Path, monkeypatch):
+    import os
+    import sys
+    import time
+
+    # Helper passes probes, set_prefix, streaming init, AND warmup, then hangs on
+    # the mandatory startup prime check's tokenization (startup: true).
+    helper = tmp_path / "hung_prime_pe.py"
+    helper.write_text(
+        "import json, sys, time\n"
+        "print(json.dumps({'ready': True, 'init_s': 0.01, 'bos_id': 1, 'eos_id': 2}), flush=True)\n"
+        "warmed = False\n"
+        "for line in sys.stdin:\n"
+        "    req = json.loads(line)\n"
+        "    if req.get('op') == 'tokenize':\n"
+        "        if warmed:\n"
+        "            time.sleep(30)\n"
+        "        print(json.dumps({'ok': True, 'ids': [10, 20, 30]}), flush=True)\n"
+        "    elif 'prefix' in req:\n"
+        "        print(json.dumps({'ok': True, 'prefix_tokens': 4}), flush=True)\n"
+        "    elif 'prompt' in req:\n"
+        "        if 'warmup pass' in req['prompt']:\n"
+        "            warmed = True\n"
+        f"        print(json.dumps({{'ok': True, 'text': {polish_server.ENGINE_PROBE_TEXT!r}, 'tokens': 4, 'prompt_tokens': 16, 'prefix_hit': False}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    model_dir = tmp_path / "model"
+    _write_fake_refiner_dir(model_dir)
+
+    r_fd, w_fd = os.pipe()
+    commands = [
+        {"command": "warmup"},
+        {"command": "run", "inputText": "hello fluid voice startup prime", "startup": True},
+        {"command": "shutdown"},
+    ]
+    os.write(w_fd, "".join(json.dumps(c) + "\n" for c in commands).encode("utf-8"))
+    os.close(w_fd)
+
+    emitted: list[dict] = []
+    monkeypatch.setattr(polish_server, "emit", emitted.append)
+    monkeypatch.setattr(polish_server, "isolate_protocol", lambda: None)
+    monkeypatch.setattr(polish_server, "ENGINE_PROBE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(polish_server, "ENGINE_READY_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(
+        polish_server,
+        "engine_command",
+        lambda *_a, **_kw: ([sys.executable, str(helper)], dict(os.environ)),
+    )
+    monkeypatch.setenv("PHONON_STREAM_REFINE", "1")
+    monkeypatch.setenv("PHONON_IDLE_TRIM_S", "0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["polish_server.py", "--model", str(model_dir), "--revision", "test"],
+    )
+
+    t0 = time.perf_counter()
+    with os.fdopen(r_fd, "r", encoding="utf-8") as proto_in:
+        monkeypatch.setattr(polish_server, "PROTOCOL_IN", proto_in)
+        polish_server.main()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"startup hung during prime check ({elapsed:.2f}s)"
+    ready_msgs = [m for m in emitted if (m.get("status") or {}).get("state") == "ready"]
+    assert len(ready_msgs) == 1, emitted
+    errors = [m for m in emitted if m.get("ok") is False]
+    assert len(errors) == 1 and "did not answer" in errors[0].get("error", ""), emitted
+
+
 def test_trim_idle_with_open_session_and_hung_pe_restarts_without_hanging(tmp_path: Path):
     import sys
     import time
