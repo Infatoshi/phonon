@@ -778,13 +778,23 @@ struct NativeDrafter {
 
     bool init(const char * path, Target * target, llama_token mask_id, const std::string & dir) {
         T = target;
+        if (mask_id < 0 || mask_id >= T->n_vocab) {
+            fprintf(stderr, "drafter mask token %d out of vocab range [0, %d)\n", mask_id, T->n_vocab);
+            return false;
+        }
         mask = mask_id;
         std::string err;
         if (!g.open(path, &err)) { fprintf(stderr, "%s\n", err.c_str()); return false; }
         nl_d = (int) g.num("dflash.block_count");
-        nvd = (int) g.t("output.weight").ne[1];
+        const GGUFTensor & out_w = g.t("output.weight");
+        const GGUFTensor & d2t_t = g.t("d2t");
+        if (out_w.ne.size() < 2 || d2t_t.ne.size() < 1) {
+            fprintf(stderr, "drafter output.weight or d2t has invalid tensor rank\n");
+            return false;
+        }
+        nvd = (int) out_w.ne[1];
         ffd = (int) g.num("dflash.feed_forward_length");
-        if (nl_d < 1 || nl_d > NL_MAX || nvd % 64 != 0 || (int) g.t("d2t").ne[0] != nvd || ffd % 256 != 0 ||
+        if (nl_d < 1 || nl_d > NL_MAX || nvd <= 0 || nvd % 64 != 0 || d2t_t.ne[0] != (uint64_t) nvd || ffd % 256 != 0 ||
             (int) g.num("dflash.selector_top_k") != TOPK ||
             (int) g.num("dflash.selector_rank") != RANK || (int) g.num("dflash.block_size") != 8 ||
             (int) g.num("dflash.conv_kernel_size") != 2 || (int) g.num("dflash.conv_group_size") != 16 ||
@@ -1314,7 +1324,7 @@ struct Engine {
     bool capture_bx = false;                // llama_phonon_set_capture_bx is on (from the first session on)
     std::vector<float> prefix_bx;           // conv inputs of the prefix positions [conv layer][channel][position]
     std::vector<int> s_toks;                // session state: token ids of positions 0..n-1
-    int s_id = 0, s_lv = 0;                 // session id (0: none), llama.cpp end
+    int s_id = 0, s_next_id = 0, s_lv = 0;  // active session id (0: none), monotonic counter, llama.cpp end
     bool s_trim = false;                    // llama.cpp holds more than s_lv: truncate before its next forward
     std::atomic<bool> s_cancel{false};
 
@@ -1382,7 +1392,8 @@ struct Engine {
         s_lv = np;
         s_trim = false;
         dft_has_prefix = false;  // the one-shot path's drafter prefix bookkeeping no longer holds
-        return ++s_id;
+        s_id = ++s_next_id;
+        return s_id;
     }
 
     // rollback: keep positions [0, n)
@@ -1716,7 +1727,7 @@ static std::vector<int> read_ints(const std::string & line, const char * key) {
         char * q;
         const long x = strtol(p, &q, 10);
         if (q == p) { ++p; continue; }
-        v.push_back((int) x);
+        v.push_back((x < INT_MIN || x > INT_MAX) ? -1 : (int) x);
         p = q;
     }
     return v;
@@ -2436,7 +2447,8 @@ int main(int argc, char ** argv) {
                     fflush(stdout);
                     continue;
                 }
-                const int cap = std::max(0, (int) read_int(line, "\"max_tokens\"", 256));
+                const long raw_cap = read_int(line, "\"max_tokens\"", 256);
+                const int cap = (int) std::clamp<long>(raw_cap, 0, CTX);
                 const long d0 = E.n_drafted, a0 = E.n_accepted;
                 const int h0 = E.n_prefix_hits;
                 const double a = now();
@@ -2458,7 +2470,7 @@ int main(int argc, char ** argv) {
             while (std::getline(in, line)) {
                 if (line.empty()) continue;
                 prompts.push_back(read_prompt(line));
-                caps.push_back(std::max(0, (int) read_int(line, "\"max_tokens\"", 256)));
+                caps.push_back((int) std::clamp<long>(read_int(line, "\"max_tokens\"", 256), 0, CTX));
             }
             if (mode == "logits") {
                 // logit probe: after a llama.cpp prefill of each prompt, the same 8 rows (first generated token +

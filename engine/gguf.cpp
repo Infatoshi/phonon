@@ -106,7 +106,7 @@ bool GGUF::open(const char * path, std::string * err) {
             GGUFTensor t;
             t.name = c.str();
             const uint32_t nd = c.get<uint32_t>();
-            if (nd > 8) throw std::runtime_error("gguf: too many dimensions");
+            if (nd == 0 || nd > 8) throw std::runtime_error("gguf: invalid tensor rank");
             uint64_t n_el = 1;
             for (uint32_t d = 0; d < nd; ++d) {
                 const uint64_t dim = c.get<uint64_t>();
