@@ -1039,22 +1039,28 @@ struct NativeDrafter {
         t_gpu += std::max(0.0, cb_gpu_s(cb));
     }
 
-    // the target's last NB=8 step rows (their layer inputs are in the megakernel arena) at positions pos0..pos0 + 7:
-    // encoded into cb (the verify step's own command buffer: no extra round trip). Rejected rows' positions are
-    // rewritten by the next draft block before anything reads them.
-    void encode_inject_target(id<MTLCommandBuffer> cb, int pos0) {
-        const Arena & a = T->variant(8).ar;
-        uint32_t offs[NFEAT];
-        for (int k = 0; k < NFEAT; ++k) offs[k] = a.hin[layers[k]];
+    // the target's last NB=8 or NB=16 step rows (their layer inputs are in the megakernel arena) at positions
+    // pos0..pos0 + nb - 1: encoded into cb (the verify step's own command buffer: no extra round trip). Rejected
+    // rows' positions are rewritten by the next draft block or verify step before anything reads them.
+    void encode_inject_target(id<MTLCommandBuffer> cb, int pos0, int nb = 8) {
+        const Arena & a = T->variant(nb).ar;
+        uint32_t offs0[NFEAT];
+        for (int k = 0; k < NFEAT; ++k) offs0[k] = a.hin[layers[k]];
         begin(cb);
-        feat_from(T->abuf, offs, H, 8, 0);
+        feat_from(T->abuf, offs0, H, 8, 0);
         encode_inject((uint32_t) pos0, false);
+        if (nb == 16) {
+            uint32_t offs1[NFEAT];
+            for (int k = 0; k < NFEAT; ++k) offs1[k] = a.hin[layers[k]] + 8 * H;
+            feat_from(T->abuf, offs1, H, 8, 1);
+            encode_inject((uint32_t) (pos0 + 8), false);
+        }
         [enc endEncoding];
         enc = nil;
     }
-    void inject_target(int pos0) {
+    void inject_target(int pos0, int nb = 8) {
         id<MTLCommandBuffer> cb = [T->queue commandBufferWithUnretainedReferences];
-        encode_inject_target(cb, pos0);
+        encode_inject_target(cb, pos0, nb);
         [cb commit];
         while (cb.status < MTLCommandBufferStatusCompleted) {}
         t_gpu += std::max(0.0, cb_gpu_s(cb));
@@ -1349,6 +1355,17 @@ struct Engine {
     void ensure_active() {
         T.set_volatile(false);
         if (ND && ND->set_volatile(false)) dft_has_prefix = false;
+    }
+    void prewarm() {
+        ensure_active();
+        if (ND && !prefix.empty() && !dft_has_prefix && !prefix_feat.empty()) {
+            ND->inject_rows(prefix_feat, (int) prefix.size(), 0);
+            dft_has_prefix = true;
+        }
+        if (s_id == 0) {
+            int tok = !prefix.empty() ? prefix[0] : 0;
+            T.step(&tok, 1, 1, 0, false, false);
+        }
     }
     void trim_idle() {
         s_id = 0;
@@ -1646,6 +1663,94 @@ struct Engine {
         return out;
     }
 
+    // Cached chat-template token markers for locating the user-turn transcript inside `prompt`.
+    std::vector<int> user_open_toks, user_close_toks;
+    bool user_markers_ready = false;
+    long n_lookup_steps = 0, n_lookup_drafted = 0, n_lookup_accepted = 0;
+
+    void ensure_user_markers() {
+        if (user_markers_ready) return;
+        user_open_toks = tokenize("<|im_start|>user\n", false);
+        user_close_toks = tokenize("<|im_end|>", false);
+        user_markers_ready = true;
+    }
+
+    // Locate the last `<|im_start|>user\n ... <|im_end|>` token span in `prompt`.
+    bool extract_user_span(const std::vector<int> & prompt, int & u_start, int & u_end) {
+        ensure_user_markers();
+        if (user_open_toks.empty() || user_close_toks.empty()) return false;
+        const int pn = (int) prompt.size();
+        const int on = (int) user_open_toks.size();
+        const int cn = (int) user_close_toks.size();
+        if (pn < on + cn + 1) return false;
+        int found_open = -1;
+        for (int i = pn - on - cn; i >= 0; --i) {
+            if (std::equal(user_open_toks.begin(), user_open_toks.end(), prompt.begin() + i)) {
+                found_open = i;
+                break;
+            }
+        }
+        if (found_open < 0) return false;
+        const int start = found_open + on;
+        int found_close = -1;
+        for (int i = start; i + cn <= pn; ++i) {
+            if (std::equal(user_close_toks.begin(), user_close_toks.end(), prompt.begin() + i)) {
+                found_close = i;
+                break;
+            }
+        }
+        if (found_close <= start) return false;
+        u_start = start;
+        u_end = found_close;
+        return true;
+    }
+
+    // Zero-cost prompt-lookup drafter over the user-turn transcript tokens.
+    // Proposes up to `max_draft` (<= 15) continuation tokens whenever the recent emitted
+    // tokens match a position in the user turn (3-gram -> 2-gram, or 1-gram on the opening
+    // token near the start of the user turn).
+    bool lookup_propose(const std::vector<int> & prompt, int u_start, int u_end,
+                        const std::vector<int> & out, int max_draft, int min_ngram, int & cursor,
+                        std::vector<int> & draft) const {
+        draft.clear();
+        const int ulen = u_end - u_start;
+        if (ulen < 2 || out.empty() || max_draft <= 0) return false;
+
+        auto try_ngram = [&](int n, int max_start_pos) -> bool {
+            if ((int) out.size() < n || ulen <= n) return false;
+            const int lim = std::min(ulen - n - 1, max_start_pos);
+            if (lim < 0) return false;
+            const int tail0 = (int) out.size() - n;
+            auto match_at = [&](int rel) -> bool {
+                for (int j = 0; j < n; ++j) {
+                    if (prompt[u_start + rel + j] != out[tail0 + j]) return false;
+                }
+                return true;
+            };
+            int hit = -1;
+            const int start_min = std::max(0, std::min(cursor - 4, lim));
+            for (int rel = start_min; rel <= lim; ++rel) {
+                if (match_at(rel)) { hit = rel + n; break; }
+            }
+            if (hit < 0 && start_min > 0) {
+                for (int rel = 0; rel < start_min; ++rel) {
+                    if (match_at(rel)) { hit = rel + n; break; }
+                }
+            }
+            if (hit < 0 || hit >= ulen) return false;
+            const int take = std::min(max_draft, ulen - hit);
+            if (take <= 0) return false;
+            draft.assign(prompt.begin() + u_start + hit, prompt.begin() + u_start + hit + take);
+            cursor = hit;
+            return true;
+        };
+
+        if (out.size() >= 3 && try_ngram(3, ulen - 4)) return true;
+        if (min_ngram <= 2 && out.size() >= 2 && try_ngram(2, ulen - 3)) return true;
+        if (min_ngram <= 1 && out.size() == 1) return try_ngram(1, 3);
+        return false;
+    }
+
     std::vector<int> generate(const std::vector<int> & prompt, int max_new) {
         std::vector<int> out;
         if (max_new <= 0) return out;
@@ -1657,10 +1762,39 @@ struct Engine {
         int last = prefill(prompt);
         int pos = (int) prompt.size();
         out.push_back(last);
-        std::vector<int> draft, rows(8);
+        int u_start = 0, u_end = 0;
+        const bool has_drafter = (D != nullptr || ND != nullptr);
+        const bool use_lookup = !getenv("PE_NO_LOOKUP") && extract_user_span(prompt, u_start, u_end);
+        int lookup_cursor = 0;
+        int lookup_cooldown = 0;
+        std::vector<int> draft, rows(16);
         std::vector<float> feat;
         while (!llama_vocab_is_eog(vocab, last) && (int) out.size() < max_new && pos + 9 <= CTX) {
-            if (!D && !ND) {
+            bool from_lookup = false;
+            draft.clear();
+            if (use_lookup && lookup_cooldown == 0) {
+                const int remain = max_new - (int) out.size();
+                const int max_draft = std::min(remain, (pos + 16 <= CTX) ? 15 : 7);
+                // With a neural drafter loaded, require a high-confidence 3-gram anchor so
+                // DFlash2 handles edits/punctuation while zero-cost lookup accelerates verbatim
+                // copy spans (saving both drafter GPU time and CPU selector walk).
+                // Without a drafter, allow 2-gram / opening 1-gram matching aggressively.
+                const int min_ngram = has_drafter ? 3 : 1;
+                if (lookup_propose(prompt, u_start, u_end, out, max_draft, min_ngram, lookup_cursor, draft)) {
+                    const int min_len = has_drafter ? 5 : 1;
+                    if ((int) draft.size() >= min_len) {
+                        // Avoid paying NB=16 overhead for 8-9 token drafts when NB=8 suffices.
+                        if ((int) draft.size() > 7 && (int) draft.size() < 11) {
+                            draft.resize(7);
+                        }
+                        from_lookup = true;
+                    } else {
+                        draft.clear();
+                    }
+                }
+            }
+            if (lookup_cooldown > 0) --lookup_cooldown;
+            if (!from_lookup && !has_drafter) {
                 const double t0 = now();
                 if (!T.step(&last, 1, 1, pos)) { pos = CTX; break; }
                 last = T.pick(1, 0);
@@ -1670,17 +1804,19 @@ struct Engine {
                 continue;
             }
             double t0 = now();
-            if (ND) ND->draft(last, pos, draft);
-            else    D->draft(last, pos, draft);
-            t_draft += now() - t0;
+            if (!from_lookup) {
+                if (ND) ND->draft(last, pos, draft);
+                else    D->draft(last, pos, draft);
+                t_draft += now() - t0;
+            }
             t0 = now();
             const int k = 1 + (int) draft.size();
             rows[0] = last;
             for (int i = 0; i < (int) draft.size(); ++i) rows[1 + i] = draft[i];
-            const int nb = k == 1 && !ND ? 1 : 8;
+            const int nb = (k > 8) ? 16 : ((k == 1 && !ND) ? 1 : 8);
             bool step_ok = false;
             if (ND && !getenv("PE_SEPARATE_INJECT")) {  // verify + the drafter's injection of its rows: one command buffer
-                step_ok = T.step(rows.data(), nb, k, pos, true, true, [&](id<MTLCommandBuffer> cb) { ND->encode_inject_target(cb, pos); });
+                step_ok = T.step(rows.data(), nb, k, pos, true, true, [&](id<MTLCommandBuffer> cb) { ND->encode_inject_target(cb, pos, nb); });
             } else {
                 step_ok = T.step(rows.data(), nb, k, pos);
             }
@@ -1695,11 +1831,18 @@ struct Engine {
             ++n_steps;
             n_drafted += (long) draft.size();
             n_accepted += na;
+            if (from_lookup) {
+                ++n_lookup_steps;
+                n_lookup_drafted += (long) draft.size();
+                n_lookup_accepted += na;
+                lookup_cursor += na;
+                if (has_drafter && na < 3) lookup_cooldown = 1;
+            }
             // committed rows 0..na (last, draft[0..na-1]) feed the drafter
             t0 = now();
             if (ND) {
-                if (getenv("PE_SEPARATE_INJECT")) ND->inject_target(pos);
-            } else {
+                if (getenv("PE_SEPARATE_INJECT")) ND->inject_target(pos, nb);
+            } else if (D) {
                 const size_t n_enc = D->layers.size() * H;
                 feat.resize((size_t) (na + 1) * n_enc);
                 for (int b = 0; b <= na; ++b) features(nb, b, feat.data() + (size_t) b * n_enc);
@@ -2475,6 +2618,7 @@ int main(int argc, char ** argv) {
                         char buf[256];
                         if (op == "cancel") { E.s_cancel = false; reply("{\"ok\": true}"); continue; }
                         if (op == "trim") { { std::lock_guard<std::mutex> g(mu); active_sid = 0; } E.trim_idle(); reply("{\"ok\": true}"); continue; }
+                        if (op == "prewarm") { E.prewarm(); reply("{\"ok\": true}"); continue; }
                         if (op == "tokenize") {  // helpers for callers and tests: {"text": str} -> ids, {"ids": [..]} -> text
                             const bool add_sp = read_int(line, "\"add_special\"", 1) != 0;
                             reply("{\"ok\": true, \"ids\": " + ints_json(E.tokenize(read_str(line, "\"text\""), add_sp)) + "}");

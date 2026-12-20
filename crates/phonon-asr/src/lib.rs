@@ -162,6 +162,29 @@ impl StderrTail {
     }
 }
 
+/// Optional acoustic telemetry emitted on local ASR `result` messages (`asr_server.py`)
+/// and forwarded into the correction sidecar's `context`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AsrTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_tokens: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_alternatives: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_pauses: Option<serde_json::Value>,
+}
+
+impl AsrTelemetry {
+    pub fn is_empty(&self) -> bool {
+        self.asr_tokens.is_none()
+            && self.asr_score.is_none()
+            && self.asr_alternatives.is_none()
+            && self.asr_pauses.is_none()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SidecarMsg {
     #[serde(rename = "type")]
@@ -175,6 +198,14 @@ struct SidecarMsg {
     #[serde(default)]
     partial: bool,
     index: Option<usize>,
+    #[serde(default)]
+    asr_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    asr_score: Option<f64>,
+    #[serde(default)]
+    asr_alternatives: Option<serde_json::Value>,
+    #[serde(default)]
+    asr_pauses: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +223,7 @@ pub enum AsrEvent {
         text: String,
         seconds: f64,
         partial: bool,
+        telemetry: Option<AsrTelemetry>,
     },
     /// A speech segment closed by a pause during a segment stream, transcribed on its own.
     Segment {
@@ -272,12 +304,21 @@ impl AsrSidecar {
                             load_ms: started.elapsed().as_secs_f64() * 1000.0,
                         }
                     }
-                    "result" => AsrEvent::Result {
-                        id: msg.id,
-                        text: msg.text.unwrap_or_default(),
-                        seconds: msg.seconds.unwrap_or(0.0),
-                        partial: msg.partial,
-                    },
+                    "result" => {
+                        let t = AsrTelemetry {
+                            asr_tokens: msg.asr_tokens,
+                            asr_score: msg.asr_score,
+                            asr_alternatives: msg.asr_alternatives,
+                            asr_pauses: msg.asr_pauses,
+                        };
+                        AsrEvent::Result {
+                            id: msg.id,
+                            text: msg.text.unwrap_or_default(),
+                            seconds: msg.seconds.unwrap_or(0.0),
+                            partial: msg.partial,
+                            telemetry: (!t.is_empty()).then_some(t),
+                        }
+                    }
                     "span" => AsrEvent::Span {
                         id: msg.id,
                         body: serde_json::from_str(&line).unwrap_or_default(),
@@ -419,6 +460,11 @@ impl AsrSidecar {
     /// Release idle caches in the ASR sidecar and Metal helper without unloading weights.
     pub fn trim(&mut self) -> Result<()> {
         self.send(trim_command())
+    }
+
+    /// Wake idle Metal ASR buffers on key-down while the user starts speaking.
+    pub fn prewarm(&mut self) -> Result<()> {
+        self.send(json!({"cmd": "prewarm"}))
     }
 
     pub fn send_shutdown(&mut self) {

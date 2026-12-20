@@ -274,7 +274,11 @@ def test_candidate_skips():
     assert find(["PyTorch"], [E("PyTorch")]) == []  # already the term
     for w in ("PyTorches", "PyTorchs", "PyTorched", "PyTorching", "PyTorch's"):
         assert find([w], [E("PyTorch")]) == [], w  # inflections
-    assert find(["kooda"], [E("CUDA")]) == []  # a short term without spoken forms
+    # Short 3-4 char non-English technical acronyms (CUDA) enter rescoring for OOV phonetic matches,
+    # while ordinary English words never trigger short-term candidates.
+    assert [x.text for x in find(["kooda"], [E("CUDA")])] == ["CUDA"]
+    assert find(["could", "code", "good"], [E("CUDA")]) == []
+    assert find(["for"], [E("FOR"), E("For"), E("ARB")]) == []
     assert [x.text for x in find(["coo", "da"], [E("CUDA", ("cooda",))])] == ["CUDA"]
     assert find(["see", "fluid.audio"], [E("FluidAudio")]) == []  # URL-ish
     assert find(["fluid", "audio/x"], [E("FluidAudio")]) == []

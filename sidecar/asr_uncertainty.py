@@ -76,6 +76,13 @@ _CORE_ENGLISH_WORDS: frozenset[str] = frozenset(
         "which", "while", "who", "whole", "whom", "whose", "why", "will", "with", "within",
         "without", "work", "would", "yeah", "year", "years", "yes", "yet", "you", "your",
         "yours", "five", "seven", "eight", "nine", "zero",
+        # Ubiquitous consumer/tech words absent from standard word lists that must never be
+        # flagged as OOV or overwritten by phonetically similar dictionary terms (e.g. iPhone -> Phonon).
+        "iphone", "ipad", "ipod", "imac", "macbook", "airpods", "macos", "ios", "youtube",
+        "github", "gmail", "google", "apple", "brita", "wifi", "bluetooth", "emoji", "podcast",
+        "slack", "zoom", "figma", "notion", "stripe", "docker", "linux", "ubuntu", "xcode",
+        "chrome", "safari", "firefox", "spotify", "netflix", "uber", "reddit", "discord",
+        "whatsapp", "instagram", "linkedin", "tiktok",
     }
 )
 
@@ -616,7 +623,7 @@ def phonetic_similarity(span: str, candidate: str) -> PhoneticScore:
 
 @dataclass(frozen=True)
 class TokenScore:
-    """Per-token ASR acoustic metadata from MLX, Metal `pa`, or NeMo TDT decoding."""
+    """Per-token or per-word ASR acoustic metadata from MLX, Metal `pa`, or NeMo TDT decoding."""
 
     text: str
     confidence: float | None = None
@@ -625,6 +632,8 @@ class TokenScore:
     start_s: float | None = None
     duration_s: float | None = None
     token_id: int | None = None
+    alt: str | None = None
+    pause_before_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -651,6 +660,8 @@ class WordUncertainty:
     blank_margin: float | None = None
     uncertainty: float = 0.0
     reasons: tuple[str, ...] = ()
+    alt: str | None = None
+    pause_before_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -684,9 +695,12 @@ def tokens_from_mlx_result(result: Any) -> list[TokenScore]:
         conf = getattr(tok, "confidence", None)
         lp = getattr(tok, "log_prob", None)
         bm = getattr(tok, "blank_margin", None)
+        if bm is None:
+            bm = getattr(tok, "margin", None)
         start = getattr(tok, "start", None)
         dur = getattr(tok, "duration", None)
         tid = getattr(tok, "id", None)
+        alt = getattr(tok, "alt", None)
         out.append(
             TokenScore(
                 text=txt,
@@ -696,6 +710,7 @@ def tokens_from_mlx_result(result: Any) -> list[TokenScore]:
                 start_s=float(start) if start is not None else None,
                 duration_s=float(dur) if dur is not None else None,
                 token_id=int(tid) if tid is not None else None,
+                alt=str(alt) if isinstance(alt, str) and alt.strip() else None,
             )
         )
     return out
@@ -708,7 +723,7 @@ def tokens_from_pa_rows(
     time_ratio: float = 0.08,
     durations: Sequence[int] = (0, 1, 2, 3, 4),
 ) -> list[TokenScore]:
-    """Extract TokenScore list from Metal Parakeet (`pa_client.py`) decode rows (tok, dur, frame, conf)."""
+    """Extract TokenScore list from Metal Parakeet (`pa_client.py`) v1 (4-tuple) or v2 (6-tuple) decode rows."""
     out: list[TokenScore] = []
     n_voc = len(vocabulary)
     for row in rows:
@@ -720,13 +735,21 @@ def tokens_from_pa_rows(
             continue
         txt = piece.replace("\u2581", " ")
         dur_frames = durations[didx] if 0 <= didx < len(durations) else 1
+        mg = float(row[4]) if len(row) > 4 and row[4] is not None and math.isfinite(float(row[4])) else None
+        alt_txt = None
+        if len(row) > 5 and row[5] is not None and (mg is None or mg < 2.2):
+            r2 = int(row[5])
+            if 0 <= r2 < n_voc and vocabulary[r2] != "<unk>":
+                alt_txt = vocabulary[r2].replace("\u2581", " ")
         out.append(
             TokenScore(
                 text=txt,
                 confidence=conf if math.isfinite(conf) else None,
+                blank_margin=mg,
                 start_s=round(frame * time_ratio, 4),
                 duration_s=round(dur_frames * time_ratio, 4),
                 token_id=tid,
+                alt=alt_txt,
             )
         )
     return out
@@ -784,21 +807,47 @@ def _opt_float_field(item: Mapping[str, Any], key: str) -> float | None:
 
 
 def tokens_from_dicts(items: Sequence[Mapping[str, Any]]) -> list[TokenScore]:
-    """Parse generic JSON/dict token score records into TokenScore objects."""
+    """Parse both legacy subword dicts (`text`, `confidence`, `blank_margin`) and word-level
+    ASR telemetry dicts (`word`, `start_s`, `end_s`, `pause_before_ms`, `conf`, `margin`, `alt`)."""
     out: list[TokenScore] = []
-    for item in items:
-        txt = str(item.get("text") or "")
-        if not txt:
+    for idx, item in enumerate(items):
+        if not isinstance(item, Mapping):
             continue
+        raw_text = item.get("text")
+        if raw_text is not None and str(raw_text):
+            txt = str(raw_text)
+        else:
+            word = str(item.get("word") or "").strip()
+            if not word:
+                continue
+            txt = (" " + word) if idx > 0 else word
+        conf = _opt_float_field(item, "confidence")
+        if conf is None:
+            conf = _opt_float_field(item, "conf")
+        bm = _opt_float_field(item, "blank_margin")
+        if bm is None:
+            bm = _opt_float_field(item, "margin")
+        start_s = _opt_float_field(item, "start_s")
+        dur_s = _opt_float_field(item, "duration_s")
+        if dur_s is None and start_s is not None:
+            end_s = _opt_float_field(item, "end_s")
+            if end_s is not None:
+                dur_s = max(0.0, end_s - start_s)
+        alt_raw = item.get("alt")
+        alt = str(alt_raw).strip() if isinstance(alt_raw, str) and alt_raw.strip() else None
+        pause_raw = item.get("pause_before_ms")
+        pause_ms = int(pause_raw) if isinstance(pause_raw, (int, float)) and not isinstance(pause_raw, bool) else None
         out.append(
             TokenScore(
                 text=txt,
-                confidence=_opt_float_field(item, "confidence"),
+                confidence=conf,
                 log_prob=_opt_float_field(item, "log_prob"),
-                blank_margin=_opt_float_field(item, "blank_margin"),
-                start_s=_opt_float_field(item, "start_s"),
-                duration_s=_opt_float_field(item, "duration_s"),
+                blank_margin=bm,
+                start_s=start_s,
+                duration_s=dur_s,
                 token_id=int(item["token_id"]) if item.get("token_id") is not None else None,
+                alt=alt,
+                pause_before_ms=pause_ms,
             )
         )
     return out
@@ -808,9 +857,11 @@ def _align_token_scores_to_words(
     n_words: int,
     words_raw: Sequence[str],
     tokens: Sequence[TokenScore] | None,
-) -> list[tuple[float | None, float | None, float | None]]:
-    """Group BPE/word TokenScore items onto whitespace words -> (min_conf, min_lp, min_margin)."""
-    empty: list[tuple[float | None, float | None, float | None]] = [(None, None, None)] * n_words
+) -> list[tuple[float | None, float | None, float | None, str | None, int]]:
+    """Group BPE/word TokenScore items onto whitespace words -> (min_conf, min_lp, min_margin, alt, pause_ms)."""
+    empty: list[tuple[float | None, float | None, float | None, str | None, int]] = [
+        (None, None, None, None, 0)
+    ] * n_words
     if not tokens or n_words == 0:
         return empty
 
@@ -829,14 +880,18 @@ def _align_token_scores_to_words(
     if not grouped:
         return empty
 
-    def _agg(group: Sequence[TokenScore]) -> tuple[float | None, float | None, float | None]:
+    def _agg(group: Sequence[TokenScore]) -> tuple[float | None, float | None, float | None, str | None, int]:
         cs = [t.confidence for t in group if t.confidence is not None]
         lps = [t.log_prob for t in group if t.log_prob is not None]
         bms = [t.blank_margin for t in group if t.blank_margin is not None]
+        alts = [t.alt for t in group if t.alt]
+        pause_ms = int(group[0].pause_before_ms or 0)
         return (
             min(cs) if cs else None,
             min(lps) if lps else None,
             min(bms) if bms else None,
+            alts[0] if alts else None,
+            pause_ms,
         )
 
     if len(grouped) == n_words:
@@ -943,6 +998,8 @@ def extract_asr_uncertainty(
                 "ac_conf": aligned_ac[idx][0],
                 "ac_lp": aligned_ac[idx][1],
                 "ac_bm": aligned_ac[idx][2],
+                "ac_alt": aligned_ac[idx][3],
+                "pause_ms": aligned_ac[idx][4],
             }
         )
         prev_sent_end = sent_end
@@ -1067,6 +1124,8 @@ def extract_asr_uncertainty(
                 blank_margin=bm,
                 uncertainty=round(score, 4),
                 reasons=tuple(reasons),
+                alt=p["ac_alt"],
+                pause_before_ms=p["pause_ms"],
             )
         )
 
@@ -1435,7 +1494,13 @@ def _match_single_candidate(
                 else:
                     # Multi-token or internal-separator-folded match (e.g. "short staffed" -> "short-staffed",
                     # "calculate prorated amount" -> "calculateProratedAmount", "MECFS" -> "ME/CFS").
-                    # Never fold a single ordinary English word into trailing-symbol garbage (e.g. "language.+").
+                    # Anti-snap guard: a multi-word span of pure stopwords ("I like") must NOT deterministically
+                    # fold into a separator-free ALL-CAPS term ("ILIKE"); demote to hint so LFM3 uses context.
+                    all_stop_fold = (
+                        span_len > 1
+                        and all(ec.lower() in _PHONETIC_STOPWORDS for ec in eff_cores)
+                        and not any(ch in c_text for ch in "-_./:")
+                    )
                     valid_single_fold = (
                         span_len == 1
                         and (
@@ -1443,9 +1508,44 @@ def _match_single_candidate(
                             or (any(ch.isupper() for ch in c_text[1:]) and any(ch.islower() for ch in c_text))
                         )
                     )
-                    if span_len > 1 or valid_single_fold:
+                    if all_stop_fold:
+                        hits.append((4, 0.90, i, j, "hint_alnum_fold", c_text + poss_suf))
+                    elif span_len > 1 or valid_single_fold:
                         hits.append((10, 0.99, i, j, "strong_alnum_fold", c_text + poss_suf))
                 continue
+
+            # Spoken symbol & dotted-filename folding (e.g. "dot zshrc" -> ".zshrc", "cargo dot toml" -> "Cargo.toml",
+            # "dash dash no cache" -> "--no-cache", "c plus plus" -> "C++", "node colon 20 alpine" -> "node:20-alpine").
+            if span_len >= 2 and any(ch in c_text for ch in "+#.-:"):
+                sym_parts = [ec.lower() for ec in eff_cores]
+                if c_text.startswith(".") and sym_parts[0] == "dot":
+                    rest_sym = "".join(sym_parts[1:])
+                    if rest_sym == c_al or (c_text.lower() == ".py" and rest_sym == "pie"):
+                        hits.append((10, 0.99, i, j, "strong_spoken_symbol", c_text + poss_suf))
+                        continue
+                elif "." in c_text and "dot" in sym_parts[1:-1]:
+                    dot_idx = sym_parts.index("dot")
+                    left_s = _alnum_lower("".join(sym_parts[:dot_idx]))
+                    right_s = _alnum_lower("".join(sym_parts[dot_idx + 1 :]))
+                    c_left, c_right = (_alnum_lower(p) for p in c_text.split(".", 1))
+                    if left_s == c_left and (right_s == c_right or (c_right == "py" and right_s == "pie")):
+                        hits.append((10, 0.99, i, j, "strong_spoken_symbol", c_text + poss_suf))
+                        continue
+                elif c_text.startswith("--") and (
+                    sym_parts[:2] == ["dash", "dash"] or sym_parts[:2] == ["double", "dash"]
+                ):
+                    if _alnum_lower("".join(sym_parts[2:])) == c_al:
+                        hits.append((10, 0.99, i, j, "strong_spoken_symbol", c_text + poss_suf))
+                        continue
+                elif ":" in c_text and "colon" in sym_parts[1:-1]:
+                    col_idx = sym_parts.index("colon")
+                    norm_after = [
+                        _ORDINAL_WORDS.get(w, _NUMBER_WORDS.get(w, w))
+                        for w in sym_parts[col_idx + 1 :]
+                    ]
+                    if _alnum_lower("".join(sym_parts[:col_idx]) + "".join(norm_after)) == c_al:
+                        hits.append((10, 0.99, i, j, "strong_spoken_symbol", c_text + poss_suf))
+                        continue
 
             # Number-word normalized alnum fold (e.g. "twenty Alpine" -> "20-alpine", "G P T one" -> "GPT-1").
             if c_digits and span_len >= 1 and from_vocab:
@@ -1507,23 +1607,34 @@ def _match_single_candidate(
                 for ec in eff_cores
             )
             span_ac_uncertain = any(
-                w.acoustic_confidence is not None and w.acoustic_confidence < 0.72
+                (w.acoustic_confidence is not None and w.acoustic_confidence < 0.72)
+                or (w.blank_margin is not None and w.blank_margin < 1.5)
                 for w in span_words
             )
-            span_mid_cap = (
+            span_mid_cap_single = (
                 span_len == 1
                 and bool(eff_cores[0])
                 and eff_cores[0][0].isupper()
                 and not span_words[0].sent_initial
             )
+            # 2-word mid-sentence capitalized name split (e.g. "Oh Coffer" -> hint "Okafor", "Ro Jay" -> "row J")
+            span_mid_cap_pair = (
+                span_len == 2
+                and not span_words[0].sent_initial
+                and all(bool(ec) and ec[0].isupper() for ec in eff_cores)
+            )
+            span_mid_cap = span_mid_cap_single or span_mid_cap_pair
             span_all_caps = span_len == 1 and len(eff_cores[0]) >= 3 and eff_cores[0].isupper()
-            # Mild relaxation ONLY for hint tier when Parakeet itself reports low acoustic confidence.
+            span_single_known_eng = span_len == 1 and is_known_english_word(eff_cores[0], lexicon)
+            # Mild relaxation ONLY for hint tier when Parakeet itself reports low acoustic confidence/margin.
             ac_relax = 0.04 if span_ac_uncertain else 0.0
 
             # Tier 1 (STRONG): OOV or ALL-CAPS phonetic match (e.g. O'Coffer->Okafor, Fischner->Fisher,
-            # Vyte->Vite, Halvorson->Halverson, Kenyarwanda->Kinyarwanda, Schogren->Sjogren, MUCFS->ME/CFS, Yong->Young).
+            # Vyte->Vite, Halvorson->Halverson, Kenyarwanda->Kinyarwanda, Schogren->Sjogren, MUCFS->ME/CFS,
+            # Yong->Young, Rojay->row J). Never deterministically overwrite a valid single known English word.
             if (
                 (span_oov or span_all_caps)
+                and not span_single_known_eng
                 and ps.score >= 0.78
                 and ps.phonetic_sim >= 0.78
                 and ps.skeleton_sim >= 0.75
@@ -1532,22 +1643,24 @@ def _match_single_candidate(
                 hits.append((9, ps.score, i, j, "strong_phonetic_oov", c_text + poss_suf))
                 continue
 
-            # Tier 1 (STRONG): Mid-sentence capitalized proper name -> near-identical proper-noun vocab homophone
-            # (e.g. Thomas->Tomas, Alexander->Aleksander, Pung->Poong, Pria->Priya).
+            # Tier 1 (STRONG): Mid-sentence capitalized proper name -> exact phonetic homophone in vocab
+            # (e.g. Thomas->Tomas, Alexander->Aleksander, Pung->Poong, Pria->Priya, Cristopher->Kristopher).
+            # Phrase-level anti-snap guard: strict >= 0.97 phonetic_sim rejects near-miss common English
+            # words like "Brita Elite" -> "Brita Elliot" (psim 0.91), keeping them as hints for LFM3!
             if (
                 from_vocab
-                and span_mid_cap
+                and span_mid_cap_single
                 and c_text[0].isupper()
                 and " " not in c_text
-                and ps.score >= 0.94
-                and ps.phonetic_sim >= 0.90
-                and ps.skeleton_sim >= 0.90
+                and ps.score >= 0.96
+                and ps.phonetic_sim >= 0.97
+                and ps.skeleton_sim >= 0.95
             ):
                 hits.append((9, ps.score, i, j, "strong_phonetic_proper", c_text + poss_suf))
                 continue
 
             # Tier 2 (HINT): Plausible phonetic candidate surfaced to refiner Vocabulary for semantic adjudication
-            # (e.g. Austrian->Austin, Tricia->Trisha, shogun->Sjogren, Pindanic->Pydantic).
+            # (e.g. Austrian->Austin, Tricia->Trisha, shogun->Sjogren, Pindanic->Pydantic, Elite->Elliot, Oh Coffer->Okafor).
             if not from_vocab and not span_oov:
                 continue
 
@@ -1698,6 +1811,12 @@ _HONORIFIC_STANDALONE_RE = re.compile(
     r"\b(mister|missus|doctor)\s+([A-Z][A-Za-z'’-]{3,})\b",
     re.IGNORECASE,
 )
+_SPOKEN_CPP_RE = re.compile(r"\b([Cc])\s+plus\s+plus\b", re.IGNORECASE)
+_SPOKEN_GPP_RE = re.compile(r"\b([Gg])\s+plus\s+plus\b", re.IGNORECASE)
+_SPOKEN_CSHARP_RE = re.compile(
+    r"\b([Cc])\s+sharp\b(?!\s+(?:minor|major|note|notes|chord|chords|key|scale|flat)\b)",
+    re.IGNORECASE,
+)
 
 
 def _apply_acoustic_agnostic_cleanup(
@@ -1763,6 +1882,23 @@ def _apply_acoustic_agnostic_cleanup(
         return f"{abbr} {m.group(2)}"
 
     text = _HONORIFIC_STANDALONE_RE.sub(_repl_hon, text)
+
+    # Spoken programming-language symbols missing from Parakeet's SentencePiece vocab ("C plus plus" -> "C++").
+    def _repl_cpp(m: re.Match[str]) -> str:
+        edits.append(f"spoken_symbol:{m.group(0)}->C++")
+        return "C++"
+
+    def _repl_gpp(m: re.Match[str]) -> str:
+        edits.append(f"spoken_symbol:{m.group(0)}->g++")
+        return "g++"
+
+    def _repl_csharp(m: re.Match[str]) -> str:
+        edits.append(f"spoken_symbol:{m.group(0)}->C#")
+        return "C#"
+
+    text = _SPOKEN_CPP_RE.sub(_repl_cpp, text)
+    text = _SPOKEN_GPP_RE.sub(_repl_gpp, text)
+    text = _SPOKEN_CSHARP_RE.sub(_repl_csharp, text)
     return text, edits
 
 
@@ -1872,12 +2008,14 @@ class PreparedRefinerInput:
     uncertainty: UtteranceUncertainty
     alignments: tuple[SpanAlignment, ...]
     pre_edits: tuple[str, ...] = ()
+    acoustic_alternatives: tuple[dict[str, Any], ...] = ()
 
 
 # Strong match kinds safe to pre-resolve before the refiner so the LLM sees clean tokens.
 _PRE_RESOLVE_KINDS: frozenset[str] = frozenset(
     {
         "strong_alnum_fold",
+        "strong_spoken_symbol",
         "strong_num_fold",
         "strong_phonetic_oov",
         "strong_phonetic_proper",
@@ -1895,6 +2033,74 @@ _PRE_RESOLVE_KINDS: frozenset[str] = frozenset(
 )
 
 
+def format_acoustic_alternatives(prepared: PreparedRefinerInput, max_items: int = 6) -> str:
+    """Render compact `Acoustic alternatives:` payload matching canonical '"span" (~"alt")' format."""
+    parts: list[str] = []
+    for entry in (prepared.acoustic_alternatives or ())[:max_items]:
+        span = str(entry.get("span") or entry.get("heard") or "").strip()
+        alt = str(entry.get("alt") or "").strip()
+        if not span or not alt or span.lower() == alt.lower():
+            continue
+        parts.append(f'"{span}" (~"{alt}")')
+    return ", ".join(parts)
+
+
+def _normalize_alternatives(
+    alternatives: Sequence[Mapping[str, Any]] | None,
+    unc: UtteranceUncertainty,
+    *,
+    max_items: int = 12,
+) -> tuple[dict[str, Any], ...]:
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in alternatives or ():
+        if not isinstance(item, Mapping):
+            continue
+        span = str(item.get("span") or item.get("heard") or "").strip()
+        alt = str(item.get("alt") or "").strip()
+        if not span or not alt or span == alt:
+            continue
+        key = (span.lower(), alt.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        mg = _opt_float_field(item, "margin")
+        if mg is None:
+            mg = _opt_float_field(item, "delta_logp")
+        out.append(
+            {
+                "span": span,
+                "alt": alt,
+                "margin": round(mg, 2) if mg is not None else None,
+                "conf": _opt_float_field(item, "conf"),
+                "source": str(item.get("source") or "rescore"),
+            }
+        )
+        if len(out) >= max_items:
+            return tuple(out)
+    for w in unc.words:
+        if not w.alt or w.alt == w.core or w.alt == w.raw:
+            continue
+        if w.blank_margin is not None and w.blank_margin >= 2.2:
+            continue
+        key = (w.core.lower(), w.alt.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "span": w.core or w.raw,
+                "alt": w.alt,
+                "margin": round(w.blank_margin, 2) if w.blank_margin is not None else None,
+                "conf": round(w.acoustic_confidence, 4) if w.acoustic_confidence is not None else None,
+                "source": "decode_runner_up",
+            }
+        )
+        if len(out) >= max_items:
+            break
+    return tuple(out)
+
+
 def prepare_refiner_inputs(
     raw_transcript: str,
     *,
@@ -1905,6 +2111,7 @@ def prepare_refiner_inputs(
     repo_files: Sequence[str] = (),
     tokens: Sequence[TokenScore] | None = None,
     utterance_score: float | None = None,
+    alternatives: Sequence[Mapping[str, Any]] | None = None,
     lexicon: frozenset[str] | None = None,
     pre_normalize_text: bool = True,
     pre_ground_strong: bool = True,
@@ -1926,6 +2133,7 @@ def prepare_refiner_inputs(
             uncertainty=empty_unc,
             alignments=(),
             pre_edits=(),
+            acoustic_alternatives=(),
         )
 
     lex = load_english_words() if lexicon is None else lexicon
@@ -1962,6 +2170,7 @@ def prepare_refiner_inputs(
         lexicon=lex,
     )
     alignments = align_phonetic_candidates(unc, candidates, lexicon=lex)
+    ac_alts = _normalize_alternatives(alternatives, unc)
 
     # Step 4: Optional high-precision pre-refiner grounding of unambiguous strong alignments.
     if pre_ground_strong and alignments:
@@ -1970,7 +2179,8 @@ def prepare_refiner_inputs(
             working_text, ground_edits = _apply_span_replacements(working_text, unc.words, strong_to_apply)
             pre_edits.extend(ground_edits)
 
-    # Step 5: Focused Vocabulary list (pruning zero-match distractors to avoid attention dilution).
+    # Step 5: Focused Vocabulary list (pruning zero-match distractors to avoid attention dilution),
+    # while always retaining any vocab/rescore candidate surfaced by close acoustic alternatives.
     if filter_vocab:
         ranked_als = sorted(
             alignments,
@@ -1991,6 +2201,21 @@ def prepare_refiner_inputs(
                 grounded_vocab_list.append(t)
                 if len(grounded_vocab_list) >= max_vocab:
                     break
+        orig_vocab_by_low = {v.lower(): v for v in orig_vocab}
+        for alt_item in ac_alts:
+            if len(grounded_vocab_list) >= max_vocab:
+                break
+            alt_text = str(alt_item.get("alt") or "").strip()
+            alt_low = alt_text.lower()
+            if not alt_text or alt_low in seen_v:
+                continue
+            src = str(alt_item.get("source") or "")
+            if alt_low in orig_vocab_by_low:
+                seen_v.add(alt_low)
+                grounded_vocab_list.append(orig_vocab_by_low[alt_low])
+            elif src.startswith("rescore_"):
+                seen_v.add(alt_low)
+                grounded_vocab_list.append(alt_text)
         grounded_vocab = tuple(grounded_vocab_list)
     else:
         # Unfiltered fallback: still promote matched terms to the front so small refiners see them first.
@@ -2017,6 +2242,7 @@ def prepare_refiner_inputs(
         uncertainty=unc,
         alignments=tuple(alignments),
         pre_edits=tuple(pre_edits),
+        acoustic_alternatives=ac_alts,
     )
 
 

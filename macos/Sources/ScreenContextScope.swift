@@ -97,8 +97,10 @@ struct ScreenContextCollection {
     private(set) var captures = 0
     private(set) var seenKeys = Set<String>()
     private(set) var lines = [String]()
+    private(set) var focusedWindowTitle: String?
     private var focusedLines = [String]()
     private var backgroundLines = [String]()
+    private var axFallbackLines = [String]()
     private var lineSet = Set<String>()
     private var characters = 0
     private var truncated = false
@@ -143,14 +145,50 @@ struct ScreenContextCollection {
         return added
     }
 
+    /// Record the focused window title so `activePromptText` includes `[Window: <title>]`.
+    mutating func setFocusedWindowTitle(_ title: String?) {
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            focusedWindowTitle = trimmed
+        }
+    }
+
+    /// Store Accessibility window text as a fallback when Screen Recording / OCR is unavailable.
+    mutating func setAXFallback(text: String, title: String? = nil) {
+        setFocusedWindowTitle(title)
+        var dedup = Set<String>()
+        var kept = [String]()
+        var chars = 0
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, dedup.insert(line).inserted else { continue }
+            guard chars + line.count + 1 <= Self.maxCharacters else { break }
+            kept.append(line)
+            chars += line.count + 1
+        }
+        axFallbackLines = kept
+    }
+
     /// Prompt-ready screen text capped at `maxWords` words. Focused-window lines
-    /// always precede background-window lines. Whenever a group's lines exceed
-    /// the remaining word budget, the bottom (most recent) lines/words are kept
-    /// rather than truncating from the top.
+    /// always precede background-window lines (or AX fallback when OCR is empty).
+    /// When a focused window title is known, `[Window: <title>]` is prepended.
+    /// Whenever a group's lines exceed the remaining word budget, the bottom
+    /// (most recent) lines/words are kept rather than truncating from the top.
     func activePromptText(maxWords: Int = defaultPromptMaxWords) -> String {
         guard maxWords > 0 else { return "" }
         var remaining = maxWords
         var selected = [String]()
+
+        let hasContent =
+            !focusedLines.isEmpty || !backgroundLines.isEmpty || !axFallbackLines.isEmpty
+        if let title = focusedWindowTitle, !title.isEmpty, hasContent || remaining > 0 {
+            let header = "[Window: \(title)]"
+            let headerWords = header.split(whereSeparator: \.isWhitespace).count
+            if headerWords <= remaining {
+                selected.append(header)
+                remaining -= headerWords
+            }
+        }
 
         if !focusedLines.isEmpty, remaining > 0 {
             let (kept, used) = Self.tailLines(focusedLines, maxWords: remaining)
@@ -159,6 +197,11 @@ struct ScreenContextCollection {
         }
         if !backgroundLines.isEmpty, remaining > 0 {
             let (kept, used) = Self.tailLines(backgroundLines, maxWords: remaining)
+            selected.append(contentsOf: kept)
+            remaining -= used
+        }
+        if focusedLines.isEmpty && backgroundLines.isEmpty && !axFallbackLines.isEmpty, remaining > 0 {
+            let (kept, used) = Self.tailLines(axFallbackLines, maxWords: remaining)
             selected.append(contentsOf: kept)
             remaining -= used
         }

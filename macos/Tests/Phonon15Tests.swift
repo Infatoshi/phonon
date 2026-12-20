@@ -98,15 +98,64 @@ final class ScreenVocabularyExtractorTests: XCTestCase {
     }
 
     func testCapsAtTwentyFourTerms() {
-        let text = (0..<40).map { "Term\($0)X" }.joined(separator: " ")
+        let text = (0..<80).map { "Term\($0)X" }.joined(separator: " ")
         let terms = extract("x " + text)
         XCTAssertEqual(terms.count, 24)
         XCTAssertEqual(terms.first, "Term0X")
-        XCTAssertEqual(ScreenVocabularyExtractor.defaultMaxTerms, 24)
+        XCTAssertEqual(ScreenVocabularyExtractor.defaultMaxTerms, 64)
+        let defaultTerms = ScreenVocabularyExtractor.extract(from: "x " + text)
+        XCTAssertEqual(defaultTerms.count, 64)
         // the most frequent term wins a slot even when it first appears last
-        let repeated = extract("x " + text + " Term39X Term39X")
-        XCTAssertEqual(repeated.first, "Term39X")
+        let repeated = extract("x " + text + " Term79X Term79X")
+        XCTAssertEqual(repeated.first, "Term79X")
         XCTAssertEqual(repeated.count, 24)
+    }
+
+    func testExtractsFilenamesFlagsVersionedModelsBigramsAndStructuredCodeEntities() {
+        let ocr = """
+        [cmux] Editing pa.metal, pe.mm, Cargo.toml, biome.json, lapis.rs, asr_uncertainty.py, and .zshrc
+        Running Qwen4-35B and LFM3-1.7B with GPT-4o and Canto-2 using --no-wait and --draft
+        Comparing Wispr Flow with Aqua Voice and Claude Code on Apple Silicon for Kernel Bench
+        Variables: streamRefineEnabled, SCREAMING_SNAKE_CASE, asr_terms_map
+        """
+        let structured = ScreenVocabularyExtractor.extractStructured(
+            from: ocr, windowTitle: "phonon - cmux")
+        for expectedFile in [
+            "pa.metal", "pe.mm", "Cargo.toml", "biome.json", "lapis.rs",
+            "asr_uncertainty.py", ".zshrc",
+        ] {
+            XCTAssertTrue(
+                structured.repoFiles.contains(expectedFile),
+                "missing repoFile \(expectedFile) in \(structured.repoFiles)")
+            XCTAssertTrue(
+                structured.terms.contains(expectedFile),
+                "missing file term \(expectedFile) in \(structured.terms)")
+        }
+        for expectedTerm in [
+            "Qwen4-35B", "LFM3-1.7B", "GPT-4o", "Canto-2", "--no-wait",
+            "Wispr Flow", "Aqua Voice", "Claude Code", "Apple Silicon", "Kernel Bench",
+            "streamRefineEnabled", "SCREAMING_SNAKE_CASE", "asr_terms_map",
+        ] {
+            XCTAssertTrue(
+                structured.terms.contains(expectedTerm),
+                "missing term \(expectedTerm) in \(structured.terms)")
+        }
+        XCTAssertTrue(structured.variableNames.contains("streamRefineEnabled"))
+        XCTAssertTrue(structured.variableNames.contains("SCREAMING_SNAKE_CASE"))
+        XCTAssertTrue(structured.variableNames.contains("asr_terms_map"))
+    }
+
+    func testBottomActiveRegionOutranksStaleTopChromeInLongTerminals() {
+        let staleChrome = (1...20).map { "TopChromeToken\($0) StaleScroll\($0)" }
+        let activePrompt = [
+            "BottomPrompt: debugging ParakeetTDT with MetalRefiner in cmux_pane",
+            "Checking BottomActiveSymbol now",
+        ]
+        let text = (staleChrome + activePrompt).joined(separator: "\n")
+        let terms = ScreenVocabularyExtractor.extract(from: text, maxTerms: 6)
+        XCTAssertTrue(terms.contains("ParakeetTDT"), "active bottom term must rank in top 6: \(terms)")
+        XCTAssertTrue(terms.contains("MetalRefiner"), "active bottom term must rank in top 6: \(terms)")
+        XCTAssertTrue(terms.contains("BottomActiveSymbol"), "active bottom term must rank in top 6: \(terms)")
     }
 
     func testEmptyAndZeroLimit() {

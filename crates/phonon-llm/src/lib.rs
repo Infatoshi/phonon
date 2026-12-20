@@ -749,6 +749,14 @@ impl PolishSidecar {
         Ok(())
     }
 
+    /// Prefill the streaming system prompt (mode + vocabulary + On screen + Before cursor)
+    /// into the refiner while the speaker is still talking so key-up pays 0 ms for it.
+    pub fn stream_prefill(&mut self, text: &str, context: Option<&serde_json::Value>) -> Result<()> {
+        writeln!(self.stdin, "{}", stream_prefill_request(text, context))?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
     /// Forget any background refine state (a new dictation starts).
     pub fn stream_reset(&mut self) -> Result<()> {
         writeln!(self.stdin, "{}", json!({"command":"stream_reset"}))?;
@@ -816,6 +824,13 @@ pub fn startup_run_request(text: &str) -> serde_json::Value {
 pub fn stream_commit_request(text: &str, context: Option<&serde_json::Value>) -> serde_json::Value {
     let mut request = run_request(text, context);
     request["command"] = json!("stream_commit");
+    request
+}
+
+/// One `stream_prefill` line: prefills the system prompt context while the user speaks.
+pub fn stream_prefill_request(text: &str, context: Option<&serde_json::Value>) -> serde_json::Value {
+    let mut request = run_request(text, context);
+    request["command"] = json!("stream_prefill");
     request
 }
 

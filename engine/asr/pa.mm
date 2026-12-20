@@ -45,7 +45,8 @@ struct TdtCtl {
 static_assert(sizeof(TdtCtl) == 136 && offsetof(TdtCtl, deficit) == 128, "TdtCtl layout must match pa.metal");
 // decode geometry, as pa.metal's: LSTM units per threadgroup (HD / TDT_LNU threadgroups), frames per joint batch,
 // joint row slices, uints per slice partial; the state after the 64-word control block (see pa.metal ST_*)
-static const uint32_t TDT_LNU = 8, TDT_KF = 16, TDT_NSL = 20, TDT_PSTRIDE = 12;
+static const uint32_t TDT_LNU = 8, TDT_KF = 16, TDT_NSL = 20, TDT_PSTRIDE = 12, TDT_OUT_STRIDE = 6;
+static const uint32_t PA_HDR_V2_FLAG = 0x40000000u;
 
 static std::vector<double> json_nums(const std::string & s, const char * key) {  // "key": [1, 2.5, ...]
     std::vector<double> v;
@@ -939,7 +940,7 @@ int main(int argc, char ** argv) {
         auto take = [&](size_t n) { const uint32_t r = o; o += align64(n); return r; };
         const uint32_t aP = take((size_t) 24 * pslot);
         const uint32_t aE = take((size_t) pad32(cT) * HDd);
-        const uint32_t aS = take(nS), aOut = take(1 + 4 * cmaxout);
+        const uint32_t aS = take(nS), aOut = take(1 + (size_t) TDT_OUT_STRIDE * cmaxout);
         const uint32_t aDbg = take(4 * 512), aDbgL = take(1030 + 2 * 640);
         const uint32_t aFb = take(128 * 257), aTw = take(2 * 512 + 400);
         const uint32_t aXtab = take((size_t) 1025 * 4 * HDd);
@@ -1361,8 +1362,9 @@ int main(int argc, char ** argv) {
         src = nil;
         if (serve) {
             // request: uint32 mel frames n (0 or EOF: quit), n x 128 float32 (the sidecar's get_logmel output, float32)
-            // response: uint32 count, count x {uint32 token, uint32 duration index, uint32 frame, float confidence},
-            //           float encoder GPU ms, decode GPU ms, wall ms (count = ~0: the window is over capacity or invalid)
+            // response: uint32 hdr (cnt | 0x40000000 for v2 telemetry rows, ~0 on error),
+            //           cnt x {uint32 token, uint32 dur_idx, uint32 frame, float conf, float top2_margin, uint32 runner_up_id},
+            //           float encoder GPU ms, decode GPU ms, wall ms
             fprintf(stderr, "pa serve: ready, capacity %u mel frames (%u encoder frames)\n", cap_mel, cT);
             // a request whose n has the top bit set carries n & 0x7fffffff audio samples (16 kHz float32, >= 1600)
             // instead of mel frames: the log-mel then runs on the GPU in the same command buffer
@@ -1372,6 +1374,7 @@ int main(int argc, char ** argv) {
             // f_start, f_end, n_prefix, prefix tokens, n_heard, heard tokens, n_cand, candidate tokens -> per job float32
             // log P(heard), log P(cand) (-inf for an invalid job, a job past the 64th, or no decoded window)
             // n = 0xFFFFFFFD: idle trim: release Rescorer heap and mark abuf volatile -> uint32 0
+            // n = 0xFFFFFFFC: key-down prewarm: restore abuf non-volatile & advise OS to page in weights -> uint32 0 (ok) / 1 (err)
             Rescorer rs;
             uint32_t eTv = 0;  // encoder frames of the last window decoded (its E at A + aE); 0: none
             bool abuf_volatile = false;
@@ -1406,6 +1409,13 @@ int main(int argc, char ** argv) {
                         const uint32_t st = 0;
                         fwrite(&st, 4, 1, stdout);
                         fflush(stdout);
+                    } else if (n == 0xFFFFFFFCu) {
+                        const bool ok = ensure_abuf();
+                        if (ok && wptr && wsize > 0) madvise(wptr, wsize, MADV_WILLNEED);
+                        const uint32_t st = ok ? 0u : 1u;
+                        fwrite(&st, 4, 1, stdout);
+                        fflush(stdout);
+                        if (!ok) keep_going = false;
                     } else if (!ensure_abuf()) {
                         keep_going = false;
                     } else if (n == 0xFFFFFFFEu) {
@@ -1504,8 +1514,9 @@ int main(int argc, char ** argv) {
                             if (ok && set_window(frames) && run_pass(g1, g2, wall, cpu)) cnt = std::min(U[aOut], maxout);
                             eTv = cnt != ~0u ? Tv : 0;
                             if (getenv("PA_VERBOSE")) fprintf(stderr, "pa serve: T %u, decode %u of %d slots in %d chunks, %.3f ms\n", Tv, CT->slots, last_slots, last_chunks, g2);
-                            fwrite(&cnt, 4, 1, stdout);
-                            if (cnt != ~0u) fwrite(U + aOut + 1, 4, (size_t) 4 * cnt, stdout);
+                            const uint32_t hdr = cnt == ~0u ? ~0u : (cnt | PA_HDR_V2_FLAG);
+                            fwrite(&hdr, 4, 1, stdout);
+                            if (cnt != ~0u) fwrite(U + aOut + 1, 4, (size_t) TDT_OUT_STRIDE * cnt, stdout);
                             const float ms[3] = { (float) g1, (float) g2, (float) wall };
                             fwrite(ms, 4, 3, stdout);
                             // dictionary boosting: uint32 spans n, n x {start token, end token, canonical term, boosted}, flips, rollbacks
@@ -1556,11 +1567,19 @@ int main(int argc, char ** argv) {
             if (tp.size() > 4 && tp.substr(tp.size() - 4) == ".npy") tp = tp.substr(0, tp.size() - 4);
             FILE * f = fopen((tp + ".tok.json").c_str(), "w");
             fprintf(f, "{\"tokens\": [");
-            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) fprintf(f, "%s%u", i ? ", " : "", U[aOut + 1 + 4 * i]);
+            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) fprintf(f, "%s%u", i ? ", " : "", U[aOut + 1 + TDT_OUT_STRIDE * i]);
             fprintf(f, "], \"durations\": [");
-            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) fprintf(f, "%s%u", i ? ", " : "", U[aOut + 2 + 4 * i]);
+            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) fprintf(f, "%s%u", i ? ", " : "", U[aOut + 2 + TDT_OUT_STRIDE * i]);
             fprintf(f, "], \"steps\": [");
-            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) fprintf(f, "%s%u", i ? ", " : "", U[aOut + 3 + 4 * i]);
+            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) fprintf(f, "%s%u", i ? ", " : "", U[aOut + 3 + TDT_OUT_STRIDE * i]);
+            fprintf(f, "], \"margins\": [");
+            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) {
+                float mg = 0.f;
+                memcpy(&mg, U + aOut + 5 + TDT_OUT_STRIDE * i, 4);
+                fprintf(f, "%s%.4f", i ? ", " : "", mg);
+            }
+            fprintf(f, "], \"runner_ups\": [");
+            for (uint32_t i = 0; i < std::min(U[aOut], maxout); ++i) fprintf(f, "%s%u", i ? ", " : "", U[aOut + 6 + TDT_OUT_STRIDE * i]);
             fprintf(f, "], \"spans\": [");
             for (uint32_t i = 0; i < std::min(U[aSpans], TD.maxspans); ++i) {
                 const uint32_t * s = U + aSpans + 1 + 4 * i;
@@ -1602,7 +1621,7 @@ int main(int argc, char ** argv) {
                 const uint32_t n = U[aOut];
                 std::vector<int> mt, md;
                 const int durs[5] = { 0, 1, 2, 3, 4 };
-                for (uint32_t i = 0; i < std::min(n, maxout); ++i) { mt.push_back((int) U[aOut + 1 + 4 * i]); md.push_back(durs[U[aOut + 2 + 4 * i]]); }
+                for (uint32_t i = 0; i < std::min(n, maxout); ++i) { mt.push_back((int) U[aOut + 1 + TDT_OUT_STRIDE * i]); md.push_back(durs[U[aOut + 2 + TDT_OUT_STRIDE * i]]); }
                 int first = -1;
                 for (size_t i = 0; i < std::max(mt.size(), rt.size()); ++i)
                     if (i >= mt.size() || i >= rt.size() || mt[i] != rt[i]) { first = (int) i; break; }
@@ -1612,12 +1631,12 @@ int main(int argc, char ** argv) {
                 printf("\n");
                 if (first >= 0) {
                     printf("    metal (token:frames@step):");
-                    for (size_t i = 0; i < mt.size(); ++i) printf(" %d:%d@%u", mt[i], md[i], U[aOut + 3 + 4 * i]);
+                    for (size_t i = 0; i < mt.size(); ++i) printf(" %d:%d@%u", mt[i], md[i], U[aOut + 3 + TDT_OUT_STRIDE * i]);
                     printf("\n    mlx   (token:frames):");
                     for (size_t i = 0; i < rt.size(); ++i) printf(" %d:%d", rt[i], i < rd.size() ? rd[i] : -1);
                     printf("\n    metal iterations near the difference (step argmax dur margin):");
                     const uint32_t s0 = getenv("PA_DBG_FROM") ? (uint32_t) atoi(getenv("PA_DBG_FROM"))
-                                        : first < (int) mt.size() ? U[aOut + 3 + 4 * first] : (first > 0 ? U[aOut + 3 + 4 * (first - 1)] : 0);
+                                        : first < (int) mt.size() ? U[aOut + 3 + TDT_OUT_STRIDE * first] : (first > 0 ? U[aOut + 3 + TDT_OUT_STRIDE * (first - 1)] : 0);
                     for (int it = 0; it < 512; ++it) {
                         const uint32_t * d = U + aDbg + 4 * it;
                         if (it > 0 && d[0] == 0 && d[1] == 0) break;

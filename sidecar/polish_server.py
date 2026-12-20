@@ -52,6 +52,7 @@ sys.dont_write_bytecode = True
 
 if __package__:  # imported as sidecar.polish_server
     from .asr_uncertainty import (
+        format_acoustic_alternatives as _format_uncertainty_alternatives,
         load_english_words,
         prepare_refiner_inputs,
         tokens_from_dicts,
@@ -72,6 +73,7 @@ if __package__:  # imported as sidecar.polish_server
     )
 else:  # run as sidecar/polish_server.py (sidecar dir on sys.path)
     from asr_uncertainty import (
+        format_acoustic_alternatives as _format_uncertainty_alternatives,
         load_english_words,
         prepare_refiner_inputs,
         tokens_from_dicts,
@@ -150,7 +152,7 @@ REFINER_VOCAB_PREFIX = VOCAB_PREFIX
 # request's screen text (context.screen_text) and text before the cursor
 # (context.textbox.before_text) reach the prompt; a refiner without the key
 # gets the prompt it always had.
-CONTEXT_LINES = ("on_screen", "before_cursor")
+CONTEXT_LINES = ("on_screen", "before_cursor", "acoustic_alternatives")
 # Dictionary lines that become vocabulary, most confident first. Term lines are
 # comma-separated; pair lines are `spoken => canonical` joined by `;` and
 # contribute the canonical side.
@@ -381,6 +383,158 @@ def _opt_str_seq(context: dict, key: str) -> tuple[str, ...]:
     return ()
 
 
+_SCREEN_REPO_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_/-])"
+    r"(?:\.[A-Za-z][A-Za-z0-9_-]{1,24}|"
+    r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_-]+\."
+    r"(?:py|rs|swift|mm|m|metal|cu|cuh|c|cc|cpp|h|hpp|ts|tsx|js|jsx|mjs|cjs|json|toml|yaml|yml|md|sh|zsh|bash|sql|css|html|go|java|kt|rb|txt|cfg|ini|lock|gguf|onnx|safetensors|plist|cmake))"
+    r"(?![A-Za-z0-9_.-])"
+)
+_SCREEN_VAR_IDENT_RE = re.compile(
+    r"\b(?:[a-z][a-z0-9]*_[a-z0-9_]+|[A-Z][A-Z0-9]*_[A-Z0-9_]+|[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b"
+)
+
+
+def harvest_screen_code_entities(screen_text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Harvest structured repo filenames and code variable names from screen text."""
+    if not screen_text or not screen_text.strip():
+        return (), ()
+    files: list[str] = []
+    seen_files: set[str] = set()
+    for m in _SCREEN_REPO_FILE_RE.finditer(screen_text):
+        tok = m.group(0).strip()
+        key = tok.lower()
+        if tok and key not in seen_files and len(tok) <= 64:
+            seen_files.add(key)
+            files.append(tok)
+            if len(files) >= 32:
+                break
+    vars_: list[str] = []
+    seen_vars: set[str] = set()
+    for m in _SCREEN_VAR_IDENT_RE.finditer(screen_text):
+        tok = m.group(0).strip()
+        key = tok.lower()
+        if tok and key not in seen_vars and key not in seen_files and len(tok) <= 48:
+            seen_vars.add(key)
+            vars_.append(tok)
+            if len(vars_) >= 32:
+                break
+    return tuple(vars_), tuple(files)
+
+
+def format_acoustic_alternatives(
+    raw_alternatives,
+    prepared: object | None = None,
+    *,
+    max_items: int = 8,
+) -> tuple[str, ...]:
+    """Format high-value uncertain acoustic alternatives as '"heard" (~"alt")' entries."""
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def push(entry: str) -> None:
+        collapsed = " ".join(entry.split())
+        if not collapsed:
+            return
+        key = collapsed.lower()
+        if key in seen or len(items) >= max_items:
+            return
+        seen.add(key)
+        items.append(collapsed)
+
+    if isinstance(raw_alternatives, (list, tuple)):
+        for alt in raw_alternatives:
+            if isinstance(alt, str) and alt.strip():
+                push(alt.strip())
+            elif isinstance(alt, dict):
+                heard = (
+                    alt.get("heard")
+                    or alt.get("text")
+                    or alt.get("word")
+                    or alt.get("token")
+                    or ""
+                )
+                if not isinstance(heard, str) or not heard.strip():
+                    continue
+                heard = heard.strip()
+                cand_list = alt.get("alternatives") or alt.get("candidates")
+                if isinstance(alt.get("alt"), str) and alt["alt"].strip():
+                    cand = alt["alt"].strip()
+                    if cand.lower() != heard.lower():
+                        push(f'"{heard}" (~"{cand}")')
+                elif isinstance(cand_list, (list, tuple)):
+                    cands = [
+                        c.strip()
+                        for c in cand_list
+                        if isinstance(c, str) and c.strip() and c.strip().lower() != heard.lower()
+                    ]
+                    if cands:
+                        joined = ", ".join(f'~"{c}"' for c in cands[:2])
+                        push(f'"{heard}" ({joined})')
+
+    if prepared is not None and len(items) < max_items:
+        alignments = getattr(prepared, "alignments", ()) or ()
+        for al in alignments:
+            heard = getattr(al, "span_text", None) or getattr(al, "heard", None)
+            cand = getattr(al, "canonical", None) or getattr(al, "candidate", None)
+            score = getattr(al, "score", 0.0)
+            if (
+                isinstance(heard, str)
+                and isinstance(cand, str)
+                and heard.strip()
+                and cand.strip()
+                and heard.strip().lower() != cand.strip().lower()
+                and (not isinstance(score, (int, float)) or score >= 0.65)
+            ):
+                push(f'"{heard.strip()}" (~"{cand.strip()}")')
+
+    return tuple(items)
+
+
+_EXPLICIT_VOICE_EDIT_RE = re.compile(
+    r"^\s*(?:edit\s+selection|edit\s+this|rewrite\s+selection|rewrite\s+this)\s*[:,-]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_IMPLICIT_VOICE_EDIT_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:make|keep)\s+(?:this|it)\s+(?:shorter|longer|more\s+formal|more\s+casual|more\s+concise|concise|brief|simpler|clearer|polite|friendlier|professional|punchier)|"
+    r"(?:turn|convert|format)\s+(?:this|it)\s+into\s+(?:a\s+)?(?:bullet\s+points?|bullets?|a\s+list|numbered\s+list|a\s+paragraph|an?\s+email)|"
+    r"fix\s+(?:the\s+)?(?:grammar|spelling|punctuation|typos?|casing|capitalization)|"
+    r"(?:capitalize|lowercase|uppercase|title\s*case)\s+(?:this|it)|"
+    r"spell\s+(?:it|this|that)\s+[A-Za-z](?:[\s-]+[A-Za-z0-9]){1,18}|"
+    r"(?:remove|delete|drop)\s+the\s+(?:first|last)\s+(?:sentence|line|word|paragraph)|"
+    r"(?:shorten|tighten|summarize|simplify|rephrase|polish|proofread)\s+(?:this|it)"
+    r")[\s.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def detect_voice_edit_command(spoken: str, selected_text: str) -> str | None:
+    """Return the edit instruction if `spoken` is an unambiguous Voice Edit command over
+    non-empty `selected_text`, else None (normal replacement dictation)."""
+    sel = (selected_text or "").strip()
+    cmd = (spoken or "").strip()
+    if not sel or not cmd:
+        return None
+    m_exp = _EXPLICIT_VOICE_EDIT_RE.match(cmd)
+    if m_exp:
+        inst = m_exp.group(1).strip()
+        return inst if inst else None
+    if len(cmd.split()) <= 12 and _IMPLICIT_VOICE_EDIT_RE.match(cmd):
+        return cmd.rstrip(".!? ").strip()
+    return None
+
+
+VOICE_EDIT_INSTRUCTION = (
+    "Apply the user's spoken edit instruction to the selected text and output ONLY the edited text. "
+    "Do not add explanations, quotes, or commentary."
+)
+
+
+def build_voice_edit_user_turn(selected_text: str, instruction: str) -> str:
+    return f"Selected text:\n{selected_text.strip()}\n\nEdit instruction: {instruction.strip()}"
+
+
 def prepare_refiner_request(
     text: str,
     mode_lines: dict[str, str],
@@ -403,6 +557,11 @@ def prepare_refiner_request(
         if isinstance(textbox_val, dict) and isinstance(textbox_val.get("before_text"), str)
         else ""
     )
+    raw_selected = (
+        textbox_val.get("selected_text")
+        if isinstance(textbox_val, dict) and isinstance(textbox_val.get("selected_text"), str)
+        else ""
+    )
 
     if not refiner:
         meta = {
@@ -410,6 +569,7 @@ def prepare_refiner_request(
             "orig_vocab": orig_vocab,
             "raw_screen": raw_screen,
             "raw_before": raw_before,
+            "raw_selected": raw_selected,
             "has_context": False,
         }
         return text, RequestLines(), StylePlan(), None, meta
@@ -427,12 +587,17 @@ def prepare_refiner_request(
     decode_mode = plan.decode_mode if plan.decode_mode in mode_lines else raw_mode
     decode_line = mode_lines.get(decode_mode, "") if decode_mode else ""
 
-    var_names = _opt_str_seq(ctx, "variable_names")
-    repo_files = _opt_str_seq(ctx, "repo_files")
+    ctx_var_names = _opt_str_seq(ctx, "variable_names")
+    ctx_repo_files = _opt_str_seq(ctx, "repo_files")
+    harvested_vars, harvested_files = harvest_screen_code_entities(raw_screen)
+    var_names = tuple(dict.fromkeys((*ctx_var_names, *harvested_vars)))
+    repo_files = tuple(dict.fromkeys((*ctx_repo_files, *harvested_files)))
+
     raw_toks = ctx.get("asr_tokens")
     toks = tokens_from_dicts(raw_toks) if isinstance(raw_toks, list) else None
     raw_score = ctx.get("asr_score")
     utt_score = float(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else None
+    raw_alts = ctx.get("asr_alternatives")
 
     screen_for_prep = raw_screen if "on_screen" in context_lines else ""
     before_for_prep = raw_before if "before_cursor" in context_lines else ""
@@ -447,12 +612,24 @@ def prepare_refiner_request(
         repo_files=repo_files,
         tokens=toks,
         utterance_score=utt_score,
+        alternatives=raw_alts if isinstance(raw_alts, list) else None,
         lexicon=lexicon,
         pre_normalize_text=True,
         pre_ground_strong=has_context,
         filter_vocab=True,
         screen_mode="full" if ("on_screen" in context_lines) else "none",
     )
+    env_alts_enabled = (
+        os.environ.get("PHONON_ACOUSTIC_ALTERNATIVES", "").strip().lower()
+        in ("1", "true", "on")
+    )
+    wants_alts = ("acoustic_alternatives" in context_lines) or env_alts_enabled
+    if wants_alts:
+        rendered_unc = _format_uncertainty_alternatives(prepared)
+        unc_items = tuple(p.strip() for p in re.split(r"[;,]\s*(?=\")|;\s*", rendered_unc) if p.strip()) if rendered_unc else ()
+        alternatives = unc_items or format_acoustic_alternatives(raw_alts, prepared)
+    else:
+        alternatives = ()
     grounded_text = _with_grounded_envelope(
         text,
         prepared.transcript,
@@ -465,13 +642,20 @@ def prepare_refiner_request(
         prepared.grounded_screen if ("on_screen" in context_lines) else "",
         before_for_prep,
         prepared.transcript,
+        alternatives,
     )
+    voice_edit_inst = detect_voice_edit_command(raw_spoken, raw_selected)
     meta = {
         "raw_spoken": raw_spoken,
         "orig_vocab": orig_vocab,
         "raw_screen": raw_screen,
         "raw_before": raw_before,
+        "raw_selected": raw_selected,
+        "voice_edit_instruction": voice_edit_inst,
         "has_context": has_context,
+        "variable_names": var_names,
+        "repo_files": repo_files,
+        "alternatives": alternatives,
     }
     return grounded_text, lines, plan, prepared, meta
 
@@ -543,14 +727,15 @@ def refiner_system_prompt(
     mode_line: str = "",
     screen: str | None = None,
     before: str | None = None,
+    alternatives: tuple[str, ...] | list[str] | None = None,
 ) -> str:
-    return system_prompt(vocab, mode_line, screen, before)
+    return system_prompt(vocab, mode_line, screen, before, alternatives)
 
 
 class RequestLines(NamedTuple):
     """What a request adds to the refiner's fixed instructions: the writing mode and its line,
-    and (for a refiner trained with context lines) the screen text and the text before the
-    cursor as the engine sent them. `spoken` is the request's whole transcript: a part of a long
+    and (for a refiner trained with context lines) the screen text, text before the cursor, and
+    optional acoustic alternatives. `spoken` is the request's whole transcript: a part of a long
     dictation that does not start it gets no Before-cursor line (that text is not before it).
     Indexes 0 and 1 are the (mode, line) pair writing_mode returns."""
 
@@ -559,6 +744,7 @@ class RequestLines(NamedTuple):
     screen: str = ""
     before: str = ""
     spoken: str = ""
+    alternatives: tuple[str, ...] = ()
 
     def for_part(self, part: str) -> RequestLines:
         if not self.before:
@@ -570,16 +756,20 @@ class RequestLines(NamedTuple):
 
 
 def read_context_lines(model_dir: str) -> frozenset[str]:
-    """The context lines the refiner was trained with (marker "context_lines")."""
+    """The context lines the refiner was trained with (marker "context_lines" and
+    optional boolean "supports_acoustic_alternatives": true for v3 refiners)."""
     try:
         with open(os.path.join(model_dir, REFINER_MARKER_FILE)) as handle:
             marker = json.load(handle)
     except (OSError, ValueError):
         return frozenset()
-    names = marker.get("context_lines") if isinstance(marker, dict) else None
-    if not isinstance(names, list):
+    if not isinstance(marker, dict):
         return frozenset()
-    return frozenset(n for n in names if n in CONTEXT_LINES)
+    names = marker.get("context_lines")
+    lines = set(n for n in names if n in CONTEXT_LINES) if isinstance(names, list) else set()
+    if marker.get("supports_acoustic_alternatives") is True:
+        lines.add("acoustic_alternatives")
+    return frozenset(lines)
 
 
 def request_lines(
@@ -1385,6 +1575,16 @@ class RefinerEngine:
     ) -> dict:
         return self.call({"max_tokens": max_tokens, "prompt": prompt}, timeout)
 
+    def prewarm(self, timeout: float = 5.0) -> bool:
+        """Un-trim / touch native Metal buffers on key-down while the speaker talks."""
+        if self.process.poll() is not None:
+            self.restart()
+        try:
+            res = self.call({"op": "prewarm"}, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(res.get("ok"))
+
     def trim(self, timeout: float = 2.0) -> bool:
         """Ask `pe` to release/mark volatile idle Metal buffers without unloading weights.
 
@@ -1933,7 +2133,11 @@ def main() -> None:
             spoken = transcript_payload(text)
             lines = RequestLines(*lines).for_part(spoken)
             system = refiner_system_prompt(
-                refiner_vocabulary(text), lines.line, lines.screen, lines.before
+                refiner_vocabulary(text),
+                lines.line,
+                lines.screen,
+                lines.before,
+                lines.alternatives,
             )
             return render(system, user_turn(spoken, lines.before)) + think_prefill
         if args.transcript_only:
@@ -2029,6 +2233,76 @@ def main() -> None:
             lexicon=english_lexicon,
         )
         return output, guard_fired, coherence
+
+    def run_voice_edit(
+        selected_text: str,
+        instruction: str,
+        mode: tuple = (None, ""),
+    ) -> dict:
+        """Run a strictly gated Voice Edit transformation on `selected_text`."""
+        prompt = render(
+            VOICE_EDIT_INSTRUCTION,
+            build_voice_edit_user_turn(selected_text, instruction),
+        ) + think_prefill
+        sel_tokens = len(tokenizer.encode(selected_text)) if selected_text else 0
+        max_tokens = max(
+            OUTPUT_TOKEN_FLOOR,
+            min(OUTPUT_TOKEN_CEILING, int(sel_tokens * 2.0) + 64),
+        )
+        started_at = time.perf_counter()
+        if engine is not None:
+            reply = engine.generate(prompt, max_tokens)
+            if stream is not None:
+                stream.e.invalidate()
+            if not reply.get("ok"):
+                raise RuntimeError(f"refiner engine: {reply}")
+            output = clean_output(reply["text"])
+            generated = int(reply["tokens"])
+            prompt_tokens = int(reply["prompt_tokens"])
+            engine_name = "native"
+        else:
+            tokens = encode_prompt(prompt)
+            pieces: list[str] = []
+            generated = 0
+            for chunk in stream_generate(
+                model,
+                tokenizer,
+                mx.array(tokens),
+                max_tokens=max_tokens,
+                sampler=sampler,
+            ):
+                pieces.append(chunk.text)
+                generated = chunk.generation_tokens
+            output = clean_output("".join(pieces))
+            prompt_tokens = len(tokens)
+            engine_name = "mlx"
+        latency_ms = (time.perf_counter() - started_at) * 1000
+        if not output:
+            output = selected_text
+        return {
+            "ok": True,
+            "outputText": output,
+            "diagnostics": {
+                "stoppedAtCap": stopped_at_cap(generated, max_tokens),
+                "latencyMilliseconds": latency_ms,
+                "timeToFirstTokenMilliseconds": latency_ms,
+                "tokensPerSecond": (
+                    generated / (latency_ms / 1000) if latency_ms > 0 else 0.0
+                ),
+                "generatedTokenCount": generated,
+                "inputCharacterCount": len(selected_text),
+                "outputCharacterCount": len(output),
+                "maxOutputTokenBudget": max_tokens,
+                "promptTokenCount": prompt_tokens,
+                "cachedPromptTokenCount": 0,
+                "profileTokenCount": profile_report["blockTokens"],
+                "refiner": refiner,
+                "writingMode": mode[0],
+                "guardFired": False,
+                "voiceEdit": True,
+                "engine": engine_name,
+            },
+        }
 
     def run_engine(
         text: str,
@@ -2128,11 +2402,29 @@ def main() -> None:
             def open_prompt_tokens(self, text: str) -> list[int]:
                 lines = self.lines.for_part(transcript_payload(text))
                 system = refiner_system_prompt(
-                    refiner_vocabulary(text), lines.line, lines.screen, lines.before
+                    refiner_vocabulary(text),
+                    lines.line,
+                    lines.screen,
+                    lines.before,
+                    lines.alternatives,
                 )
                 rendered = render(
                     system, transcript_payload(text) + PROMPT_SPLIT_SENTINEL
                 )
+                return encode_prompt(rendered.split(PROMPT_SPLIT_SENTINEL)[0])
+
+            def system_prefill_tokens(self, text: str) -> list[int]:
+                """Tokens up to the start of the user turn (system prompt + mode + vocab +
+                On screen + Before cursor) for background prefill before speech commits."""
+                lines = self.lines.for_part(transcript_payload(text))
+                system = refiner_system_prompt(
+                    refiner_vocabulary(text),
+                    lines.line,
+                    lines.screen,
+                    lines.before,
+                    lines.alternatives,
+                )
+                rendered = render(system, PROMPT_SPLIT_SENTINEL)
                 return encode_prompt(rendered.split(PROMPT_SPLIT_SENTINEL)[0])
 
             def budget(self, text: str) -> int:
@@ -2185,9 +2477,38 @@ def main() -> None:
             ladder=PE_LADDER if engine is not None else None,
         )
 
+    stream_vocab_cache: list[str] = []
+
+    def stabilize_stream_vocab(text: str) -> str:
+        """Keep `Vocabulary:` monotonic across `stream_commit` rounds within one dictation so
+        adding a newly-matched word mid-sentence does not churn/reorder earlier terms and
+        invalidate the On-screen + Before-cursor KV cache."""
+        nonlocal stream_vocab_cache
+        current = refiner_vocabulary(text)
+        if not stream_vocab_cache:
+            stream_vocab_cache = list(current)
+            return text
+        seen = {t.lower() for t in stream_vocab_cache}
+        changed = False
+        for term in current:
+            if term.lower() not in seen and len(stream_vocab_cache) < 64:
+                stream_vocab_cache.append(term)
+                seen.add(term.lower())
+                changed = True
+        if not changed and current == stream_vocab_cache:
+            return text
+        return _with_grounded_envelope(
+            text,
+            transcript_payload(text),
+            stream_vocab_cache,
+            update_vocab=True,
+        )
+
     def stream_reset(lost: bool = False) -> None:
         """Forget the dictation's draft; keep the prefix state. `lost`: the state may no
         longer match the bookkeeping (an error mid-request), so drop it."""
+        nonlocal stream_vocab_cache
+        stream_vocab_cache = []
         if stream is None:
             return
         stream.reset()
@@ -2198,6 +2519,28 @@ def main() -> None:
             stream.e.extend(stream_prefix)
         else:
             stream.e.rollback(len(stream_prefix))
+
+    def stream_prefill_context(text: str, mode: tuple = (None, "")) -> dict:
+        """Prefill the system prompt (INSTRUCTION + mode + vocab + On screen + Before cursor)
+        into the streaming engine while the user is still talking, so key-up pays 0 ms for
+        system-prompt prefill."""
+        if stream is None:
+            return {"ok": True, "stream": {"prefilled": 0}}
+        started_at = time.perf_counter()
+        stream.p.lines = RequestLines(*mode)
+        stabilized = stabilize_stream_vocab(text)
+        toks = stream.p.system_prefill_tokens(stabilized)
+        if len(toks) + OUTPUT_TOKEN_FLOOR <= STREAM_CONTEXT_TOKENS:
+            n = stream.e.extend(toks)
+        else:
+            n = 0
+        return {
+            "ok": True,
+            "stream": {
+                "prefilled": n,
+                "milliseconds": (time.perf_counter() - started_at) * 1000,
+            },
+        }
 
     def stream_commit(
         text: str, should_abort, mode: tuple = (None, ""), wanted: dict | None = None
@@ -2666,16 +3009,36 @@ def main() -> None:
             emit({"ok": True, "status": {"state": "ready", "message": ready_message}})
             return True
         if command == "prewarm":
-            # Dictation started. After a minute or two idle the native engine
-            # answers its next request ~3x slower (284 vs 96 ms after 120 s,
-            # M4 Max); a short request now, while the user is still talking,
-            # takes that cost instead (the real one then ran in 107-119 ms).
+            # Dictation started. After idle trim (PHONON_IDLE_TRIM_S=30), immediately
+            # un-trim / touch Metal buffers while the speaker talks so there is zero
+            # swap/purgeable stall at key-up. Also open the streaming session if enabled.
             if engine is not None:
                 try:
-                    run("warmup pass", streamed=False)
+                    if not engine.prewarm():
+                        run("warmup pass", streamed=False)
+                    elif stream is not None and not stream.e.session:
+                        stream.e.open()
                 except Exception as error:  # noqa: BLE001
                     print(f"prewarm failed: {error}", file=sys.stderr)
             emit({"ok": True, "status": {"state": "warm"}})
+            return True
+        if command == "stream_prefill":
+            req_context = request.get("context")
+            text = request.get("inputText") or ""
+            grounded_text, mode, _style_plan, _prepared, _req_meta = prepare_refiner_request(
+                text,
+                mode_lines,
+                mode_table,
+                req_context,
+                context_lines,
+                refiner=refiner,
+                lexicon=english_lexicon,
+            )
+            try:
+                emit(stream_prefill_context(grounded_text, mode))
+            except Exception as error:  # noqa: BLE001
+                stream_reset(lost=True)
+                emit({"ok": True, "stream": {"error": str(error)}})
             return True
         if command == "stream_reset":
             stream_reset()
@@ -2741,16 +3104,26 @@ def main() -> None:
                 lexicon=english_lexicon,
             )
             try:
-                emit(
-                    run(
-                        grounded_text,
-                        mode=mode,
-                        context=req_context,
-                        style_plan=style_plan,
-                        prepared=prepared,
-                        req_meta=req_meta,
+                if refiner and req_meta.get("voice_edit_instruction"):
+                    stream_reset()
+                    emit(
+                        run_voice_edit(
+                            req_meta["raw_selected"],
+                            req_meta["voice_edit_instruction"],
+                            mode=mode,
+                        )
                     )
-                )
+                else:
+                    emit(
+                        run(
+                            grounded_text,
+                            mode=mode,
+                            context=req_context,
+                            style_plan=style_plan,
+                            prepared=prepared,
+                            req_meta=req_meta,
+                        )
+                    )
             except Exception as error:  # noqa: BLE001
                 stream_reset(lost=True)
                 emit({"ok": False, "error": f"correction failed: {error}"})
@@ -2847,8 +3220,9 @@ def main() -> None:
                 refiner=refiner,
                 lexicon=english_lexicon,
             )
+            stabilized_text = stabilize_stream_vocab(grounded_text)
             try:
-                emit(stream_commit(grounded_text, should_abort, mode, draft_request(context)))
+                emit(stream_commit(stabilized_text, should_abort, mode, draft_request(context)))
             except Exception as error:  # noqa: BLE001
                 # A failed background commit must not surface as a correction error.
                 stream_reset(lost=True)

@@ -25,7 +25,12 @@ SNAP = os.path.expanduser(
     "~/.cache/huggingface/hub/models--mlx-community--parakeet-tdt-0.6b-v2/snapshots/"
     "8ae155301e23d820d82aa60d24817c900e69e487"
 )
+_PA_OP_PREWARM = 0xFFFFFFFC
 _PA_OP_TRIM = 0xFFFFFFFD
+_PA_HDR_V2_FLAG = 0x40000000
+_LOW_MARGIN_ALT_THRESHOLD = 2.2
+_RESCORE_NEAR_MISS_FLOOR = -3.0
+_RESCORE_BORDERLINE_CEIL = 1.5
 
 
 @dataclasses.dataclass
@@ -51,6 +56,9 @@ class AlignedToken:
     duration: float
     confidence: float = 1.0
     text: str = ""
+    margin: float | None = None
+    runner_up_id: int | None = None
+    alt: str | None = None
 
     @property
     def end(self) -> float:
@@ -71,6 +79,7 @@ class AlignedSentence:
 class AlignedResult:
     text: str
     sentences: list
+    asr_alternatives: list = dataclasses.field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.text = self.text.strip()
@@ -78,6 +87,45 @@ class AlignedResult:
     @property
     def tokens(self) -> list:
         return [token for sentence in self.sentences for token in sentence.tokens]
+
+
+def _make_aligned_token(
+    token_cls,
+    tok_id: int,
+    *,
+    start: float,
+    duration: float,
+    confidence: float,
+    text: str,
+    margin: float | None = None,
+    runner_up_id: int | None = None,
+    alt: str | None = None,
+):
+    if token_cls is AlignedToken:
+        return AlignedToken(
+            tok_id,
+            start=start,
+            duration=duration,
+            confidence=confidence,
+            text=text,
+            margin=margin,
+            runner_up_id=runner_up_id,
+            alt=alt,
+        )
+    tok = token_cls(
+        tok_id,
+        start=start,
+        duration=duration,
+        confidence=confidence,
+        text=text,
+    )
+    for attr, val in (("margin", margin), ("runner_up_id", runner_up_id), ("alt", alt)):
+        if val is not None:
+            try:
+                setattr(tok, attr, val)
+            except AttributeError:
+                pass
+    return tok
 
 
 def _aligned_token_cls():
@@ -272,10 +320,10 @@ class MetalParakeet:
         log=None,
         rewrite="boosted",
         pa_dir=None,
-        timeout_s=10.0,
+        timeout_s=None,
         max_restarts=2,
         rescore=None,
-        rescore_timeout_s=3.0,
+        rescore_timeout_s=1.5,
     ):
         """weights: the Parakeet snapshot's model.safetensors (pa converts it at startup) or an exported .bin;
         pa_dir: pa.metal and melfb.npy (default: the dev layout, the directory above bin/pa); rewrite: boosted
@@ -294,16 +342,22 @@ class MetalParakeet:
                 "off",
                 "",
             )
+        if timeout_s is None:
+            try:
+                timeout_s = float(os.environ.get("PHONON_PA_TIMEOUT_S", "4.0"))
+            except ValueError:
+                timeout_s = 4.0
         self.rescore = bool(rescore)
         self.entries, self.screen_terms = [], []
         self.last_rescore = []  # per window: (heard text, term, score heard, score cand, replaced)
+        self.last_alternatives = []  # close-margin acoustic rescore near-misses / borderline swaps
         self._encode = None
         self.model = model  # LightModel (or a parakeet-mlx model): vocabulary, durations, time_ratio, fallback
         self.max_mel = max_mel  # 8192 mel frames = 81.9 s (encoder 1024 frames)
         self.gpu_mel = gpu_mel  # send the samples: pa computes get_logmel's log-mel on the GPU (melfb.npy)
         # per window: an answer later than this means a stuck GPU path
-        self.timeout_s = timeout_s
-        self.rescore_timeout_s = rescore_timeout_s
+        self.timeout_s = float(timeout_s)
+        self.rescore_timeout_s = float(rescore_timeout_s)
         self.pa_bin = pa
         self._weights = weights
         self._max_restarts = max(0, int(max_restarts))
@@ -321,6 +375,8 @@ class MetalParakeet:
         self.last_ms = (0.0, 0.0, 0.0)
         self.last_spans, self.last_boost = [], (0, 0)
         self._supports_trim = True
+        self._supports_prewarm = True
+        self._proto_v2 = False
 
     def _spawn(self):
         return subprocess.Popen(
@@ -355,8 +411,11 @@ class MetalParakeet:
             "entries",
             "screen_terms",
             "last_rescore",
+            "last_alternatives",
             "_encode",
             "_supports_trim",
+            "_supports_prewarm",
+            "_proto_v2",
         ):
             raise AttributeError(name)
         return getattr(self.model, name)
@@ -386,6 +445,37 @@ class MetalParakeet:
             self._stop_proc(stuck=True)
             self.p = None
             return evicted
+
+    def prewarm(self, timeout_s: float = 1.5) -> bool:
+        """Key-down prewarm: restore abuf non-volatile and advise the OS to page in mmapped weights
+        while the user starts speaking so swap page-in overlaps with speech (0 ms at key-up).
+        Only sends _PA_OP_PREWARM when the helper is confirmed v2; respawns a stopped helper."""
+        if self.dead or not getattr(self, "_supports_prewarm", True):
+            return False
+        if self.p is None or self.p.poll() is not None:
+            try:
+                self.p = self._spawn()
+                if self.terms and not self.rescore:
+                    saved_terms = list(self.terms)
+                    self.set_terms(saved_terms, entries=list(self.entries))
+            except Exception:  # noqa: BLE001
+                self.p = None
+                return False
+        if not getattr(self, "_proto_v2", False):
+            return True
+        try:
+            self.p.stdin.write(struct.pack("<I", _PA_OP_PREWARM))
+            self.p.stdin.flush()
+            (status,) = struct.unpack("<I", self._read(4, first=True, timeout_s=timeout_s))
+            if status != 0:
+                self._stop_proc(stuck=True)
+                self.p = None
+                return False
+            return True
+        except Exception:  # noqa: BLE001 - swapped-out stall or broken pipe: reset early before key-up
+            self._stop_proc(stuck=True)
+            self.p = None
+            return False
 
     def set_terms(self, terms, entries=None):
         """Use these dictionary terms (canonical spellings) from the next window on; an empty list turns the
@@ -501,8 +591,11 @@ class MetalParakeet:
     def rescore_rows(self, rows, n_frames):
         """Dictionary terms into the greedy decode's rows: exact spoken forms first, then acoustic rescoring of the
         spans that look like a term. -> [(row start, row end, text)], sorted, non-overlapping (the rows'
-        trailing punctuation stays outside); self.last_rescore keeps each rescored span's scores."""
+        trailing punctuation stays outside); self.last_rescore keeps each rescored span's scores and
+        self.last_alternatives records close-margin near-misses [-3.0, 0.0) and borderline replacements [0.0, 1.5]
+        so downstream LFM3 can adjudicate with full sentence semantics."""
         self.last_rescore = []
+        self.last_alternatives = []
         vocab = self.rescore_vocabulary()
         if not vocab or not rows:
             return []
@@ -545,9 +638,62 @@ class MetalParakeet:
                 ]
             )
             boost = at.boost_nats()
+            eng = at.english_words()
             for c, sc in zip(cands, scores or ()):
-                ok = at.should_replace(sc[0], sc[1], len(c.cand), boost)
+                is_short = len(at._alnum(c.text)) <= 4
+                diff = at.rescore_margin(
+                    sc[0], sc[1], len(c.cand), boost, short_term=is_short
+                )
                 heard = " ".join(w.text for w in words[c.w_start : c.w_end])
+                if diff is None:
+                    self.last_rescore.append((heard, c.text, sc[0], sc[1], False))
+                    continue
+                raw_delta = sc[1] - sc[0]
+                span_confs = [rows[k][3] for k in range(c.t_start, min(c.t_end, len(rows)))]
+                span_conf = round(min(span_confs), 4) if span_confs else None
+                span_words = words[c.w_start : c.w_end]
+                heard_single_common = (
+                    len(span_words) == 1
+                    and at._core(span_words[0].text).lower() in eng
+                )
+                # Anti-snap guard: a valid single common English word that only cleared on synthetic
+                # boost (raw logP < heard and margin < 1.5 nats) stays unreplaced and goes to LFM3.
+                if diff >= 0.0 and heard_single_common and diff < _RESCORE_BORDERLINE_CEIL and raw_delta < 0.0:
+                    ok = False
+                    self.last_alternatives.append(
+                        {
+                            "span": heard,
+                            "alt": c.text,
+                            "margin": round(diff, 2),
+                            "delta_logp": round(raw_delta, 2),
+                            "conf": span_conf,
+                            "source": "rescore_near_miss",
+                        }
+                    )
+                else:
+                    ok = diff >= 0.0
+                    if not ok and _RESCORE_NEAR_MISS_FLOOR <= diff < 0.0:
+                        self.last_alternatives.append(
+                            {
+                                "span": heard,
+                                "alt": c.text,
+                                "margin": round(diff, 2),
+                                "delta_logp": round(raw_delta, 2),
+                                "conf": span_conf,
+                                "source": "rescore_near_miss",
+                            }
+                        )
+                    elif ok and 0.0 <= diff <= _RESCORE_BORDERLINE_CEIL:
+                        self.last_alternatives.append(
+                            {
+                                "span": c.text,
+                                "alt": heard,
+                                "margin": round(diff, 2),
+                                "delta_logp": round(raw_delta, 2),
+                                "conf": span_conf,
+                                "source": "rescore_borderline",
+                            }
+                        )
                 self.last_rescore.append((heard, c.text, sc[0], sc[1], ok))
                 if ok:
                     reps.append((c.t_start, c.t_end, c.text))
@@ -657,9 +803,12 @@ class MetalParakeet:
         )
 
     def _timeout_for(self, frames):
-        """Scale timeout for long meeting spans (>20 s) so GPU contention does not falsely kill pa."""
+        """Scale timeout smoothly: short windows detect swap/GPU stalls fast (4 s default),
+        medium windows get 8 s, long meeting spans (>20 s) get 20 s."""
         if frames > 2000:
-            return max(self.timeout_s, 30.0)
+            return max(self.timeout_s, 20.0)
+        if frames > 800:
+            return max(self.timeout_s, 8.0)
         return self.timeout_s
 
     def _read(self, n, first=False, timeout_s=None):
@@ -674,20 +823,49 @@ class MetalParakeet:
         return b
 
     def tokens(self, mel: np.ndarray, samples: bool = False, timeout_s=None):
-        """mel [n, 128] float32 (or samples [n] float32 with samples=True) -> [(token, duration index, frame,
-        confidence)], or None when pa could not answer the window (over its capacity, or a failed decode)"""
+        """mel [n, 128] float32 (or samples [n] float32 with samples=True) -> rows, or None when pa could not
+        answer the window. v2 helpers return 6-tuples (token, dur_idx, frame, conf, top2_margin, runner_up_id);
+        legacy v1 helpers return 4-tuples (token, dur_idx, frame, conf)."""
         n = mel.shape[0]
         head = struct.pack("<I", (n | 0x80000000) if samples else n)
         self.p.stdin.write(head + np.ascontiguousarray(mel, dtype=np.float32).tobytes())
         self.p.stdin.flush()
-        (cnt,) = struct.unpack("<I", self._read(4, first=True, timeout_s=timeout_s))
+        (hdr,) = struct.unpack("<I", self._read(4, first=True, timeout_s=timeout_s))
         rows = []
-        if cnt != 0xFFFFFFFF:
-            raw = np.frombuffer(self._read(16 * cnt), dtype="<u4").reshape(cnt, 4)
-            conf = raw[:, 3].copy().view("<f4")
-            rows = [
-                (int(t), int(d), int(s), float(c)) for (t, d, s, _), c in zip(raw, conf)
-            ]
+        if hdr != 0xFFFFFFFF:
+            if hdr & _PA_HDR_V2_FLAG:
+                self._proto_v2 = True
+                cnt = hdr & 0x3FFFFFFF
+                raw = (
+                    np.frombuffer(self._read(24 * cnt), dtype="<u4").reshape(cnt, 6)
+                    if cnt
+                    else np.zeros((0, 6), np.uint32)
+                )
+                conf = raw[:, 3].copy().view("<f4")
+                margin = raw[:, 4].copy().view("<f4")
+                rows = [
+                    (
+                        int(t),
+                        int(d),
+                        int(s),
+                        float(c),
+                        float(mg),
+                        None if int(r2) == 0xFFFFFFFF else int(r2),
+                    )
+                    for (t, d, s, _, _, r2), c, mg in zip(raw, conf, margin)
+                ]
+            else:
+                cnt = hdr
+                raw = (
+                    np.frombuffer(self._read(16 * cnt), dtype="<u4").reshape(cnt, 4)
+                    if cnt
+                    else np.zeros((0, 4), np.uint32)
+                )
+                conf = raw[:, 3].copy().view("<f4")
+                rows = [
+                    (int(t), int(d), int(s), float(c))
+                    for (t, d, s, _), c in zip(raw, conf)
+                ]
         self.last_ms = struct.unpack("<3f", self._read(12))
         # committed dictionary spans, then flips / rollbacks
         (nsp,) = struct.unpack("<I", self._read(4))
@@ -698,7 +876,7 @@ class MetalParakeet:
         )
         self.last_spans = [tuple(int(x) for x in s) for s in sp]
         self.last_boost = struct.unpack("<2I", self._read(8))
-        return None if cnt == 0xFFFFFFFF else rows
+        return None if hdr == 0xFFFFFFFF else rows
 
     def metal_rows(self, samples, frames, mel_rows=None):
         """The helper's rows for one window, or None for the MLX path: over capacity, or the helper is off.
@@ -740,26 +918,34 @@ class MetalParakeet:
         max_chunk = min(int(75.0 * sr), max(1600, self.max_mel * 160 - 272))
         token_cls = _aligned_token_cls()
         all_tokens = []
+        all_alternatives = []
         offset = 0
         while offset < len(samples):
             chunk = samples[offset : offset + max_chunk]
             res = self.transcribe_samples(chunk)
             if self.dead:
                 return self._mlx_fallback(samples)
+            all_alternatives.extend(getattr(res, "asr_alternatives", None) or [])
             shift_s = offset / sr
             for sent in getattr(res, "sentences", None) or []:
                 for tok in getattr(sent, "tokens", None) or []:
                     all_tokens.append(
-                        token_cls(
+                        _make_aligned_token(
+                            token_cls,
                             tok.id,
                             start=tok.start + shift_s,
                             duration=tok.duration,
                             confidence=tok.confidence,
                             text=tok.text,
+                            margin=getattr(tok, "margin", None),
+                            runner_up_id=getattr(tok, "runner_up_id", None),
+                            alt=getattr(tok, "alt", None),
                         )
                     )
             offset += max_chunk
-        return _tokens_to_result(all_tokens)
+        out = _tokens_to_result(all_tokens)
+        out.asr_alternatives = all_alternatives
+        return out
 
     def _mlx_fallback(self, samples: np.ndarray):
         import mlx.core as mx
@@ -818,17 +1004,31 @@ class MetalParakeet:
             return self._mlx_fallback(samples)
         tr = m.time_ratio
         token_cls = _aligned_token_cls()
-        hyp = [
-            token_cls(
-                t,
-                start=s * tr,
-                duration=m.durations[d] * tr,
-                confidence=c,
-                text=_decode_piece(t, m.vocabulary),
+        hyp = []
+        for row in rows:
+            t, d, s, c = row[:4]
+            mg = row[4] if len(row) > 4 else None
+            r2 = row[5] if len(row) > 5 else None
+            alt_piece = (
+                _decode_piece(r2, m.vocabulary)
+                if (mg is not None and mg < _LOW_MARGIN_ALT_THRESHOLD and r2 is not None)
+                else None
             )
-            for t, d, s, c in rows
-        ]
-        if self.rescore:
+            hyp.append(
+                _make_aligned_token(
+                    token_cls,
+                    t,
+                    start=s * tr,
+                    duration=m.durations[d] * tr,
+                    confidence=c,
+                    text=_decode_piece(t, m.vocabulary),
+                    margin=mg,
+                    runner_up_id=r2,
+                    alt=alt_piece,
+                )
+            )
+        self.last_alternatives = []
+        if getattr(self, "rescore", False):
             try:
                 reps = self.rescore_rows(rows, _encoder_frames(frames))
             except Exception as ex:  # noqa: BLE001  (rescoring must never cost the window its transcript)
@@ -836,7 +1036,7 @@ class MetalParakeet:
                 reps = []
             hyp = _rewrite(hyp, reps, m.vocabulary)
         # committed terms take the dictionary spelling (tdt_decode detok)
-        elif self.terms and self.rewrite != "none":
+        elif getattr(self, "terms", None) and getattr(self, "rewrite", "boosted") != "none":
             keep = sorted(
                 (a, b, ci)
                 for a, b, ci, boosted in self.last_spans
@@ -847,18 +1047,24 @@ class MetalParakeet:
                 out += hyp[prev:a]
                 first = hyp[a]
                 lead = " " if m.vocabulary[first.id].startswith("▁") else ""
+                span_margins = [getattr(h, "margin", None) for h in hyp[a:b]]
+                valid_margins = [x for x in span_margins if x is not None]
                 out.append(
-                    token_cls(
+                    _make_aligned_token(
+                        token_cls,
                         first.id,
                         start=first.start,
                         duration=hyp[b - 1].start + hyp[b - 1].duration - first.start,
                         confidence=min(h.confidence for h in hyp[a:b]),
                         text=lead + self.terms[ci],
+                        margin=min(valid_margins) if valid_margins else None,
                     )
                 )
                 prev = b
             hyp = out + hyp[prev:]
-        return _tokens_to_result(hyp)
+        res = _tokens_to_result(hyp)
+        res.asr_alternatives = list(self.last_alternatives)
+        return res
 
 
 def _asr_terms():
@@ -889,13 +1095,17 @@ def _rewrite(hyp, reps, vocabulary):
         out += hyp[prev:a]
         first = hyp[a]
         lead = " " if vocabulary[first.id].startswith("▁") else ""
+        span_margins = [getattr(h, "margin", None) for h in hyp[a:b]]
+        valid_margins = [x for x in span_margins if x is not None]
         out.append(
-            token_cls(
+            _make_aligned_token(
+                token_cls,
                 first.id,
                 start=first.start,
                 duration=hyp[b - 1].start + hyp[b - 1].duration - first.start,
                 confidence=min(h.confidence for h in hyp[a:b]),
                 text=lead + text,
+                margin=min(valid_margins) if valid_margins else None,
             )
         )
         prev = b

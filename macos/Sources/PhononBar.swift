@@ -1685,7 +1685,17 @@ final class MicRecorder {
     private(set) var wavPath: String?
     private(set) var selectedDeviceName = "Resolving…"
     var onAmplitude: ((Double) -> Void)?
+    var onRmsDb: ((Double) -> Void)?
     var onStreamPCM16: ((Data) -> Void)?
+
+    /// Loudest RMS buffer observed during the current dictation in dBFS (nil if silent).
+    var speechPeakDb: Double? {
+        lock.lock()
+        let peak = peakRms
+        lock.unlock()
+        guard peak > 1e-6 else { return nil }
+        return 20.0 * log10(peak)
+    }
     private var primed = false
     private var pendingReselect: DispatchWorkItem?
     private var reselectRetries = 0
@@ -2100,6 +2110,7 @@ final class MicRecorder {
         if shouldPublishAmplitude {
             DispatchQueue.main.async { [weak self] in
                 self?.onAmplitude?(amp)
+                self?.onRmsDb?(db)
             }
         }
         if let streamPCM {
@@ -2728,9 +2739,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var screenSwitchTasks: [Task<Void, Never>] = []
     private var screenSwitchTimer: Timer?
     private var screenWaitWork: DispatchWorkItem?
-    /// Terms read from the focused window's accessibility text at key-down
+    /// Terms read from the focused window's accessibility text or Vision OCR
     /// (`ScreenVocabulary.swift`), for this dictation only.
     private var activeScreenTerms: [String] = []
+    /// Structured code variable names and repo filenames harvested for refiner grounding.
+    private var activeVariableNames: [String] = []
+    private var activeRepoFiles: [String] = []
+    /// Adaptive whisper-mode post-release tail state for push-to-talk key-up.
+    private var postReleaseTail = PostReleaseTailState()
+    private var postReleaseTailWork: DispatchWorkItem?
+    private var pendingTailStop: (source: String, eventNs: UInt64, callbackNs: UInt64)?
     /// The engine holds terms from this dictation and must be told to drop them.
     private var screenTermsSent = false
     private var screenVocabulary = ScreenVocabularySession()
@@ -3525,6 +3543,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                     if let category = ev["app_category"] as? String, let id {
                         editLearning.noteCategory(category, passID: id)
                     }
+                    if let id {
+                        editLearning.noteScreenContext(
+                            terms: activeScreenTerms,
+                            screenText: screenCollection.activePromptText(),
+                            passID: id)
+                    }
                     // The field as read while the correction ran (never in a
                     // private app or site), so the dictation can be told apart
                     // from the text around it after the paste.
@@ -4085,6 +4109,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         micSilenceCheck = check
         DispatchQueue.main.asyncAfter(
             deadline: .now() + Self.micSilenceSeconds + 0.3, execute: check)
+        recorder.onRmsDb = { [weak self] rmsDb in
+            Task { @MainActor in
+                guard let self, self.postReleaseTail.isActive else { return }
+                if case .stop = self.postReleaseTail.feedBlock(rmsDb: rmsDb) {
+                    self.finishPostReleaseTail()
+                }
+            }
+        }
         recorder.onStreamPCM16 = { [weak self] pcm in
             Task { @MainActor in
                 guard let self, self.isRecording, self.streamActive else { return }
@@ -4129,8 +4161,51 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func stopDictation(
-        source _: String = "direct", eventNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
-        callbackNs _: UInt64 = DispatchTime.now().uptimeNanoseconds
+        source: String = "direct", eventNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        callbackNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        guard isRecording else { return }
+        if postReleaseTail.isActive {
+            finishPostReleaseTail()
+            return
+        }
+        // For live push-to-talk key-up (not fixture/latch/settings/direct), allow a brief
+        // whisper-mode adaptive tail (80 ms early-stop on silence, 180 ms hard cap) so
+        // quiet or whispered trailing syllables are never clipped.
+        let usesAdaptiveTail =
+            !recorder.usesAudioFixture
+            && source != "fixture"
+            && source != "latch-auto-stop"
+            && source != "settings"
+            && source != "direct"
+            && source != "capture-socket"
+        if usesAdaptiveTail {
+            pendingTailStop = (source: source, eventNs: eventNs, callbackNs: callbackNs)
+            postReleaseTail.begin(speechLevelDb: recorder.speechPeakDb)
+            let work = DispatchWorkItem { [weak self] in
+                self?.finishPostReleaseTail()
+            }
+            postReleaseTailWork?.cancel()
+            postReleaseTailWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + .milliseconds(postReleaseTail.maxDurationMs), execute: work)
+            return
+        }
+        finalizeStopDictation(source: source, eventNs: eventNs, callbackNs: callbackNs)
+    }
+
+    private func finishPostReleaseTail() {
+        postReleaseTailWork?.cancel()
+        postReleaseTailWork = nil
+        postReleaseTail.reset()
+        guard let pending = pendingTailStop else { return }
+        pendingTailStop = nil
+        finalizeStopDictation(
+            source: pending.source, eventNs: pending.eventNs, callbackNs: pending.callbackNs)
+    }
+
+    private func finalizeStopDictation(
+        source _: String, eventNs: UInt64, callbackNs _: UInt64
     ) {
         guard isRecording else { return }
         e2eTrace?.keyUpEventNs = eventNs
@@ -4268,6 +4343,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// End the open dictation as if it never started: no stop cue, no WAV, no transcription,
     /// no paste and no card. For a latched dictation nobody spoke into.
     private func discardDictation() {
+        postReleaseTailWork?.cancel()
+        postReleaseTailWork = nil
+        postReleaseTail.reset()
+        pendingTailStop = nil
         guard isRecording else { return }
         isRecording = false
         stopLatchAutoStop()
@@ -4361,6 +4440,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         let screen = screenCollection.activePromptText()
         let history = appStore.settings.localHistory
         let terms = activeScreenTerms
+        let varNames = activeVariableNames
+        let repoFiles = activeRepoFiles
         run(
             earlier.add(
                 id: id, stage: stage, wavPath: path, polishSent: polishSent, engineReady: enginesReady,
@@ -4369,6 +4450,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                         text: raw, id: id, screenText: screen, target: target, textbox: textbox,
                         localHistory: history)
                     if !terms.isEmpty { command["screen_terms"] = terms }
+                    if !varNames.isEmpty { command["variable_names"] = varNames }
+                    if !repoFiles.isEmpty { command["repo_files"] = repoFiles }
                     return command
                 }))
     }
@@ -4454,11 +4537,22 @@ final class AppController: NSObject, NSApplicationDelegate {
             }.value
             guard let self, !Task.isCancelled, self.activeId == pass, let pass else { return }
             self.dictationTarget = target
-            self.startScreenVocabulary(target: target, pid: pid)
-            if self.streamActive, self.isRecording, !target.enginePayload.isEmpty {
-                self.engine.send(["cmd": "stream_app", "id": pass, "app": target.enginePayload])
-            }
             self.dictationTextbox = field.textbox
+            self.startScreenVocabulary(target: target, pid: pid)
+            if self.streamActive, self.isRecording {
+                var streamAppCmd: [String: Any] = ["cmd": "stream_app", "id": pass]
+                if !target.enginePayload.isEmpty {
+                    streamAppCmd["app"] = target.enginePayload
+                }
+                if self.appStore.settings.textboxContext, !target.denied,
+                    let textbox = field.textbox, !textbox.isEmpty
+                {
+                    streamAppCmd["textbox"] = textbox.enginePayload
+                }
+                if streamAppCmd.count > 2 {
+                    self.engine.send(streamAppCmd)
+                }
+            }
             if let snapshot = field.editSnapshot {
                 self.editLearning.store(snapshot, passID: pass)
             } else {
@@ -4507,35 +4601,99 @@ final class AppController: NSObject, NSApplicationDelegate {
         let known = Set(
             appStore.dictionaryEntries.flatMap { [$0.phrase] + ($0.replacement.map { [$0] } ?? []) })
         Task { [weak self] in
-            let (terms, elapsedMs) = await Task.detached(priority: .userInitiated) {
+            let (extracted, rawText, windowTitle, elapsedMs) = await Task.detached(priority: .userInitiated) {
                 let started = Date()
+                let title = TextboxAccess.focusedWindowTitle(pid: pid)
                 let text = ScreenVocabularyReader.readFocusedWindowText(
                     pid: pid, bundleID: bundleID, denylist: denylist, ownPID: ownPID)
-                let terms = text.map { ScreenVocabularyExtractor.extract(from: $0, known: known) }
-                return (terms ?? [], Int(Date().timeIntervalSince(started) * 1_000))
+                let extracted = ScreenVocabularyExtractor.extractStructured(
+                    from: text ?? "", windowTitle: title, known: known)
+                return (extracted, text, title, Int(Date().timeIntervalSince(started) * 1_000))
             }.value
             self?.applyScreenTerms(
-                terms, token: token, elapsedMs: elapsedMs, bundleID: bundleID, host: urlHost,
-                denylist: denylist)
+                extracted, rawAXText: rawText, windowTitle: windowTitle, token: token,
+                elapsedMs: elapsedMs, bundleID: bundleID, host: urlHost, denylist: denylist)
         }
     }
 
     private func applyScreenTerms(
-        _ terms: [String], token: Int, elapsedMs: Int, bundleID: String?, host: String?,
-        denylist: [String]
+        _ extracted: ExtractedVocabulary, rawAXText: String?, windowTitle: String?,
+        token: Int, elapsedMs: Int, bundleID: String?, host: String?, denylist: [String]
     ) {
         // A read from a dictation that already ended, or was superseded, is dropped.
         guard screenVocabulary.accept(token) else { return }
         // Counts only: window text and terms never reach the log.
-        NSLog("phonon screen vocabulary: \(terms.count) terms in \(elapsedMs) ms")
+        NSLog(
+            "phonon screen vocabulary: \(extracted.terms.count) terms, \(extracted.variableNames.count) vars, \(extracted.repoFiles.count) files in \(elapsedMs) ms"
+        )
+        if let title = windowTitle, !title.isEmpty {
+            screenCollection.setFocusedWindowTitle(title)
+        }
+        if let rawAXText, !rawAXText.isEmpty {
+            // Preserve captured AX text as an `On screen:` fallback when Screen Recording/OCR is off.
+            screenCollection.setAXFallback(text: rawAXText, title: windowTitle)
+            sendStreamScreenContext()
+        }
+        mergeExtractedScreenVocabulary(
+            extracted, bundleID: bundleID, host: host, denylist: denylist)
+    }
+
+    /// Harvest structured technical vocabulary directly from Vision OCR text + window title
+    /// (critical for GPU-rendered terminals like `cmux`, `Ghostty`, `Alacritty`, `WezTerm`,
+    /// `Kitty`, `iTerm2`, and canvas webviews where AX exposes 0 terms).
+    private func harvestScreenVocabularyFromOCR(text: String, windowTitle: String?) {
+        guard isRecording, let target = dictationTarget, !target.denied else { return }
+        guard !text.isEmpty || !(windowTitle ?? "").isEmpty else { return }
+        let known = Set(
+            appStore.dictionaryEntries.flatMap { [$0.phrase] + ($0.replacement.map { [$0] } ?? []) })
+        let extracted = ScreenVocabularyExtractor.extractStructured(
+            from: text, windowTitle: windowTitle, known: known)
+        mergeExtractedScreenVocabulary(
+            extracted, bundleID: target.bundleID, host: target.urlHost,
+            denylist: appStore.settings.screenContextDenylist)
+    }
+
+    private func mergeExtractedScreenVocabulary(
+        _ extracted: ExtractedVocabulary, bundleID: String?, host: String?, denylist: [String]
+    ) {
+        let existingVars = activeVariableNames
+        if !extracted.variableNames.isEmpty {
+            var seen = Set(existingVars.map { $0.lowercased() })
+            var mergedVars = existingVars
+            for v in extracted.variableNames where seen.insert(v.lowercased()).inserted {
+                mergedVars.append(v)
+            }
+            activeVariableNames = Array(mergedVars.prefix(ScreenVocabularyExtractor.maxStructuredPerKind))
+        }
+        let existingFiles = activeRepoFiles
+        if !extracted.repoFiles.isEmpty {
+            var seen = Set(existingFiles.map { $0.lowercased() })
+            var mergedFiles = existingFiles
+            for f in extracted.repoFiles where seen.insert(f.lowercased()).inserted {
+                mergedFiles.append(f)
+            }
+            activeRepoFiles = Array(mergedFiles.prefix(ScreenVocabularyExtractor.maxStructuredPerKind))
+        }
+        guard !extracted.terms.isEmpty else { return }
         screenVocabularyLRU.record(
-            terms: terms, bundleID: bundleID, host: host, denylist: denylist)
+            terms: extracted.terms, bundleID: bundleID, host: host, denylist: denylist)
+        let combinedFresh: [String] = {
+            var seen = Set<String>()
+            var out = [String]()
+            for t in extracted.terms + activeScreenTerms {
+                if seen.insert(t.lowercased()).inserted { out.append(t) }
+            }
+            return out
+        }()
         let merged = screenVocabularyLRU.mergedTerms(
-            fresh: terms, bundleID: bundleID, host: host, denylist: denylist)
+            fresh: combinedFresh, bundleID: bundleID, host: host, denylist: denylist)
         guard !merged.isEmpty else { return }
         activeScreenTerms = merged
         screenTermsSent = true
-        engine.send(["cmd": "screen_terms", "terms": merged])
+        var cmd: [String: Any] = ["cmd": "screen_terms", "terms": merged]
+        if !activeVariableNames.isEmpty { cmd["variable_names"] = activeVariableNames }
+        if !activeRepoFiles.isEmpty { cmd["repo_files"] = activeRepoFiles }
+        engine.send(cmd)
     }
 
     /// The dictation is over (pasted, cancelled, dropped, superseded): its terms must never
@@ -4543,16 +4701,25 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func clearScreenTerms() {
         screenVocabulary.cancel()
         activeScreenTerms = []
+        activeVariableNames = []
+        activeRepoFiles = []
         guard screenTermsSent else { return }
         screenTermsSent = false
         engine.send(["cmd": "screen_terms", "terms": []])
     }
 
-    /// `screen_terms` rides on `polish` and `screen_context` when there are any.
+    /// `screen_terms`, `variable_names`, and `repo_files` ride on `polish` and `screen_context`.
     private func withScreenTerms(_ command: [String: Any]) -> [String: Any] {
-        guard !activeScreenTerms.isEmpty else { return command }
         var command = command
-        command["screen_terms"] = activeScreenTerms
+        if !activeScreenTerms.isEmpty {
+            command["screen_terms"] = activeScreenTerms
+        }
+        if !activeVariableNames.isEmpty {
+            command["variable_names"] = activeVariableNames
+        }
+        if !activeRepoFiles.isEmpty {
+            command["repo_files"] = activeRepoFiles
+        }
         return command
     }
 
@@ -4638,12 +4805,26 @@ final class AppController: NSObject, NSApplicationDelegate {
                 }.value
                 reads = ScreenContextCapture.keptReads(reads, allowed: focusedPage, now: after)
             }
-            let frontWindowID = frontPID.flatMap { ScreenContextCapture.frontWindow(of: $0)?.id }
+            let frontWindow = frontPID.flatMap { ScreenContextCapture.frontWindow(of: $0) }
+            let frontWindowID = frontWindow?.id
+            let frontWindowTitle = frontWindow?.title
             guard !Task.isCancelled, let self, self.screenReads.isCurrent(token) else { return }
+            if let frontWindowTitle, !frontWindowTitle.isEmpty {
+                self.screenCollection.setFocusedWindowTitle(frontWindowTitle)
+            }
+            var focusedOCRChunks = [String]()
             for read in reads {
                 let focused = frontWindowID.map { read.windowIDs.contains($0) } ?? false
                 self.screenCollection.add(keys: read.keys, text: read.text, isFocused: focused)
+                if focused && !read.text.isEmpty {
+                    focusedOCRChunks.append(read.text)
+                }
             }
+            let harvestText =
+                !focusedOCRChunks.isEmpty
+                ? focusedOCRChunks.joined(separator: "\n")
+                : self.screenCollection.activePromptText()
+            self.harvestScreenVocabularyFromOCR(text: harvestText, windowTitle: frontWindowTitle)
             self.screenInitialDone = true
             self.screenContextUpdated()
         }
@@ -4706,7 +4887,11 @@ final class AppController: NSObject, NSApplicationDelegate {
             // dropped whole: its text must never reach the correction.
             guard let self, self.screenReads.finish(token), !Task.isCancelled else { return }
             if let text {
+                if let title = window.title, !title.isEmpty {
+                    self.screenCollection.setFocusedWindowTitle(title)
+                }
                 self.screenCollection.add(keys: [window.captureKey], text: text, isFocused: true)
+                self.harvestScreenVocabularyFromOCR(text: text, windowTitle: window.title)
             }
             self.screenContextUpdated()
         }
@@ -4813,6 +4998,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         let id = activeId ?? "p\(pass)"
         var command: [String: Any] = ["cmd": "stream_start", "id": id]
         if let app = dictationTarget?.enginePayload, !app.isEmpty { command["app"] = app }
+        if appStore.settings.textboxContext, dictationTarget?.denied != true,
+            let textbox = dictationTextbox, !textbox.isEmpty
+        {
+            command["textbox"] = textbox.enginePayload
+        }
         engine.send(command)
         streamActive = true
     }

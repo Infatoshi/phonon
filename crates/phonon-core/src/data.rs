@@ -48,7 +48,7 @@ pub struct AsrTermEntry {
 }
 
 /// Most unfamiliar screen terms one dictation carries (ASR biasing and the envelope).
-pub const MAX_SCREEN_TERMS: usize = 24;
+pub const MAX_SCREEN_TERMS: usize = 64;
 
 /// Top-ranked personal dictionary entries injected unconditionally into `canonical_terms`
 /// so starred, recent, and manual personal terms survive severe ASR mangling.
@@ -1328,6 +1328,42 @@ fn normalized_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_discourse_filler_word(word: &str) -> bool {
+    matches!(
+        word,
+        "uh" | "um"
+            | "erm"
+            | "hmm"
+            | "er"
+            | "ah"
+            | "mm"
+            | "hm"
+            | "umm"
+            | "uhh"
+            | "uhm"
+            | "uhhuh"
+            | "like"
+            | "so"
+            | "well"
+            | "actually"
+            | "basically"
+            | "literally"
+            | "sorry"
+            | "wait"
+            | "okay"
+            | "ok"
+            | "right"
+            | "yeah"
+    )
+}
+
+fn is_discourse_filler_bigram(a: &str, b: &str) -> bool {
+    matches!(
+        (a, b),
+        ("you", "know") | ("i", "mean") | ("kind", "of") | ("sort", "of")
+    )
+}
+
 fn deletes_meaningful_words_only(source: &[String], candidate: &[String]) -> bool {
     if candidate.len() >= source.len() {
         return false;
@@ -1344,13 +1380,27 @@ fn deletes_meaningful_words_only(source: &[String], candidate: &[String]) -> boo
     if candidate_index != candidate.len() {
         return false;
     }
-    removed.into_iter().any(|index| {
+    let mut i = 0;
+    while i < removed.len() {
+        let index = removed[i];
+        // Adjacent removed filler bigram ("you know", "i mean", "kind of", "sort of").
+        if i + 1 < removed.len()
+            && removed[i + 1] == index + 1
+            && is_discourse_filler_bigram(source[index].as_str(), source[index + 1].as_str())
+        {
+            i += 2;
+            continue;
+        }
         let word = source[index].as_str();
-        let filler = matches!(word, "uh" | "um" | "erm" | "hmm");
+        let filler = is_discourse_filler_word(word);
         let duplicate = index > 0 && source[index - 1] == source[index]
             || index + 1 < source.len() && source[index + 1] == source[index];
-        !filler && !duplicate
-    })
+        if !filler && !duplicate {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn delete_recording(id: &str) -> Result<()> {
@@ -2105,8 +2155,8 @@ mod tests {
 
     #[test]
     fn screen_terms_are_normalized_and_capped() {
-        let many: Vec<String> = (0..40).map(|i| format!("Term{i}")).collect();
-        assert_eq!(normalize_screen_terms(&many).len(), 24);
+        let many: Vec<String> = (0..80).map(|i| format!("Term{i}")).collect();
+        assert_eq!(normalize_screen_terms(&many).len(), 64);
         assert_eq!(
             normalize_screen_terms(&[" cuBLAS ", "CUBLAS", "", "H100"]),
             vec!["cuBLAS", "H100"]
@@ -2561,6 +2611,43 @@ mod tests {
         assert_eq!(
             safe_polish_output(&dictionary, "Run the the test.", "Run the test.").text,
             "Run the test."
+        );
+        assert_eq!(
+            safe_polish_output(
+                &dictionary,
+                "It is like basically ready now.",
+                "It is ready now."
+            )
+            .text,
+            "It is ready now."
+        );
+        assert_eq!(
+            safe_polish_output(
+                &dictionary,
+                "We should you know ship this today.",
+                "We should ship this today."
+            )
+            .text,
+            "We should ship this today."
+        );
+        assert_eq!(
+            safe_polish_output(
+                &dictionary,
+                "Well actually let us deploy it.",
+                "Let us deploy it."
+            )
+            .text,
+            "Let us deploy it."
+        );
+        // Negations and content words must still be protected against accidental drops.
+        assert_eq!(
+            safe_polish_output(
+                &dictionary,
+                "Do not deploy the broken build.",
+                "Do deploy the broken build."
+            )
+            .text,
+            "Do not deploy the broken build."
         );
     }
 

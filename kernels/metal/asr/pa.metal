@@ -547,7 +547,8 @@ kernel void subflat(constant Sub & P [[buffer(0)]], device float * A [[buffer(2)
 #define NTOK 1025
 #define NSL 20                        // joint row slices per frame (fixed: the order of the softmax partial sums)
 #define RPT ((NOUT + NSL - 1) / NSL)
-#define PSTRIDE 12  // uints per slice partial: max, argmax, Z, Sx, duration max / argmax, runner-up, best child
+#define PSTRIDE 12  // uints per slice partial: max, argmax, Z, Sx, duration max / argmax, runner-up, best child, non-blank runner-up (logit, id)
+#define OUT_STRIDE 6  // uints per emitted token: id, duration index, step, confidence, top2_margin (float bits), runner_up_id (~0: none)
 #ifndef TDT_LNU
 #define TDT_LNU 8                     // LSTM units per threadgroup (HD / TDT_LNU threadgroups of 256 threads)
 #endif
@@ -797,14 +798,24 @@ kernel void tdt_joint(TDT_ARGS, uint2 tgp [[threadgroup_position_in_grid]]) {
     part[3] = as_type<uint>(Sx);
     part[4] = as_type<uint>(dm);
     part[5] = di;
-    // second-best token logit of the slice (debug: the margin of the argmax)
-    float m2 = -INFINITY;
-    for (uint r = r0; r < min(r1, (uint) NTOK); ++r) if (r != mi) m2 = max(m2, lg[r - r0]);
+    // second-best token logit of the slice (debug: the margin of the argmax) and best non-blank runner-up (logit, id)
+    float m2 = -INFINITY, m2_nb = -INFINITY;
+    uint id2_nb = ~0u;
+    for (uint r = r0; r < min(r1, (uint) NTOK); ++r) {
+        if (r != mi) {
+            const float v = lg[r - r0];
+            m2 = max(m2, v);
+            if (r < NTOK - 1 && v > m2_nb) { m2_nb = v; id2_nb = r; }
+        }
+    }
     part[6] = as_type<uint>(m2);
+    part[9] = as_type<uint>(m2_nb);
+    part[10] = id2_nb;
 }
 
 // the decisions over the joint batch (one threadgroup of 256: thread 0 decides, all copy the checkpoint state)
-// output (uints): [0] count, then per token: id, duration index, step, confidence (float bits)
+// output (uints): [0] count, then per token (OUT_STRIDE = 6): id, duration index, step, confidence (float bits),
+// top2_margin (float bits, emitted logit minus best non-blank runner-up), runner_up_id (non-blank token id, ~0 if none)
 kernel void tdt_decide(TDT_ARGS) {
     device TdtCtl & C = *(device TdtCtl *) (A + P.S);
     device float * S = A + P.S;
@@ -912,7 +923,31 @@ kernel void tdt_decide(TDT_ARGS) {
                 }
                 if (emit) {
                     if (nout < P.maxout) {
-                        out[1 + 4 * nout] = k; out[2 + 4 * nout] = d; out[3 + 4 * nout] = step; out[4 + 4 * nout] = conf;
+                        float m2_nb = -INFINITY;
+                        uint id2_nb = ~0u;
+                        for (uint t = 0; t < NSL; ++t) {
+                            device const uint * pt = PART + t * PSTRIDE;
+                            const uint tid1 = pt[1];
+                            if (tid1 != k && tid1 < NTOK - 1 && pm[t] > m2_nb) {
+                                m2_nb = pm[t];
+                                id2_nb = tid1;
+                            }
+                            const float v2 = as_type<float>(pt[9]);
+                            const uint tid2 = pt[10];
+                            if (tid2 != ~0u && tid2 != k && v2 > m2_nb) {
+                                m2_nb = v2;
+                                id2_nb = tid2;
+                            }
+                        }
+                        const float emit_logit = flip ? BL : m;
+                        const float top2_margin = id2_nb != ~0u ? (emit_logit - m2_nb) : 100.f;
+                        device uint * row = out + 1 + OUT_STRIDE * nout;
+                        row[0] = k;
+                        row[1] = d;
+                        row[2] = step;
+                        row[3] = conf;
+                        row[4] = as_type<uint>(top2_margin);
+                        row[5] = id2_nb;
                     }
                     n_flips += flip;
                     ++nout;

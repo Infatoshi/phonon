@@ -504,17 +504,21 @@ struct KeyDownFieldRead {
                 fieldPID: snapshot.pid, targetPID: targetPID,
                 ownPID: ProcessInfo.processInfo.processIdentifier,
                 isSecure: snapshot.isSecure),
-            let value = snapshot.value, let selection = snapshot.selection
+            let value = snapshot.value
         else { return none }
         var textbox: TextboxContext?
-        if wantTextbox {
+        if wantTextbox, let selection = snapshot.selection {
             let context = TextboxContext.around(value: value, selection: selection)
             textbox = context.sanitized(bundleID: target.bundleID)
         }
         var editSnapshot: PrePasteSnapshot?
         if wantEditSnapshot, (value as NSString).length <= EditObservationTracker.maxContentsUTF16 {
+            // Many Electron/web/custom editors expose AXValue without AXSelectedTextRange;
+            // fall back to end-of-field so post-paste edit learning still attaches.
+            let editSelection =
+                snapshot.selection ?? NSRange(location: (value as NSString).length, length: 0)
             editSnapshot = PrePasteSnapshot(
-                element: snapshot.element, pid: snapshot.pid, value: value, selection: selection)
+                element: snapshot.element, pid: snapshot.pid, value: value, selection: editSelection)
         }
         return KeyDownFieldRead(textbox: textbox, editSnapshot: editSnapshot)
     }

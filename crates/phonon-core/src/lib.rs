@@ -181,6 +181,16 @@ pub struct Engine {
     stream_category: Option<(String, app_context::AppCategory)>,
     /// The open stream's target bundle id and page host, for a per-app or per-site writing mode.
     stream_bundle: Option<(String, String, Option<String>)>,
+    /// The open stream's text-box context (`before_text` / `selected_text` / `after_text`)
+    /// captured at key-down (`stream_start` / `stream_app`), so background commits carry the
+    /// exact same `Before cursor:` line as the final polish and preserve the KV/conv cache.
+    stream_textbox: Option<(String, app_context::TextboxContext)>,
+    /// Structured code entities harvested from screen/OCR for the active dictation.
+    active_variable_names: Vec<String>,
+    active_repo_files: Vec<String>,
+    /// Acoustic telemetry (`asr_tokens`, `asr_score`, `asr_alternatives`, `asr_pauses`)
+    /// returned on final ASR results, keyed by pass id until consumed by `polish_request`.
+    asr_telemetry: HashMap<String, phonon_asr::AsrTelemetry>,
     stream_commit_category: (Option<app_context::AppCategory>, Option<String>),
     /// The open stream whose background drafts go out as `draft` results: settings.json
     /// `live_text` as of its `stream_start` (re-read only when the file changed), so a
@@ -289,14 +299,30 @@ fn byok_text_passes(dictionary: &data::DictionaryFile, source: &str, remote: &st
 /// never in Slack or Teams, even with formal picked for them. A chat app in formal mode also
 /// gets the greeting and sign-off newlines the refiner wrote itself joined back
 /// (`linebreak::chat_join`); lists stay.
+///
+/// Already-formatted multi-line bullet/numbered lists (`\n- ` or `\n1. `) from the sidecar's
+/// orthogonal layout pass are preserved without re-splitting mid-bullet.
 fn final_layout(text: &str, mode: &str, category: Option<app_context::AppCategory>) -> String {
     use app_context::AppCategory;
+    let has_formatted_list = text.contains("\n- ") || text.contains("\n1. ");
     if category == Some(AppCategory::Email) {
-        app_context::email_layout(&phonon_llm::linebreak::lists(text))
+        let with_lists = if has_formatted_list {
+            text.to_string()
+        } else {
+            phonon_llm::linebreak::lists(text)
+        };
+        app_context::email_layout(&with_lists)
     } else if mode == "formal"
         && matches!(category, Some(AppCategory::WorkChat | AppCategory::Chat))
     {
-        phonon_llm::linebreak::layout(&phonon_llm::linebreak::chat_join(text), mode, false)
+        let joined = phonon_llm::linebreak::chat_join(text);
+        if has_formatted_list {
+            joined
+        } else {
+            phonon_llm::linebreak::layout(&joined, mode, false)
+        }
+    } else if has_formatted_list {
+        text.to_string()
     } else {
         phonon_llm::linebreak::layout(text, mode, false)
     }
@@ -375,6 +401,10 @@ impl Engine {
             stream_envelope: None,
             stream_category: None,
             stream_bundle: None,
+            stream_textbox: None,
+            active_variable_names: Vec::new(),
+            active_repo_files: Vec::new(),
+            asr_telemetry: HashMap::new(),
             stream_commit_category: (None, None),
             live_text_stream: None,
             dictation: meeting::DictationActivity::default(),
@@ -439,9 +469,16 @@ impl Engine {
                     text,
                     seconds,
                     partial,
+                    telemetry,
                 } => {
                     if let Some(request_id) = id.as_deref().filter(|_| !partial) {
                         self.dictation.asr_done(request_id, Instant::now());
+                        if let Some(t) = telemetry {
+                            if self.asr_telemetry.len() >= 32 {
+                                self.asr_telemetry.clear();
+                            }
+                            self.asr_telemetry.insert(request_id.to_string(), t);
+                        }
                     }
                     if id.as_deref() == Some(STARTUP_ASR_BATCH_ID) {
                         if asr_smoke_passed(&text) {
@@ -1065,6 +1102,17 @@ impl Engine {
         id: Option<&str>,
         app: Option<&serde_json::Value>,
     ) -> Result<()> {
+        self.stream_start_with_textbox(id, app, None)
+    }
+
+    /// `stream_start` with optional key-down `textbox` context (`before_text`, `selected_text`,
+    /// `after_text`) so streaming commits share the exact `Before cursor:` KV prefix.
+    pub fn stream_start_with_textbox(
+        &mut self,
+        id: Option<&str>,
+        app: Option<&serde_json::Value>,
+        textbox: Option<&serde_json::Value>,
+    ) -> Result<()> {
         self.dictation.key_down(Instant::now());
         if let (true, Some(stream_id)) = (self.stream_refine && self.llm_ready, id) {
             self.segment_streams.clear();
@@ -1077,10 +1125,14 @@ impl Engine {
             self.stream_envelope = None;
             self.stream_category = None;
             self.stream_bundle = None;
+            self.stream_textbox = None;
             self.stream_commit_category = (None, None);
             self.live_text_stream = self.styles.live_text().then(|| stream_id.to_string());
             if let Some(app) = app {
                 self.stream_app(stream_id, app);
+            }
+            if let Some(textbox) = textbox {
+                self.stream_textbox(stream_id, textbox);
             }
             if let Some(polisher) = self.polisher.as_mut() {
                 polisher.stream_reset()?;
@@ -1092,9 +1144,83 @@ impl Engine {
     }
 
     /// Screen text for the stream `id` (captured at key down); later commits use it.
+    /// When no speech segment has committed yet, also prefill the system prompt
+    /// (mode + vocab + On screen + Before cursor) into the refiner while the speaker talks.
     pub fn stream_screen_context(&mut self, id: &str, text: &str) {
-        if self.segment_streams.contains_key(id) {
+        if let Some(seen) = self.segment_streams.get(id) {
+            let no_commits_yet = seen.is_empty();
             self.stream_screen_text = Some((id.to_string(), text.to_string()));
+            if no_commits_yet && !text.is_empty() && self.llm_ready {
+                let category = self.stream_commit_context(Some(id));
+                let (bundle, host) = match &self.stream_bundle {
+                    Some((stream_id, bundle, host)) if stream_id == id => {
+                        (Some(bundle.clone()), host.clone())
+                    }
+                    _ => (None, None),
+                };
+                let mode = self
+                    .styles
+                    .writing_mode_for(bundle.as_deref(), host.as_deref());
+                let textbox = match &self.stream_textbox {
+                    Some((stream_id, tb)) if stream_id == id => Some(tb),
+                    _ => None,
+                };
+                let input = self.dictionary.prepare_polish_input_with_screen_terms(
+                    "",
+                    text,
+                    &self.active_screen_terms,
+                );
+                let context = app_context::with_code_entities(
+                    app_context::with_textbox(
+                        app_context::with_screen_text(
+                            app_context::with_writing_mode(
+                                stream_commit_json(category, None),
+                                mode.as_deref(),
+                            ),
+                            text,
+                        ),
+                        textbox,
+                    ),
+                    &self.active_variable_names,
+                    &self.active_repo_files,
+                );
+                if let Some(polisher) = self.polisher.as_mut() {
+                    let _ = polisher.stream_prefill(&input, context.as_ref());
+                }
+            }
+        }
+    }
+
+    /// Text-box context for the stream `id` (captured at key down); later commits use it so
+    /// `Before cursor:` matches the final polish and preserves the KV/conv cache.
+    pub fn stream_textbox(&mut self, id: &str, textbox: &serde_json::Value) {
+        if self.segment_streams.contains_key(id) {
+            self.stream_textbox = app_context::TextboxContext::from_request(textbox)
+                .map(|tb| (id.to_string(), tb));
+        }
+    }
+
+    /// Record structured code entities (`variable_names`, `repo_files`) harvested from screen/OCR.
+    pub fn add_code_entities(&mut self, variable_names: &[String], repo_files: &[String]) {
+        if !variable_names.is_empty() {
+            self.active_variable_names = data::normalize_screen_terms(
+                &self
+                    .active_variable_names
+                    .iter()
+                    .chain(variable_names)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if !repo_files.is_empty() {
+            self.active_repo_files = data::normalize_screen_terms(
+                &self
+                    .active_repo_files
+                    .iter()
+                    .chain(repo_files)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
         }
     }
 
@@ -1156,12 +1282,23 @@ impl Engine {
             &self.active_screen_terms,
         );
         let live = id.filter(|id| self.live_text_stream.as_deref() == Some(*id));
-        let context = app_context::with_screen_text(
-            app_context::with_writing_mode(
-                stream_commit_json(category, live.map(|id| (id, index))),
-                mode.as_deref(),
+        let textbox = match (&self.stream_textbox, id) {
+            (Some((stream_id, tb)), Some(id)) if stream_id == id => Some(tb),
+            _ => None,
+        };
+        let context = app_context::with_code_entities(
+            app_context::with_textbox(
+                app_context::with_screen_text(
+                    app_context::with_writing_mode(
+                        stream_commit_json(category, live.map(|id| (id, index))),
+                        mode.as_deref(),
+                    ),
+                    &screen,
+                ),
+                textbox,
             ),
-            &screen,
+            &self.active_variable_names,
+            &self.active_repo_files,
         );
         let polisher = self.polisher.as_mut()?;
         let error = polisher
@@ -1229,6 +1366,8 @@ impl Engine {
     /// The dictation is over (its polish went out, or it ended without one): its screen
     /// terms go, in the ASR too. Nothing is sent when there were none.
     pub fn clear_screen_terms(&mut self) {
+        self.active_variable_names.clear();
+        self.active_repo_files.clear();
         if !self.active_screen_terms.is_empty() {
             self.replace_screen_terms(Vec::new(), true);
         }
@@ -1289,6 +1428,13 @@ impl Engine {
             {
                 self.stream_bundle = None;
             }
+            if self
+                .stream_textbox
+                .as_ref()
+                .is_some_and(|(sid, _)| sid == stream_id)
+            {
+                self.stream_textbox = None;
+            }
             if self.live_text_stream.as_deref() == Some(stream_id) {
                 self.live_text_stream = None;
             }
@@ -1296,6 +1442,7 @@ impl Engine {
             self.stream_screen_text = None;
             self.stream_category = None;
             self.stream_bundle = None;
+            self.stream_textbox = None;
             self.live_text_stream = None;
         }
         if had_segment {
@@ -1366,12 +1513,20 @@ impl Engine {
             app.as_ref().map(|app| app.bundle_id.as_str()),
             app.as_ref().and_then(|app| app.url_host.as_deref()),
         );
-        let context = app_context::with_screen_text(
-            app_context::with_writing_mode(
-                app_context::polish_context(app.as_ref(), &style, textbox.as_ref()),
-                mode.as_deref(),
+        let telemetry = id.and_then(|req_id| self.asr_telemetry.remove(req_id));
+        let context = app_context::with_asr_telemetry(
+            app_context::with_code_entities(
+                app_context::with_screen_text(
+                    app_context::with_writing_mode(
+                        app_context::polish_context(app.as_ref(), &style, textbox.as_ref()),
+                        mode.as_deref(),
+                    ),
+                    screen_text,
+                ),
+                &self.active_variable_names,
+                &self.active_repo_files,
             ),
-            screen_text,
+            telemetry.as_ref(),
         );
         let layout_mode = mode
             .clone()
@@ -1466,6 +1621,9 @@ impl Engine {
 
     pub fn prewarm_polish(&mut self) -> Result<()> {
         self.dictation.key_down(Instant::now());
+        if self.asr_ready {
+            let _ = self.asr.prewarm();
+        }
         match self.polisher.as_mut() {
             Some(polisher) if self.llm_ready => polisher.prewarm(),
             _ => Ok(()),
@@ -1880,7 +2038,9 @@ pub fn run_engine_serve() -> Result<()> {
                     }
                     "stream_start" => {
                         let id = v.get("id").and_then(|x| x.as_str());
-                        if let Err(e) = eng.stream_start(id, v.get("app")) {
+                        if let Err(e) =
+                            eng.stream_start_with_textbox(id, v.get("app"), v.get("textbox"))
+                        {
                             emit(&json!({"type":"error","id":id,"msg":format!("{e:#}")}));
                         }
                     }
@@ -1888,6 +2048,9 @@ pub fn run_engine_serve() -> Result<()> {
                         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
                         if let Some(app) = v.get("app") {
                             eng.stream_app(id, app);
+                        }
+                        if let Some(textbox) = v.get("textbox") {
+                            eng.stream_textbox(id, textbox);
                         }
                     }
                     "stream_chunk" => {
@@ -1920,8 +2083,18 @@ pub fn run_engine_serve() -> Result<()> {
                         let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
                         eng.stream_screen_context(id, text);
                         eng.add_screen_terms(&screen_terms_field(&v, "screen_terms"), true);
+                        eng.add_code_entities(
+                            &screen_terms_field(&v, "variable_names"),
+                            &screen_terms_field(&v, "repo_files"),
+                        );
                     }
-                    "screen_terms" => eng.set_screen_terms(&screen_terms_field(&v, "terms")),
+                    "screen_terms" => {
+                        eng.set_screen_terms(&screen_terms_field(&v, "terms"));
+                        eng.add_code_entities(
+                            &screen_terms_field(&v, "variable_names"),
+                            &screen_terms_field(&v, "repo_files"),
+                        );
+                    }
                     "polish" => {
                         let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
                         let context = v.get("context").and_then(|x| x.as_str()).unwrap_or("");
@@ -1929,6 +2102,10 @@ pub fn run_engine_serve() -> Result<()> {
                         // the polish is the dictation's last step: its screen terms apply to it
                         // and then go, so they never reach the next dictation
                         eng.add_screen_terms(&screen_terms_field(&v, "screen_terms"), false);
+                        eng.add_code_entities(
+                            &screen_terms_field(&v, "variable_names"),
+                            &screen_terms_field(&v, "repo_files"),
+                        );
                         let outcome = eng.polish_request(
                             text,
                             context,
@@ -2169,6 +2346,52 @@ mod tests {
         );
         let polish = serde_json::json!({"cmd":"polish","text":"x"});
         assert!(super::screen_terms_field(&polish, "screen_terms").is_empty());
+    }
+
+    #[test]
+    fn final_layout_preserves_already_formatted_bullet_lists() {
+        let formatted = "Agenda:\n- Check 1. first item\n- Check 2. second item";
+        assert_eq!(
+            super::final_layout(formatted, "minimal", Some(AppCategory::Docs)),
+            formatted
+        );
+        assert_eq!(
+            super::final_layout(formatted, "prompt", Some(AppCategory::Code)),
+            formatted
+        );
+    }
+
+    #[test]
+    fn stream_context_carries_textbox_code_entities_and_asr_telemetry() {
+        let tb = crate::app_context::TextboxContext {
+            before_text: "We should check".into(),
+            selected_text: String::new(),
+            after_text: String::new(),
+        };
+        let telemetry = phonon_asr::AsrTelemetry {
+            asr_tokens: Some(json!([{"word": "cuBLAS", "conf": 0.91}])),
+            asr_score: Some(-0.22),
+            asr_alternatives: Some(json!([{"span": "coo blast", "alt": "cuBLAS", "margin": 0.4}])),
+            asr_pauses: Some(json!([{"word_idx": 2, "ms": 320}])),
+        };
+        let ctx = crate::app_context::with_asr_telemetry(
+            crate::app_context::with_code_entities(
+                crate::app_context::with_textbox(
+                    stream_commit_json(Some(AppCategory::Code), None),
+                    Some(&tb),
+                ),
+                &["streamRefineEnabled".into()],
+                &["pa.metal".into(), "pe.mm".into()],
+            ),
+            Some(&telemetry),
+        )
+        .unwrap();
+        assert_eq!(ctx["textbox"]["before_text"], "We should check");
+        assert_eq!(ctx["variable_names"], json!(["streamRefineEnabled"]));
+        assert_eq!(ctx["repo_files"], json!(["pa.metal", "pe.mm"]));
+        assert_eq!(ctx["asr_score"], json!(-0.22));
+        assert_eq!(ctx["asr_alternatives"][0]["alt"], "cuBLAS");
+        assert_eq!(ctx["asr_pauses"][0]["ms"], 320);
     }
     use crate::data::{DictionaryEntry, DictionaryFile};
     use serde_json::json;

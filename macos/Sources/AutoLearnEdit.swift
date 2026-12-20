@@ -83,6 +83,54 @@ enum AutoLearnPolicy {
 
     private static let identifierSymbols: Set<Character> = ["_", ".", "+", "#", "/", "@"]
 
+    /// High-frequency single English words and brand/hardware words that must NEVER be
+    /// attached as exact `spokenForms` replacement rules on auto-learned entries (so e.g.
+    /// `Phonon` or `FluidAudio` never learns a rule overwriting `"iPhone"` or `"forward"`).
+    static let dangerousSingleSpokenForms: Set<String> = [
+        "iphone", "ipad", "macbook", "forward", "phone", "fluid", "audio", "voice", "video",
+        "window", "screen", "cursor", "code", "file", "files", "model", "models", "stream",
+        "light", "night", "right", "might", "fight", "site", "write", "white", "solid",
+        "check", "track", "stack", "block", "clock", "click", "quick", "work", "word", "world",
+        "power", "paper", "water", "order", "other", "after", "under", "never", "every",
+        "first", "point", "place", "space", "state", "start", "smart", "short", "small",
+        "large", "great", "group", "build", "clean", "clear", "close", "local", "total",
+        "final", "level", "value", "table", "label", "panel", "index", "input", "output",
+        "error", "debug", "agent", "token", "cache", "patch", "batch", "match", "watch",
+        "catch", "fetch", "merge", "branch", "change", "charge", "chance", "choice", "course",
+        "source", "force", "focus", "board", "frame", "train", "brain", "chain", "plain",
+        "claim", "scale", "score", "store", "share", "shape", "shift", "sleep", "speed",
+        "spend", "split", "stage", "stand", "stick", "still", "stock", "stone", "story",
+        "style", "super", "sweet", "taste", "teach", "terms", "theme", "thick", "thing",
+        "think", "third", "three", "throw", "tight", "times", "title", "today", "topic",
+        "touch", "tough", "tower", "trade", "trail", "treat", "trend", "trial", "trick",
+        "tried", "trust", "truth", "twice", "union", "unity", "until", "upper", "usage",
+        "usual", "valid", "visit", "vital", "waste", "wheel", "whole", "wrong", "wrote",
+        "yield", "young", "open", "note", "notes", "test", "tests", "time", "line", "lines",
+        "name", "names", "data", "text", "chat", "mail", "email", "send", "sent", "copy",
+        "paste", "edit", "save", "read", "load", "sync", "push", "pull", "diff", "logs",
+    ]
+
+    /// Whether `observedSource` is safe to save as a `spokenForm` mapping onto `phrase`
+    /// without risking common-English-word poisoning in future dictations.
+    static func isSafeSpokenForm(_ observedSource: String?, for phrase: String) -> Bool {
+        guard let raw = observedSource?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !raw.isEmpty,
+            raw.caseInsensitiveCompare(phrase) != .orderedSame
+        else { return false }
+        let words = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !words.isEmpty else { return false }
+        if words.count == 1 {
+            let word = words[0]
+            let lower = word.lowercased()
+            if stopwords.contains(lower) || isContraction(word) { return false }
+            if dangerousSingleSpokenForms.contains(lower) { return false }
+            // Very short plain alphabetic single words (<= 4 chars) are too collision-prone
+            // as global exact replacement triggers.
+            if word.count <= 4 && word.allSatisfy(\.isLetter) { return false }
+        }
+        return true
+    }
+
     /// Whether a candidate is high enough confidence to auto-add to the dictionary.
     static func isEligible(_ candidate: AutoLearnCandidate) -> Bool {
         let phrase = candidate.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -305,7 +353,9 @@ extension NativeAppStore {
             let observed = candidate.observedSource?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let cleanObserved: String? = {
-                guard let observed, !observed.isEmpty, !same(observed, phrase) else { return nil }
+                guard let observed,
+                    AutoLearnPolicy.isSafeSpokenForm(observed, for: phrase)
+                else { return nil }
                 return observed
             }()
 

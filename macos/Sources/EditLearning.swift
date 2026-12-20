@@ -172,33 +172,64 @@ struct EditObservationTracker {
         // UTF-16 literal comparison: the offsets below are UTF-16, and Swift's
         // own hasPrefix would treat é and e + combining accent as equal.
         let whole = NSRange(location: 0, length: afterText.length)
-        guard afterText.length >= (before as NSString).length + (after as NSString).length,
+        let prefixOk =
             before.isEmpty
-                || afterText.range(of: before, options: [.anchored, .literal], range: whole)
-                    .location != NSNotFound,
+            || afterText.range(of: before, options: [.anchored, .literal], range: whole).location
+                != NSNotFound
+        let suffixOk =
             after.isEmpty
-                || afterText.range(
-                    of: after, options: [.anchored, .backwards, .literal], range: whole
-                ).location != NSNotFound
-        else { return .failure(.notFound) }
-        let regionRange = NSRange(
-            location: (before as NSString).length,
-            length: afterText.length - (before as NSString).length - (after as NSString).length)
-        let region = afterText.substring(with: regionRange)
-        guard !region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            Self.plausibleLanding(pasted: pasted, region: region)
-        else { return .failure(.notFound) }
-        let tracker = EditObservationTracker(
-            baseline: region,
-            beforeAnchor: String((before as NSString).substring(
-                from: max(0, (before as NSString).length - anchorLength))),
-            afterAnchor: String((after as NSString).substring(
-                to: min((after as NSString).length, anchorLength))),
-            expectedOffset: regionRange.location,
-            startedAt: now,
-            latest: region,
-            withinThreshold: region)
-        return .success(tracker)
+            || afterText.range(
+                of: after, options: [.anchored, .backwards, .literal], range: whole
+            ).location != NSNotFound
+        if afterText.length >= (before as NSString).length + (after as NSString).length,
+            prefixOk, suffixOk
+        {
+            let regionRange = NSRange(
+                location: (before as NSString).length,
+                length: afterText.length - (before as NSString).length - (after as NSString).length)
+            let region = afterText.substring(with: regionRange)
+            if !region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                Self.plausibleLanding(pasted: pasted, region: region)
+            {
+                let tracker = EditObservationTracker(
+                    baseline: region,
+                    beforeAnchor: String((before as NSString).substring(
+                        from: max(0, (before as NSString).length - anchorLength))),
+                    afterAnchor: String((after as NSString).substring(
+                        to: min((after as NSString).length, anchorLength))),
+                    expectedOffset: regionRange.location,
+                    startedAt: now,
+                    latest: region,
+                    withinThreshold: region)
+                return .success(tracker)
+            }
+        }
+        // Fallback for fields whose placeholder text disappeared on paste (e.g. Electron/web
+        // chat inputs like "Reply to Claude...") or whose pre-paste selection was unavailable:
+        // locate `pasted` directly when it appears uniquely in `contentsAfter` and was not
+        // already present in `contentsBefore`.
+        let trimmedPasted = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPasted.count >= 3 {
+            let afterHits = Self.occurrences(of: pasted, in: afterText, from: 0)
+            let beforeHits = Self.occurrences(of: pasted, in: beforeText, from: 0)
+            if afterHits.count == 1 && beforeHits.isEmpty {
+                let hit = afterHits[0]
+                let beforeSlice = afterText.substring(to: hit.location) as NSString
+                let afterSlice = afterText.substring(from: NSMaxRange(hit)) as NSString
+                let tracker = EditObservationTracker(
+                    baseline: pasted,
+                    beforeAnchor: String(beforeSlice.substring(
+                        from: max(0, beforeSlice.length - anchorLength))),
+                    afterAnchor: String(afterSlice.substring(
+                        to: min(afterSlice.length, anchorLength))),
+                    expectedOffset: hit.location,
+                    startedAt: now,
+                    latest: pasted,
+                    withinThreshold: pasted)
+                return .success(tracker)
+            }
+        }
+        return .failure(.notFound)
     }
 
     /// The paste may not have been processed yet (region is the old

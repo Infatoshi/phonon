@@ -37,15 +37,22 @@ enum PasteDeliveryPolicy {
     ]
 
     static func codingCLI(bundleID: String?, windowTitle: String?) -> CodingCLI? {
-        guard let bundleID, let windowTitle else { return nil }
-        guard terminalBundleIDs.contains(bundleID.lowercased()) else { return nil }
+        guard let bundleID else { return nil }
+        let loweredBundle = bundleID.lowercased()
+        guard terminalBundleIDs.contains(loweredBundle) else { return nil }
 
-        let loweredTitle = windowTitle.lowercased()
+        let loweredTitle = windowTitle?.lowercased() ?? ""
         if loweredTitle.contains("claude") {
             return .claude
         }
         if loweredTitle.contains("codex") {
             return .codex
+        }
+        // `cmux` hosts coding-agent TUIs (Claude Code / Codex) under workspace names
+        // that rarely include "claude"/"codex" in the window title; use safe `.claude`
+        // chunking (single chunk for <= 600 chars & <= 2 newlines, lossless chunked above).
+        if loweredBundle == "com.cmuxterm.app" {
+            return .claude
         }
         return nil
     }

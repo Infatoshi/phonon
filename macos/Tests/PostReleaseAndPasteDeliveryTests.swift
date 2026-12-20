@@ -64,6 +64,30 @@ final class PostReleaseAndPasteDeliveryTests: XCTestCase {
         // Short prompt stays single chunk.
         let shortPrompt = "Run cargo test now."
         XCTAssertEqual(PasteDeliveryPolicy.chunks(for: shortPrompt, cli: .claude), [shortPrompt])
+
+        // `cmux` gets safe coding-CLI chunking even when workspace window title omits "claude".
+        XCTAssertEqual(
+            PasteDeliveryPolicy.codingCLI(bundleID: "com.cmuxterm.app", windowTitle: "phonon"),
+            .claude)
+        XCTAssertEqual(
+            PasteDeliveryPolicy.codingCLI(bundleID: "com.cmuxterm.app", windowTitle: "codex - phonon"),
+            .codex)
+    }
+
+    func testPostReleaseTailAdaptiveWhisperThresholdScalesWithSpeechLevel() {
+        // Loud speech (-22 dB) clamps at -42 dB.
+        XCTAssertEqual(PostReleaseTailState.adaptiveQuietThresholdDb(speechLevelDb: -22.0), -42.0)
+        // Quiet speech (-36 dB) lowers threshold to -50 dB.
+        XCTAssertEqual(PostReleaseTailState.adaptiveQuietThresholdDb(speechLevelDb: -36.0), -50.0)
+        // Whispered speech (-48 dB) floors at -58 dB so -52 dB trailing whisper is NOT clipped.
+        XCTAssertEqual(PostReleaseTailState.adaptiveQuietThresholdDb(speechLevelDb: -48.0), -58.0)
+
+        var tail = PostReleaseTailState(requiredQuietBlocks: 2, maxDurationMs: 180, blockDurationMs: 40)
+        tail.begin(speechLevelDb: -48.0)
+        XCTAssertEqual(tail.feedBlock(rmsDb: -52.0), .continueListening)
+        XCTAssertEqual(tail.feedBlock(rmsDb: -53.0), .continueListening)
+        XCTAssertEqual(tail.feedBlock(rmsDb: -60.0), .continueListening)
+        XCTAssertEqual(tail.feedBlock(rmsDb: -61.0), .stop(reason: .quiet))
     }
 
     func testChromePasteDropProtectionAndBoundaryNBSP() {

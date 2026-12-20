@@ -24,6 +24,7 @@ Kotlin (android RefinerPrompt.kt) definitions against the same file.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import NamedTuple
 
 INSTRUCTION = (
@@ -40,9 +41,11 @@ MODE_LINES = {
 VOCAB_PREFIX = "Vocabulary the speaker may use: "
 SCREEN_PREFIX = "On screen: "
 BEFORE_PREFIX = "Before cursor: "
+ACOUSTIC_ALT_PREFIX = "Acoustic alternatives: "
 # Training screens were at most 350 words; the text before the cursor at most the last 40.
 SCREEN_MAX_WORDS = 350
 BEFORE_MAX_WORDS = 40
+ACOUSTIC_ALT_MAX_ITEMS = 8
 
 _CLOSERS = "'\")]"
 
@@ -102,11 +105,37 @@ def join_rule(before: str | None, raw: str) -> str:
     return raw[:lead] + c.lower() + raw[lead + 1 :]
 
 
+def alternatives_text(alternatives: Sequence[str] | None) -> str:
+    """The Acoustic-alternatives line's text: cleaned, deduplicated, capped at ACOUSTIC_ALT_MAX_ITEMS."""
+    if not alternatives:
+        return ""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in alternatives:
+        if not isinstance(item, str):
+            continue
+        collapsed = " ".join(item.split())
+        if not collapsed:
+            continue
+        key = collapsed.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(collapsed)
+        if len(cleaned) >= ACOUSTIC_ALT_MAX_ITEMS:
+            break
+    return ", ".join(cleaned)
+
+
 def system_prompt(
-    vocab: list[str], mode_line: str = "", screen: str | None = None, before: str | None = None
+    vocab: list[str],
+    mode_line: str = "",
+    screen: str | None = None,
+    before: str | None = None,
+    alternatives: Sequence[str] | None = None,
 ) -> str:
-    """The system turn. `screen` and `before` are the raw texts the app has (None or empty:
-    no line); a refiner trained without context lines is never given them."""
+    """The system turn. `screen`, `before`, and `alternatives` are optional context lines
+    (None or empty: no line); a refiner trained without context lines is never given them."""
     system = INSTRUCTION
     if mode_line:
         system += "\n" + mode_line
@@ -118,6 +147,9 @@ def system_prompt(
     typed = before_text(before)
     if typed:
         system += "\n" + BEFORE_PREFIX + typed
+    alts = alternatives_text(alternatives)
+    if alts:
+        system += "\n" + ACOUSTIC_ALT_PREFIX + alts
     return system
 
 

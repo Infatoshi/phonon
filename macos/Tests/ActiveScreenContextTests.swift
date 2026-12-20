@@ -92,4 +92,24 @@ final class ActiveScreenContextTests: XCTestCase {
         XCTAssertEqual(merged.dropFirst().first, "BrandNewEntity")
         XCTAssertEqual(merged.filter { $0.caseInsensitiveCompare("TermAlpha55") == .orderedSame }.count, 1)
     }
+
+    func testPromptTextIncludesWindowTitleAndFallsBackToAXTextWhenOCREmpty() {
+        var collection = ScreenContextCollection()
+        collection.setAXFallback(
+            text: "Editing pe.mm and ScreenVocabulary.swift for cmux context capture.",
+            title: "phonon — cmux")
+        let axPrompt = collection.activePromptText(maxWords: 350)
+        XCTAssertTrue(axPrompt.hasPrefix("[Window: phonon — cmux]\n"), axPrompt)
+        XCTAssertTrue(axPrompt.contains("ScreenVocabulary.swift"), axPrompt)
+
+        // Once real OCR arrives, OCR takes priority over AX fallback while preserving title.
+        collection.add(
+            keys: ["10|1|cmux"],
+            text: "OCR visible line: LFM3-1.7B with DFlash2 drafter",
+            isFocused: true)
+        let ocrPrompt = collection.activePromptText(maxWords: 350)
+        XCTAssertTrue(ocrPrompt.hasPrefix("[Window: phonon — cmux]\n"), ocrPrompt)
+        XCTAssertTrue(ocrPrompt.contains("DFlash2"), ocrPrompt)
+        XCTAssertFalse(ocrPrompt.contains("ScreenVocabulary.swift"), ocrPrompt)
+    }
 }

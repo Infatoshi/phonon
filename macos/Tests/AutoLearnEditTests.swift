@@ -84,4 +84,47 @@ final class AutoLearnEditTests: XCTestCase {
         let reverted = try XCTUnwrap(store.dictionaryEntries.first { $0.phrase == "Phonon" })
         XCTAssertFalse(reverted.spokenForms.contains("phone on"))
     }
+
+    func testAutoLearnBlocksCommonEnglishWordSpokenFormPoisoning() throws {
+        let store = NativeAppStore(supportDirectory: directory)
+        let batch = store.applyAutoLearned(
+            candidates: [
+                AutoLearnCandidate(phrase: "Phonon", observedSource: "iPhone", screenConfirmed: true),
+                AutoLearnCandidate(
+                    phrase: "FluidAudio", observedSource: "forward", screenConfirmed: true),
+                AutoLearnCandidate(
+                    phrase: "Parakeet", observedSource: "pair a keet", screenConfirmed: false),
+            ],
+            nowUnixMs: 1_796_200_000_000)
+
+        XCTAssertEqual(batch.addedPhrases, ["Phonon", "FluidAudio", "Parakeet"])
+        let phonon = try XCTUnwrap(store.dictionaryEntries.first { $0.phrase == "Phonon" })
+        XCTAssertTrue(
+            phonon.spokenForms.isEmpty,
+            "common word 'iPhone' must NEVER be stored as spokenForm for Phonon")
+        let fluid = try XCTUnwrap(store.dictionaryEntries.first { $0.phrase == "FluidAudio" })
+        XCTAssertTrue(
+            fluid.spokenForms.isEmpty,
+            "common word 'forward' must NEVER be stored as spokenForm for FluidAudio")
+        let parakeet = try XCTUnwrap(store.dictionaryEntries.first { $0.phrase == "Parakeet" })
+        XCTAssertEqual(parakeet.spokenForms, ["pair a keet"])
+    }
+
+    func testEditObservationTrackerRecoversWhenPlaceholderDisappearsOnPaste() throws {
+        // Electron/web chat boxes often expose placeholder text before paste that vanishes after paste.
+        let result = EditObservationTracker.start(
+            pasted: "Check buffer lip throughput.",
+            contentsBefore: "Reply to Claude...",
+            selectionBefore: NSRange(location: 18, length: 0),
+            contentsAfter: "Check buffer lip throughput.",
+            now: 100.0)
+        var tracker = try result.get()
+        XCTAssertNil(tracker.observe(contents: "Check PufferLib throughput.", now: 102.0))
+        XCTAssertEqual(
+            tracker.observe(contents: "Check PufferLib throughput.", now: 108.0),
+            .quietAfterEdit)
+        let finished = tracker.finish(reason: .quietAfterEdit, now: 108.0)
+        XCTAssertEqual(finished.pasted, "Check buffer lip throughput.")
+        XCTAssertEqual(finished.edited, "Check PufferLib throughput.")
+    }
 }

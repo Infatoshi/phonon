@@ -322,15 +322,43 @@ def transcribe_file(model, path: str):
     return transcribe_samples(model, samples)
 
 
+def _stream_asr_mod():
+    try:
+        import stream_asr
+    except ImportError:
+        from sidecar import stream_asr
+    return stream_asr
+
+
+def result_telemetry(result, model=None) -> dict:
+    """Extract JSON-serializable telemetry fields (`asr_tokens`, `asr_score`, `asr_alternatives`,
+    `asr_pauses`) from an AlignedResult."""
+    sa = _stream_asr_mod()
+    vocab = getattr(model, "vocabulary", None) if model is not None else None
+    words = sa.word_telemetry_of(result, 0.0, vocabulary=vocab)
+    alts = list(getattr(words, "alternatives", ()))
+    if not alts and model is not None:
+        alts = list(getattr(model, "last_alternatives", None) or ())
+    return sa.build_asr_telemetry(words, alts)
+
+
 def stream_transcriber(model, req: dict):
     """StreamTranscriber over this model with stream_asr.SCHEME; stream_start may override its
-    settings."""
-    from stream_asr import SCHEME, StreamTranscriber, words_of
+    settings. Preserves per-word acoustic telemetry (confidence, top-2 margin, runner-up alt,
+    pause gaps) and close-margin acoustic rescore alternatives across rounds and release."""
+    sa = _stream_asr_mod()
+    vocab = getattr(model, "vocabulary", None)
 
     def transcribe_words(samples, offset_s):
-        return words_of(transcribe_samples(model, samples), offset_s)
+        res = transcribe_samples(model, samples)
+        alts = list(getattr(res, "asr_alternatives", None) or ())
+        if not alts:
+            alts = list(getattr(model, "last_alternatives", None) or ())
+        return sa.word_telemetry_of(
+            res, offset_s, vocabulary=vocab, alternatives=alts
+        )
 
-    settings = dict(SCHEME)
+    settings = dict(sa.SCHEME)
     for key in (
         "pause_s",
         "before_s",
@@ -344,22 +372,24 @@ def stream_transcriber(model, req: dict):
             settings[key] = float(req[key])
     if req.get("round_every") is not None:
         settings["round_every"] = int(req["round_every"])
-    return StreamTranscriber(transcribe_words, **settings)
+    return sa.StreamTranscriber(transcribe_words, **settings)
 
 
 def draft_after(segments, start_s: float) -> str:
     """The local transcript-so-far from `start_s` (seconds on the stream's clock) on, for the
     remote tail's speculative draft: committed pieces ending after start_s (whole: the server
     tolerates extra leading text) plus the last round's words starting at or after start_s."""
-    from stream_asr import FRAME_S, join
+    sa = _stream_asr_mod()
 
     lr = segments.last_round
     k = lr[2] if lr is not None else len(segments.pieces)
-    parts = [p["text"] for p in segments.pieces[:k] if p["e"] * FRAME_S > start_s]
+    parts = [p["text"] for p in segments.pieces[:k] if p["e"] * sa.FRAME_S > start_s]
     if lr is not None:
-        lo = max(start_s, lr[0] * FRAME_S)
-        parts.append(" ".join(w for w, s in lr[3] if s >= lo))
-    return join(parts)
+        lo = max(start_s, lr[0] * sa.FRAME_S)
+        parts.append(
+            " ".join(sa._word_text(item) for item in lr[3] if sa._word_start(item) >= lo)
+        )
+    return sa.join(parts)
 
 
 def _takes_entries(fn) -> bool:
@@ -688,6 +718,16 @@ def main() -> None:
                 trim_idle()
                 trimmed_idle = True
             continue
+        if cmd == "prewarm":
+            prewarm_fn = getattr(model, "prewarm", None)
+            ok = False
+            if callable(prewarm_fn):
+                try:
+                    ok = bool(prewarm_fn())
+                except Exception:  # noqa: BLE001
+                    ok = False
+            emit({"type": "prewarmed", "ok": ok})
+            continue
         if cmd not in ("ping", "shutdown"):
             trimmed_idle = False
         # the user's dictionary for in-decode boosting (Metal only), from the engine
@@ -724,6 +764,12 @@ def main() -> None:
             try:
                 segments = stream_transcriber(model, req)
                 emit({"type": "stream_started", "id": stream_id, "segments": True})
+                prewarm_fn = getattr(model, "prewarm", None)
+                if callable(prewarm_fn):
+                    try:
+                        prewarm_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
                 rcfg = remote_asr.load_config() if remote_asr else None
                 if rcfg:
                     remote_prewarm()
@@ -906,6 +952,7 @@ def main() -> None:
                             flush=True,
                         )
                         text = None
+                telemetry = None
                 if text is None:
                     tail = None
                     if path and Path(path).is_file():
@@ -915,16 +962,18 @@ def main() -> None:
                         if full is not None and len(full) > segments.n:
                             tail = full[segments.n :]
                     text = segments.finish(tail)
-                emit(
-                    {
-                        "type": "result",
-                        "id": rid,
-                        "text": text,
-                        "partial": False,
-                        "segments": len(segments.pieces) + 1,
-                        "seconds": time.perf_counter() - t1,
-                    }
-                )
+                    telemetry = segments.telemetry()
+                payload = {
+                    "type": "result",
+                    "id": rid,
+                    "text": text,
+                    "partial": False,
+                    "segments": len(segments.pieces) + 1,
+                    "seconds": time.perf_counter() - t1,
+                }
+                if telemetry is not None:
+                    payload.update(telemetry)
+                emit(payload)
             except Exception as e:  # noqa: BLE001
                 emit({"type": "error", "id": rid, "msg": f"stream finish failed: {e}"})
                 traceback.print_exc(file=sys.stderr)
@@ -937,6 +986,12 @@ def main() -> None:
                 streamer = model.transcribe_stream(context_size=(128, 64))
                 streamer.__enter__()
                 emit({"type": "stream_started", "id": stream_id})
+                prewarm_fn = getattr(model, "prewarm", None)
+                if callable(prewarm_fn):
+                    try:
+                        prewarm_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
                 # the dictation ends in a `transcribe`, which goes remote when enabled
                 remote_prewarm()
             except Exception as e:  # noqa: BLE001
@@ -1069,21 +1124,25 @@ def main() -> None:
                             flush=True,
                         )
                         text = None
+                telemetry = None
                 if text is None:
                     result = transcribe_file(model, path)
                     text = getattr(result, "text", None)
                     if text is None:
                         text = str(result)
                     text = (text or "").strip()
-                emit(
-                    {
-                        "type": "result",
-                        "id": rid,
-                        "path": path,
-                        "text": text,
-                        "seconds": time.perf_counter() - t1,
-                    }
-                )
+                    if hasattr(result, "sentences"):
+                        telemetry = result_telemetry(result, model=model)
+                payload = {
+                    "type": "result",
+                    "id": rid,
+                    "path": path,
+                    "text": text,
+                    "seconds": time.perf_counter() - t1,
+                }
+                if telemetry is not None:
+                    payload.update(telemetry)
+                emit(payload)
             except Exception as e:  # noqa: BLE001
                 emit({"type": "error", "id": rid, "msg": f"transcribe failed: {e}"})
                 traceback.print_exc(file=sys.stderr)

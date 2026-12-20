@@ -31,10 +31,13 @@ pub const MODES: [(&str, &str); 4] = [
 pub const VOCAB_PREFIX: &str = "Vocabulary the speaker may use: ";
 pub const SCREEN_PREFIX: &str = "On screen: ";
 pub const BEFORE_PREFIX: &str = "Before cursor: ";
+pub const ACOUSTIC_ALT_PREFIX: &str = "Acoustic alternatives: ";
 /// Training screens were at most 350 words.
 pub const SCREEN_MAX_WORDS: usize = 350;
 /// Training kept the last 40 words before the cursor.
 pub const BEFORE_MAX_WORDS: usize = 40;
+/// Maximum acoustic alternatives emitted on the optional Acoustic alternatives line.
+pub const ACOUSTIC_ALT_MAX_ITEMS: usize = 8;
 
 /// The mode line for a mode name; unknown names fall back to minimal.
 pub fn mode_line(mode: &str) -> &'static str {
@@ -136,12 +139,45 @@ pub fn join_rule(before: Option<&str>, raw: &str) -> String {
     out
 }
 
+/// The Acoustic-alternatives line's text: cleaned, deduplicated, capped at [`ACOUSTIC_ALT_MAX_ITEMS`].
+pub fn alternatives_text(alternatives: &[String]) -> String {
+    let mut cleaned: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for item in alternatives {
+        let collapsed = words(item).join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let key = collapsed.to_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        cleaned.push(collapsed);
+        if cleaned.len() >= ACOUSTIC_ALT_MAX_ITEMS {
+            break;
+        }
+    }
+    cleaned.join(", ")
+}
+
 /// The system turn. `screen` and `before` are the raw texts the app has (`None` or empty: no line).
 pub fn system_prompt(
     mode: &str,
     vocabulary: &[String],
     screen: Option<&str>,
     before: Option<&str>,
+) -> String {
+    system_prompt_with_alternatives(mode, vocabulary, screen, before, &[])
+}
+
+/// The system turn with an optional `Acoustic alternatives:` line after `Before cursor:`.
+pub fn system_prompt_with_alternatives(
+    mode: &str,
+    vocabulary: &[String],
+    screen: Option<&str>,
+    before: Option<&str>,
+    alternatives: &[String],
 ) -> String {
     let mut system = format!("{INSTRUCTION}\n{}", mode_line(mode));
     if !vocabulary.is_empty() {
@@ -160,6 +196,12 @@ pub fn system_prompt(
         system.push('\n');
         system.push_str(BEFORE_PREFIX);
         system.push_str(&typed);
+    }
+    let alts = alternatives_text(alternatives);
+    if !alts.is_empty() {
+        system.push('\n');
+        system.push_str(ACOUSTIC_ALT_PREFIX);
+        system.push_str(&alts);
     }
     system
 }

@@ -45,6 +45,9 @@ final class EditLearningController {
     private var queue: [(suggestion: EditSuggestion, passID: String, category: String)] = []
     /// App category per pass, from the engine's polish result.
     private var categories: [String: String] = [:]
+    /// Per-pass screen terms and screen text for confirming auto-learned terms.
+    private var screenTermsByPass: [String: Set<String>] = [:]
+    private var screenTextByPass: [String: String] = [:]
     private var prefetched: (passID: String, snapshot: PrePasteSnapshot)?
     private var readInFlight = false
 
@@ -70,6 +73,28 @@ final class EditLearningController {
     func noteCategory(_ category: String, passID: String) {
         categories[passID] = category
         if categories.count > 64 { categories.removeAll() }
+    }
+
+    /// Remember the screen terms and active screen text observed during `passID` so
+    /// post-paste edits matching on-screen vocabulary earn `screenConfirmed = true`.
+    func noteScreenContext(terms: [String], screenText: String, passID: String) {
+        if !terms.isEmpty {
+            screenTermsByPass[passID] = Set(terms.map { $0.lowercased() })
+        }
+        if !screenText.isEmpty {
+            screenTextByPass[passID] = screenText.lowercased()
+        }
+        if screenTermsByPass.count > 64 { screenTermsByPass.removeAll() }
+        if screenTextByPass.count > 64 { screenTextByPass.removeAll() }
+    }
+
+    private func isScreenConfirmed(_ term: String, passID: String) -> Bool {
+        let lower = term.lowercased()
+        if screenTermsByPass[passID]?.contains(lower) == true { return true }
+        if let screen = screenTextByPass[passID], !screen.isEmpty, screen.contains(lower) {
+            return true
+        }
+        return false
     }
 
     /// Keep the field read at key-down (by the dictation-target task, bound to
@@ -229,7 +254,9 @@ final class EditLearningController {
         for suggestion in admitted {
             if case let .term(term, heardAs, _, _) = suggestion.kind {
                 let candidate = AutoLearnCandidate(
-                    phrase: term, observedSource: heardAs, screenConfirmed: false)
+                    phrase: term,
+                    observedSource: heardAs,
+                    screenConfirmed: isScreenConfirmed(term, passID: passID))
                 if !AutoLearnPolicy.select([candidate]).isEmpty {
                     autoPairs.append((suggestion, candidate))
                     continue

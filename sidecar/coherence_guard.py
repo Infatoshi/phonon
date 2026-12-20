@@ -1540,6 +1540,42 @@ _AMPM_PUNCT_RE = re.compile(r"(?<![.\d])\b([1-9]|1[0-2])(?::([0-5]\d))?\s+([ap])
 _AMPM_END_RE = re.compile(r"(?<![.\d])\b([1-9]|1[0-2])(?::([0-5]\d))?\s+([ap])\.m\.(?=[ \t]*$)")
 _GLUED_PHONE_RE = re.compile(r"\b([2-9]\d{2})-(\d{3})(\d{4})\b")
 _HYPHEN_PHONE_RE = re.compile(r"\b([2-9]\d{2})-(\d{3})-(\d{4})\b")
+_SPLIT_FIVE_DIGIT_RE = re.compile(r"\b(\d{3})-(\d{2})\b")
+_FIVE_DIGIT_CUE_RE = re.compile(
+    r"(?:#|\b(?:zip(?:\s+code)?|postal(?:\s+code)?|code|order|confirmation|ticket|invoice|"
+    r"pin|number|no\.?|id|po\s+box|box|room|suite|apt|unit|ext(?:ension)?|flight|route|ref)\b"
+    r"(?:\s*(?::|#|\bis\b|\bwas\b))?)\s*$",
+    re.IGNORECASE,
+)
+_BULLET_COUNT_UNITS = frozenset(
+    {
+        "cup", "cups", "tbsp", "tsp", "tablespoon", "tablespoons", "teaspoon", "teaspoons",
+        "oz", "ounce", "ounces", "lb", "lbs", "pound", "pounds", "gram", "grams", "kg", "mg",
+        "ml", "liter", "liters", "pint", "pints", "quart", "quarts", "gallon", "gallons",
+        "minute", "minutes", "min", "mins", "hour", "hours", "hr", "hrs", "second", "seconds",
+        "day", "days", "week", "weeks", "month", "months", "year", "years",
+        "mile", "miles", "foot", "feet", "inch", "inches", "meter", "meters", "km", "cm", "mm",
+        "percent", "dollar", "dollars", "cent", "cents",
+        "egg", "eggs", "clove", "cloves", "slice", "slices", "can", "cans", "bag", "bags",
+        "box", "boxes", "bottle", "bottles", "pack", "packs", "jar", "jars", "bunch", "bunches",
+        "rep", "reps", "set", "sets", "shot", "shots", "piece", "pieces", "sheet", "sheets",
+        "page", "pages", "item", "items", "step", "steps", "person", "people", "guest", "guests",
+        "am", "pm",
+    }
+)
+_SIMPLE_CARDINAL_TO_DIGIT = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13",
+    "fourteen": "14", "fifteen": "15", "sixteen": "16", "seventeen": "17",
+    "eighteen": "18", "nineteen": "19", "twenty": "20", "thirty": "30",
+    "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70",
+    "eighty": "80", "ninety": "90",
+}
+_SINGLE_DIGIT_WORDS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
 _HONORIFIC_SPOKEN_RE = re.compile(r"\b(missus|mister)\s+([A-Z][a-z]+)\b", re.IGNORECASE)
 _COUNTED_COLON_LIST_RE = re.compile(
     r"^(?P<head>.*?\b(?:three|four|five|3|4|5)\s+(?:things|ways|steps|items|reasons|options|ideas|tips)[^:\n]{0,45}):[ \t]+(?P<body>[^.!?\n]+)[.!?]?$",
@@ -1610,7 +1646,25 @@ def _cap_sentence_first(s: str) -> str:
     return s
 
 
-def _apply_general_itn_polish(text: str) -> tuple[str, list[str]]:
+def _raw_has_five_digit_unhyphenated(raw_asr: str | None, digits: str) -> bool:
+    """Return True when raw_asr contains the 5-digit sequence without a hyphen or spoken dash."""
+    if not raw_asr:
+        return False
+    hyphenated = f"{digits[:3]}-{digits[3:]}"
+    if hyphenated in raw_asr:
+        return False
+    if re.search(rf"(?<!\d){re.escape(digits)}(?!\d)", raw_asr):
+        return True
+    toks = _norm_tokens(raw_asr)
+    for i in range(len(toks) - 4):
+        window = toks[i : i + 5]
+        if all(t in _SINGLE_DIGIT_WORDS for t in window):
+            if "".join(_SINGLE_DIGIT_WORDS[t] for t in window) == digits:
+                return True
+    return False
+
+
+def _apply_general_itn_polish(text: str, *, raw_asr: str | None = None) -> tuple[str, list[str]]:
     """Apply zero-hallucination general ITN fixes (URL slashes, @/ aliases, AM/PM, glued phones)."""
     actions: list[str] = []
     out = text
@@ -1661,6 +1715,24 @@ def _apply_general_itn_polish(text: str) -> tuple[str, list[str]]:
     if n1 or n2:
         out = new_out
         actions.append("itn_phone_format")
+
+    # Repair spurious 5-digit hyphenation (e.g. ZIP/order code "421-18" -> "42118").
+    fixed_five = False
+
+    def _fix_five_digit(m: re.Match[str]) -> str:
+        nonlocal fixed_five
+        digits = m.group(1) + m.group(2)
+        prefix = out[max(0, m.start() - 32) : m.start()]
+        if _FIVE_DIGIT_CUE_RE.search(prefix) or _raw_has_five_digit_unhyphenated(raw_asr, digits):
+            if not (raw_asr and f"{m.group(1)}-{m.group(2)}" in raw_asr):
+                fixed_five = True
+                return digits
+        return m.group(0)
+
+    new_out = _SPLIT_FIVE_DIGIT_RE.sub(_fix_five_digit, out)
+    if fixed_five:
+        out = new_out
+        actions.append("itn_unhyphenate_five_digit")
 
     return out, actions
 
@@ -1806,7 +1878,37 @@ def _looks_like_list_heading(heading: str) -> bool:
     return any(w in _LIST_HEADING_NOUNS for w in words)
 
 
-def _format_bullets(items: Sequence[str], *, strip_period: bool = True, numbered: bool = False) -> str:
+def _preserve_bullet_leading_digit(item: str, raw_asr: str | None) -> str:
+    """Preserve numeric digit ITN at the start of a bullet item instead of capitalizing 'Eight'."""
+    parts = item.split(None, 2)
+    if len(parts) < 2:
+        return item
+    first_clean = parts[0].strip(".,!?;:").lower()
+    digit = _SIMPLE_CARDINAL_TO_DIGIT.get(first_clean)
+    if not digit or parts[0].strip(".,!?;:") != parts[0]:
+        return item
+    second_clean = parts[1].strip(".,!?;:").lower()
+    raw_matched = bool(
+        raw_asr
+        and re.search(
+            rf"(?<!\d){re.escape(digit)}\s+{re.escape(second_clean)}\b",
+            raw_asr,
+            re.IGNORECASE,
+        )
+    )
+    unit_matched = second_clean in _BULLET_COUNT_UNITS
+    if raw_matched or unit_matched:
+        return digit + item[len(parts[0]) :]
+    return item
+
+
+def _format_bullets(
+    items: Sequence[str],
+    *,
+    strip_period: bool = True,
+    numbered: bool = False,
+    raw_asr: str | None = None,
+) -> str:
     lines: list[str] = []
     n_items = len(items)
     for idx, item in enumerate(items, start=1):
@@ -1820,13 +1922,14 @@ def _format_bullets(items: Sequence[str], *, strip_period: bool = True, numbered
                 clean = clean[4:].strip()
         if strip_period and clean.endswith(".") and len(clean.split()) <= 18:
             clean = clean[:-1].strip()
+        clean = _preserve_bullet_leading_digit(clean, raw_asr)
         marker = f"{idx}." if numbered else "-"
         lines.append(f"{marker} {_cap_sentence_first(clean)}")
     return "\n".join(lines)
 
 
 def _format_spoken_lists_and_headings(
-    text: str, *, surface_style: str = "neutral"
+    text: str, *, surface_style: str = "neutral", raw_asr: str | None = None
 ) -> tuple[str, list[str]]:
     """Format clearly-cued spoken lists and note headings without triggering on ordinary prose."""
     if "\n- " in text or "\n1. " in text:
@@ -1850,7 +1953,7 @@ def _format_spoken_lists_and_headings(
         if _looks_like_list_heading(heading):
             items = _split_comma_list_items(first_body)
             if items is not None:
-                formatted = f"{heading}:\n{_format_bullets(items)}"
+                formatted = f"{heading}:\n{_format_bullets(items, raw_asr=raw_asr)}"
                 if tail:
                     formatted += f"\n\n{tail}"
                 return formatted, ["list_heading_comma_bullets"]
@@ -1866,7 +1969,7 @@ def _format_spoken_lists_and_headings(
                     if avg_w >= 3.0 and all(_looks_like_base_verb(it.split()[0].lower()) or it.split()[0].lower() in {"restock", "lock", "grab", "bring", "pick", "book", "email", "call", "text"} for it in items):
                         prefix = m_can.group("prefix").strip()
                         tail = (m_can.group("tail") or "").strip()
-                        formatted = f"{prefix}:\n{_format_bullets(items)}"
+                        formatted = f"{prefix}:\n{_format_bullets(items, raw_asr=raw_asr)}"
                         if tail:
                             formatted += f"\n\n{tail}"
                         return formatted, ["chat_imperative_checklist"]
@@ -1878,7 +1981,7 @@ def _format_spoken_lists_and_headings(
     if m_cnt:
         items = _split_comma_list_items(m_cnt.group("body"))
         if items is not None and len(items) >= 3:
-            return f"{m_cnt.group('head').strip()}:\n{_format_bullets(items, numbered=True)}", [
+            return f"{m_cnt.group('head').strip()}:\n{_format_bullets(items, numbered=True, raw_asr=raw_asr)}", [
                 "counted_colon_numbered_list"
             ]
 
@@ -1916,7 +2019,7 @@ def _format_spoken_lists_and_headings(
             prefix = out[: mh.start()].rstrip()
             if prefix:
                 prefix += "\n\n"
-            formatted = f"{prefix}{heading}:\n{_format_bullets(expanded)}"
+            formatted = f"{prefix}{heading}:\n{_format_bullets(expanded, raw_asr=raw_asr)}"
             if trailing_prose:
                 formatted += "\n\n" + " ".join(trailing_prose)
             return formatted, ["list_heading_sentence_bullets"]
@@ -1937,7 +2040,7 @@ def _format_spoken_lists_and_headings(
                 if (it.split()[0].lower().rstrip(".,") in _QUANTITY_OR_WH_STARTERS or it.split()[0][0].isdigit())
             )
             if avg_words >= 4.0 or (qty_or_wh >= 3 and avg_words >= 3.0):
-                formatted = f"{prefix}:\n{_format_bullets(items)}"
+                formatted = f"{prefix}:\n{_format_bullets(items, raw_asr=raw_asr)}"
                 if tail:
                     formatted += f"\n\n{tail}"
                 return formatted, ["enumerative_leadin_bullets"]
@@ -1972,13 +2075,14 @@ def format_structural_layout(
     before_cursor: str | None = None,
     allow_email_layout: bool | None = None,
     allow_list_layout: bool | None = None,
+    raw_asr: str | None = None,
 ) -> tuple[str, list[str]]:
     """Apply orthogonal deterministic layout (ITN, email breaks, spoken lists/headings)."""
     if not text or not text.strip():
         return text, []
 
     actions: list[str] = []
-    out, a_itn = _apply_general_itn_polish(text)
+    out, a_itn = _apply_general_itn_polish(text, raw_asr=raw_asr)
     actions.extend(a_itn)
 
     mid_cursor = end_class(before_cursor) in ("word", "comma")
@@ -1993,7 +2097,9 @@ def format_structural_layout(
 
     do_list = allow_list_layout if allow_list_layout is not None else True
     if do_list:
-        out, a_list = _format_spoken_lists_and_headings(out, surface_style=surface_style)
+        out, a_list = _format_spoken_lists_and_headings(
+            out, surface_style=surface_style, raw_asr=raw_asr
+        )
         actions.extend(a_list)
 
     return out, actions
@@ -2078,6 +2184,7 @@ def apply_orthogonal_style_and_fidelity(
             before_cursor=before_cursor,
             allow_email_layout=plan.allow_email_layout,
             allow_list_layout=plan.allow_list_layout or (plan.surface_style in ("neutral", "chat")),
+            raw_asr=raw_asr,
         )
 
     before_join = chosen

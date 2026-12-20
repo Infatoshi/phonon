@@ -243,6 +243,8 @@ const CODE_BUNDLES: &[&str] = &[
     "io.alacritty",
     "com.github.wez.wezterm",
     "co.zeit.hyper",
+    "com.cmuxterm.app",
+    "com.raphaelamorim.rio",
     "com.microsoft.VSCode",
     "com.microsoft.VSCodeInsiders",
     "com.todesktop.230313mzl4w4u92",
@@ -439,6 +441,62 @@ pub fn with_writing_mode(context: Option<Value>, mode: Option<&str>) -> Option<V
     let Some(mode) = mode else { return context };
     let mut context = context.unwrap_or_else(|| json!({}));
     context["writing_mode"] = json!(mode);
+    Some(context)
+}
+
+/// Add text-box context (`before_text`, `selected_text`, `after_text`) to a sidecar `context`
+/// so streaming commits build the exact same `Before cursor:` prompt as the final polish.
+pub fn with_textbox(context: Option<Value>, textbox: Option<&TextboxContext>) -> Option<Value> {
+    let Some(textbox) = textbox else {
+        return context;
+    };
+    let mut context = context.unwrap_or_else(|| json!({}));
+    context["textbox"] = json!(textbox);
+    Some(context)
+}
+
+/// Add structured code entities (`variable_names`, `repo_files`) harvested from screen/AX text
+/// to a sidecar `context`.
+pub fn with_code_entities(
+    context: Option<Value>,
+    variable_names: &[String],
+    repo_files: &[String],
+) -> Option<Value> {
+    if variable_names.is_empty() && repo_files.is_empty() {
+        return context;
+    }
+    let mut context = context.unwrap_or_else(|| json!({}));
+    if !variable_names.is_empty() {
+        context["variable_names"] = json!(variable_names);
+    }
+    if !repo_files.is_empty() {
+        context["repo_files"] = json!(repo_files);
+    }
+    Some(context)
+}
+
+/// Add optional ASR telemetry (`asr_tokens`, `asr_score`, `asr_alternatives`, `asr_pauses`)
+/// emitted by `asr_server.py` to the correction sidecar's `context`.
+pub fn with_asr_telemetry(
+    context: Option<Value>,
+    telemetry: Option<&phonon_asr::AsrTelemetry>,
+) -> Option<Value> {
+    let Some(t) = telemetry.filter(|t| !t.is_empty()) else {
+        return context;
+    };
+    let mut context = context.unwrap_or_else(|| json!({}));
+    if let Some(tokens) = &t.asr_tokens {
+        context["asr_tokens"] = tokens.clone();
+    }
+    if let Some(score) = t.asr_score {
+        context["asr_score"] = json!(score);
+    }
+    if let Some(alts) = &t.asr_alternatives {
+        context["asr_alternatives"] = alts.clone();
+    }
+    if let Some(pauses) = &t.asr_pauses {
+        context["asr_pauses"] = pauses.clone();
+    }
     Some(context)
 }
 
@@ -822,6 +880,7 @@ mod tests {
         assert_eq!(categorize("com.apple.MobileSMS", None), AppCategory::Chat);
         assert_eq!(categorize("com.apple.mail", None), AppCategory::Email);
         assert_eq!(categorize("com.mitchellh.ghostty", None), AppCategory::Code);
+        assert_eq!(categorize("com.cmuxterm.app", None), AppCategory::Code);
         assert_eq!(categorize("dev.lapis.desktop", None), AppCategory::Code);
         assert_eq!(
             categorize("com.jetbrains.rustrover", None),
