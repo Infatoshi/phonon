@@ -156,7 +156,7 @@ def word_telemetry_of(
         pause_ms = (
             0
             if prev_end_s is None
-            else max(0, int(round((start_s - prev_end_s) * 1000.0)))
+            else max(0, round((start_s - prev_end_s) * 1000.0))
         )
         prev_end_s = end_s
 
@@ -226,7 +226,7 @@ def build_asr_telemetry(
             pause_ms = (
                 0
                 if prev_end_s is None
-                else max(0, int(round((start_s - prev_end_s) * 1000.0)))
+                else max(0, round((start_s - prev_end_s) * 1000.0))
             )
             prev_end_s = end_s
             conf_raw = item.get("conf", 1.0)
@@ -251,7 +251,7 @@ def build_asr_telemetry(
             pause_ms = (
                 0
                 if prev_end_s is None
-                else max(0, int(round((start_s - prev_end_s) * 1000.0)))
+                else max(0, round((start_s - prev_end_s) * 1000.0))
             )
             prev_end_s = start_s
             tokens.append(

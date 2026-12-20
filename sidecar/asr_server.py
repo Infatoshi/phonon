@@ -768,8 +768,8 @@ def main() -> None:
                 if callable(prewarm_fn):
                     try:
                         prewarm_fn()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as prewarm_err:  # noqa: BLE001
+                        print(f"asr prewarm skipped: {prewarm_err}", file=sys.stderr, flush=True)
                 rcfg = remote_asr.load_config() if remote_asr else None
                 if rcfg:
                     remote_prewarm()
@@ -990,8 +990,8 @@ def main() -> None:
                 if callable(prewarm_fn):
                     try:
                         prewarm_fn()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as prewarm_err:  # noqa: BLE001
+                        print(f"asr prewarm skipped: {prewarm_err}", file=sys.stderr, flush=True)
                 # the dictation ends in a `transcribe`, which goes remote when enabled
                 remote_prewarm()
             except Exception as e:  # noqa: BLE001

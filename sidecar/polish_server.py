@@ -53,6 +53,8 @@ sys.dont_write_bytecode = True
 if __package__:  # imported as sidecar.polish_server
     from .asr_uncertainty import (
         format_acoustic_alternatives as _format_uncertainty_alternatives,
+    )
+    from .asr_uncertainty import (
         load_english_words,
         prepare_refiner_inputs,
         tokens_from_dicts,
@@ -74,6 +76,8 @@ if __package__:  # imported as sidecar.polish_server
 else:  # run as sidecar/polish_server.py (sidecar dir on sys.path)
     from asr_uncertainty import (
         format_acoustic_alternatives as _format_uncertainty_alternatives,
+    )
+    from asr_uncertainty import (
         load_english_words,
         prepare_refiner_inputs,
         tokens_from_dicts,
@@ -766,7 +770,7 @@ def read_context_lines(model_dir: str) -> frozenset[str]:
     if not isinstance(marker, dict):
         return frozenset()
     names = marker.get("context_lines")
-    lines = set(n for n in names if n in CONTEXT_LINES) if isinstance(names, list) else set()
+    lines = {n for n in names if n in CONTEXT_LINES} if isinstance(names, list) else set()
     if marker.get("supports_acoustic_alternatives") is True:
         lines.add("acoustic_alternatives")
     return frozenset(lines)

@@ -8,17 +8,15 @@
 
 from __future__ import annotations
 
-import json
-import os
 import stat
-import struct
 import sys
 import types
 
 import numpy as np
 import pytest
 
-from sidecar import asr_server, asr_terms, asr_uncertainty as au, pa_client, stream_asr
+from sidecar import asr_server, asr_terms, pa_client, stream_asr
+from sidecar import asr_uncertainty as au
 
 
 def _rich_vocab():
@@ -270,25 +268,25 @@ def test_bug_b_camelcase_snakecase_and_context_gated_ilike():
         E("kubectl"), E("vLLM"), E("cuBLAS"),
     ]
     # Unambiguous 3-part snake_case and OOV CamelCase resolve directly via apply_spoken_forms
-    words = "call plan orthogonal style in phonon bar and wispr flow".split()
+    words = ["call", "plan", "orthogonal", "style", "in", "phonon", "bar", "and", "wispr", "flow"]
     reps = asr_terms.apply_spoken_forms(words, entries)
     assert " ".join(asr_terms.apply_replacements(words, reps)) == (
         "call plan_orthogonal_style in PhononBar and WisprFlow"
     )
     # Ambiguous common-English 2-word phrases stay out of blind apply_spoken_forms,
     # and enter acoustic rescore candidates instead!
-    assert asr_terms.apply_spoken_forms("i like using use memo".split(), entries) == []
+    assert asr_terms.apply_spoken_forms(["i", "like", "using", "use", "memo"], entries) == []
     cands = asr_terms.find_rescore_candidates(
-        "wrap use memo with block index and kube control on v llm and kublass".split(),
+        ["wrap", "use", "memo", "with", "block", "index", "and", "kube", "control", "on", "v", "llm", "and", "kublass"],
         entries,
     )
     found = {c.text for c in cands}
     assert {"useMemo", "blockIdx", "kubectl", "vLLM", "cuBLAS"} <= found
 
     # ILIKE: NEVER triggers on ordinary English, ONLY in SQL context!
-    assert asr_terms.find_rescore_candidates("i like how this works".split(), [E("ILIKE")]) == []
+    assert asr_terms.find_rescore_candidates(["i", "like", "how", "this", "works"], [E("ILIKE")]) == []
     sql_cands = asr_terms.find_rescore_candidates(
-        "select rows where name i like foo in postgres".split(), [E("ILIKE")]
+        ["select", "rows", "where", "name", "i", "like", "foo", "in", "postgres"], [E("ILIKE")]
     )
     assert [c.text for c in sql_cands] == ["ILIKE"]
 

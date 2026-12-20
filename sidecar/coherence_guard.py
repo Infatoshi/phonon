@@ -1658,9 +1658,11 @@ def _raw_has_five_digit_unhyphenated(raw_asr: str | None, digits: str) -> bool:
     toks = _norm_tokens(raw_asr)
     for i in range(len(toks) - 4):
         window = toks[i : i + 5]
-        if all(t in _SINGLE_DIGIT_WORDS for t in window):
-            if "".join(_SINGLE_DIGIT_WORDS[t] for t in window) == digits:
-                return True
+        if (
+            all(t in _SINGLE_DIGIT_WORDS for t in window)
+            and "".join(_SINGLE_DIGIT_WORDS[t] for t in window) == digits
+        ):
+            return True
     return False
 
 
@@ -1723,10 +1725,11 @@ def _apply_general_itn_polish(text: str, *, raw_asr: str | None = None) -> tuple
         nonlocal fixed_five
         digits = m.group(1) + m.group(2)
         prefix = out[max(0, m.start() - 32) : m.start()]
-        if _FIVE_DIGIT_CUE_RE.search(prefix) or _raw_has_five_digit_unhyphenated(raw_asr, digits):
-            if not (raw_asr and f"{m.group(1)}-{m.group(2)}" in raw_asr):
-                fixed_five = True
-                return digits
+        if (
+            _FIVE_DIGIT_CUE_RE.search(prefix) or _raw_has_five_digit_unhyphenated(raw_asr, digits)
+        ) and not (raw_asr and f"{m.group(1)}-{m.group(2)}" in raw_asr):
+            fixed_five = True
+            return digits
         return m.group(0)
 
     new_out = _SPLIT_FIVE_DIGIT_RE.sub(_fix_five_digit, out)

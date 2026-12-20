@@ -1195,8 +1195,8 @@ impl Engine {
     /// `Before cursor:` matches the final polish and preserves the KV/conv cache.
     pub fn stream_textbox(&mut self, id: &str, textbox: &serde_json::Value) {
         if self.segment_streams.contains_key(id) {
-            self.stream_textbox = app_context::TextboxContext::from_request(textbox)
-                .map(|tb| (id.to_string(), tb));
+            self.stream_textbox =
+                app_context::TextboxContext::from_request(textbox).map(|tb| (id.to_string(), tb));
         }
     }
 
