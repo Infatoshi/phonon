@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#include "pa_ane.hpp"
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -230,7 +231,7 @@ static bool try_load_fp16_cache(const char * path, const struct stat & sst, uint
 // linear_q, linear_k, linear_v back to back, as the fused q / k / v projection reads them). F32 (rounded to bf16
 // first, the app's MLX dtype), BF16 and F16 sources. Cached atomically on disk as <path>.fp16.bin.
 static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<MTLBuffer> & wbuf, std::map<std::string, uint32_t> & woff,
-                             size_t & wsize) {
+                             size_t & wsize, bool * file_backed = nullptr) {
     const int fd = open(path, O_RDONLY);
     if (fd < 0) { fprintf(stderr, "cannot open %s\n", path); return false; }
     struct stat sst;
@@ -326,7 +327,11 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
     wsize = off * 2;
     uint64_t src_fp = fnv1a_update(14695981039346656037ULL, h.data(), h.size());
     if (!sample_fd_hash(fd, fsize, src_fp, src_fp)) { close(fd); fprintf(stderr, "%s: cannot sample source\n", path); return false; }
-    if (try_load_fp16_cache(path, sst, src_fp, ts, dst, wsize, dev, wbuf, woff, wsize)) { close(fd); return true; }
+    if (try_load_fp16_cache(path, sst, src_fp, ts, dst, wsize, dev, wbuf, woff, wsize)) {
+        if (file_backed) *file_backed = true;
+        close(fd);
+        return true;
+    }
 #ifdef F_NOCACHE
     fcntl(fd, F_NOCACHE, 1);
 #endif
@@ -419,6 +424,7 @@ static bool load_safetensors(const char * path, id<MTLDevice> dev, __strong id<M
         woff.clear();
         for (size_t i = 0; i < ts.size(); ++i) woff[ts[i].name] = (uint32_t) dst[i];
     }
+    if (file_backed) *file_backed = mapped_cache;
     madvise((void *) map, fsize, MADV_DONTNEED);
     munmap((void *) map, fsize);
     return true;
@@ -720,11 +726,12 @@ int main(int argc, char ** argv) {
         id<MTLBuffer> wbuf = nil;
         void * wptr = nullptr;
         size_t wsize = 0;
+        bool wptr_file_backed = false;
         const size_t page = getpagesize();
         const std::string wpath = argv[1];
         if (wpath.size() > 12 && wpath.substr(wpath.size() - 12) == ".safetensors") {
             const double tl = now();
-            if (!load_safetensors(wpath.c_str(), dev, wbuf, woff, wsize)) return 1;
+            if (!load_safetensors(wpath.c_str(), dev, wbuf, woff, wsize, &wptr_file_backed)) return 1;
             wptr = wbuf.contents;
             if (getenv("PA_VERBOSE")) fprintf(stderr, "pa: %zu tensors from %s, %.0f MB fp16 in %.2f s\n", woff.size(), wpath.c_str(), wsize / 1e6, now() - tl);
         } else {
@@ -746,6 +753,7 @@ int main(int argc, char ** argv) {
             close(fd);
             if (wptr == MAP_FAILED) { fprintf(stderr, "cannot map %s\n", argv[1]); return 1; }
             wbuf = [dev newBufferWithBytesNoCopy:wptr length:wmap options:MTLResourceStorageModeShared deallocator:nil];
+            wptr_file_backed = true;
         }
         auto W = [&](const std::string & n) -> uint32_t {
             auto it = woff.find(n);
@@ -1254,6 +1262,12 @@ int main(int argc, char ** argv) {
         };
         if (!build_caches()) return 1;
 
+        const bool has_metal_only_flags = !qv.empty() || only != nullptr || getenv("PA_LAYERS") != nullptr ||
+                                          bf16_run != 0 || getenv("PA_NOOP") != nullptr;
+        pa_ane::AneEncoder ane;
+        ane.init(wpath, wptr, wsize, wptr_file_backed, woff, serve ? cT : Tv, serve, barg, has_metal_only_flags);
+        bool last_enc_ane = false;
+
         // one pass over the window in A + aMel (set_window done): command buffer 1 = encoder + joint.enc projection,
         // then the TDT decode: command buffers of decode slots (pa.metal: five indirect dispatches each, sized by the
         // previous slot; ordinary dispatches only, so it cannot stall on a small or shared GPU) until the done flag.
@@ -1282,6 +1296,33 @@ int main(int argc, char ** argv) {
                 [e dispatchThreadgroupsWithIndirectBuffer:abuf indirectBufferOffset:da threadsPerThreadgroup:tpg];
             }
         };
+        auto run_decode_chunks = [&](double & g2) -> bool {
+            g2 = 0;
+            last_slots = last_chunks = 0;
+            if (!dec_on) return true;
+            // a slot per emitted token, plus one per run of blanks longer than a joint batch, plus rollbacks.
+            // Measured on 402 windows (public and owner, with and without the dictionary): at most 0.73 slots
+            // per frame on windows under 82 s, so 0.6 T + 12 covers them in one chunk; a slot past the end costs
+            // five empty dispatches (~1-3 us), another chunk a round trip (~1 ms). Cap: a runaway.
+            int n = (int) (Tv * 3 / 5 + 12);
+            const int cap = (int) (4 * (maxout + Tv) + 64);
+            for (;;) {
+                id<MTLCommandBuffer> c2 = [queue commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> e2 = [c2 computeCommandEncoder];
+                encode_slots(e2, n);
+                [e2 endEncoding];
+                [c2 commit];
+                [c2 waitUntilCompleted];
+                if (c2.status == MTLCommandBufferStatusError) { fprintf(stderr, "GPU error: %s\n", c2.error.localizedDescription.UTF8String); return false; }
+                g2 += (c2.GPUEndTime - c2.GPUStartTime) * 1e3;
+                last_slots += n;
+                ++last_chunks;
+                if (CT->done) break;
+                if (last_slots >= cap) { fprintf(stderr, "tdt: decode not done after %d slots\n", last_slots); return false; }
+                n = std::min(cap - last_slots, std::max(16, (int) ((Tv - CT->step) * 3 / 5 + 12)));
+            }
+            return true;
+        };
         auto run_pass = [&](double & g1, double & g2, double & wall, double & cpu) -> bool {
             TD.T = Tv;
             TD.maxout = maxout;
@@ -1298,37 +1339,28 @@ int main(int argc, char ** argv) {
             CT->joint_args[0] = TDT_NSL;
             CT->joint_args[1] = CT->nf;
             const double t0 = now();
+            last_enc_ane = false;
+            if (ane.can_run(Tv) && (!gpu_mel || have_fb)) {
+                const double tmel0 = now();
+                if (gpu_mel) pa_ane::compute_logmel_cpu(A + aWav, nwav, fb_copy.data(), Tm, A + aMel);
+                const double mel_ms = (now() - tmel0) * 1e3;
+                double ane_ms = 0, pack_ms = 0;
+                if (ane.run(A + aMel, Tm, Tv, A + aE, !serve ? (A + aX) : nullptr, ane_ms, pack_ms)) {
+                    last_enc_ane = true;
+                    if (!run_decode_chunks(g2)) return false;
+                    g1 = ane_ms;
+                    wall = (now() - t0) * 1e3;
+                    cpu = mel_ms + pack_ms;
+                    return true;
+                }
+            }
             id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             encode(e);
             [e endEncoding];
             const double t1 = now();
             [cb commit];
-            g2 = 0;
-            last_slots = last_chunks = 0;
-            if (dec_on) {
-                // a slot per emitted token, plus one per run of blanks longer than a joint batch, plus rollbacks.
-                // Measured on 402 windows (public and owner, with and without the dictionary): at most 0.73 slots
-                // per frame on windows under 82 s, so 0.6 T + 12 covers them in one chunk; a slot past the end costs
-                // five empty dispatches (~1-3 us), another chunk a round trip (~1 ms). Cap: a runaway.
-                int n = (int) (Tv * 3 / 5 + 12);
-                const int cap = (int) (4 * (maxout + Tv) + 64);
-                for (;;) {
-                    id<MTLCommandBuffer> c2 = [queue commandBufferWithUnretainedReferences];
-                    id<MTLComputeCommandEncoder> e2 = [c2 computeCommandEncoder];
-                    encode_slots(e2, n);
-                    [e2 endEncoding];
-                    [c2 commit];
-                    [c2 waitUntilCompleted];
-                    if (c2.status == MTLCommandBufferStatusError) { fprintf(stderr, "GPU error: %s\n", c2.error.localizedDescription.UTF8String); return false; }
-                    g2 += (c2.GPUEndTime - c2.GPUStartTime) * 1e3;
-                    last_slots += n;
-                    ++last_chunks;
-                    if (CT->done) break;
-                    if (last_slots >= cap) { fprintf(stderr, "tdt: decode not done after %d slots\n", last_slots); return false; }
-                    n = std::min(cap - last_slots, std::max(16, (int) ((Tv - CT->step) * 3 / 5 + 12)));
-                }
-            }
+            if (!run_decode_chunks(g2)) return false;
             [cb waitUntilCompleted];
             const double t2 = now();
             if (cb.status == MTLCommandBufferStatusError) { fprintf(stderr, "GPU error: %s\n", cb.error.localizedDescription.UTF8String); return false; }
@@ -1401,6 +1433,7 @@ int main(int argc, char ** argv) {
                 @autoreleasepool {
                     if (n == 0xFFFFFFFDu) {
                         rs.release();
+                        ane.trim();
                         eTv = 0;
                         if (!abuf_volatile) {
                             [abuf setPurgeableState:force_empty_trim ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile];
@@ -1411,7 +1444,8 @@ int main(int argc, char ** argv) {
                         fflush(stdout);
                     } else if (n == 0xFFFFFFFCu) {
                         const bool ok = ensure_abuf();
-                        if (ok && wptr && wsize > 0) madvise(wptr, wsize, MADV_WILLNEED);
+                        const bool ane_prewarmed = ok && ane.prewarm_async();
+                        if (ok && !ane_prewarmed && wptr && wsize > 0) madvise(wptr, wsize, MADV_WILLNEED);
                         const uint32_t st = ok ? 0u : 1u;
                         fwrite(&st, 4, 1, stdout);
                         fflush(stdout);
@@ -1531,6 +1565,7 @@ int main(int argc, char ** argv) {
                 }
                 if (!keep_going) break;
             }
+            if (ane.shutdown()) { fflush(stdout); fflush(stderr); _exit(0); }
             return 0;
         }
 
@@ -1547,8 +1582,13 @@ int main(int argc, char ** argv) {
                 enc_cpu = cpu;
             }
         }
-        printf("pa%s%s: mel %u -> T %u frames (bucket %u), %d dispatches, GEMM weights %.1f MB/pass (weights resident %.1f MB); encoder GPU min %.3f ms",
-               qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);
+        if (last_enc_ane) {
+            printf("pa ane (%s): mel %u -> T %u frames (bucket %u); encoder ANE min %.3f ms",
+                   ane.use_int8() ? "int8" : "fp16", Tm, Tv, ane.last_bucket(), best_gpu);
+        } else {
+            printf("pa%s%s: mel %u -> T %u frames (bucket %u), %d dispatches, GEMM weights %.1f MB/pass (weights resident %.1f MB); encoder GPU min %.3f ms",
+                   qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);
+        }
         if (dec_on) printf(", decode GPU min %.3f ms (%u of %d slots, %d chunks)", best_dec, CT->slots, last_slots, last_chunks);
         printf(", wall min %.3f ms (encode %.3f ms)\n", best_wall, enc_cpu);
         save_npy(argv[3], A + aX, Tv, D);

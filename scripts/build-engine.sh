@@ -82,14 +82,14 @@ cp "$project_dir/kernels/metal/refiner/mk.metal" "$project_dir/kernels/metal/ref
 printf '%s (minimum macOS %s)\n' "$out_dir/pe" \
 	"$(otool -l "$out_dir/pe" | awk '/LC_BUILD_VERSION/ {found = 1} found && $1 == "minos" {print $2; exit}')"
 
-# Metal Parakeet `pa` (engine/asr, shaders in kernels/metal/asr): the ASR sidecar's encoder + TDT decode on the
-# GPU. Like pe it compiles its shader source (pa.metal) at startup; melfb.npy is get_logmel's slaney filterbank (128 x 257) for its GPU log-mel.
-# It reads the pinned Parakeet snapshot's model.safetensors directly (no converted weights). Metal and Foundation
-# only, no llama.cpp. Output: target/engine/pa and target/engine/asr/{pa.metal,melfb.npy}.
+# Metal/ANE Parakeet `pa` (engine/asr, shaders in kernels/metal/asr): the ASR sidecar's encoder (Core ML ANE
+# with Metal fallback) + TDT decode on the GPU. Like pe it compiles its shader source (pa.metal) at startup;
+# melfb.npy is get_logmel's slaney filterbank (128 x 257). It reads the pinned Parakeet snapshot's
+# model.safetensors directly (no converted weights). Output: target/engine/pa and target/engine/asr/{pa.metal,melfb.npy}.
 mkdir -p "$out_dir/asr"
 # shellcheck disable=SC2086 # prefix_map is two flags
 clang++ -std=c++17 -O2 -mcpu=apple-m1 -fobjc-arc $prefix_map "$project_dir/engine/asr/pa.mm" -o "$out_dir/pa.new" \
-	-framework Metal -framework Foundation -framework Accelerate
+	-framework Metal -framework Foundation -framework Accelerate -framework CoreML -framework CoreVideo
 mv "$out_dir/pa.new" "$out_dir/pa"
 cp "$project_dir/kernels/metal/asr/pa.metal" "$project_dir/kernels/metal/asr/melfb.npy" "$out_dir/asr/"
 printf '%s (minimum macOS %s)\n' "$out_dir/pa" \

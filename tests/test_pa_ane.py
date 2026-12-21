@@ -1,0 +1,680 @@
+"""Tests for the Core ML Neural Engine Parakeet encoder emitter and runtime helpers."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import struct
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+HEADER = ROOT / "engine" / "asr" / "pa_ane_mil.hpp"
+
+_DRIVER_SRC = r'''
+#include "pa_ane_mil.hpp"
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace pa_ane;
+
+static void fill_weights(const EncoderConfig & cfg, std::vector<uint16_t> & buf,
+                         std::map<std::string, uint32_t> & woff, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::uniform_real_distribution<float> pos_dist(0.5f, 1.5f);
+    auto add = [&](const std::string & name, size_t n, bool positive = false) {
+        while (buf.size() % 128) buf.push_back(0);
+        woff[name] = (uint32_t) buf.size();
+        for (size_t i = 0; i < n; ++i) buf.push_back(f32_to_f16(positive ? pos_dist(rng) : dist(rng)));
+    };
+    const uint32_t C = cfg.C, D = cfg.D, H = cfg.H, hd = D / H, FF = cfg.FF, K = cfg.K, HDd = cfg.HDd, F3 = cfg.F0 / 8;
+    const std::string pe = "encoder.pre_encode.";
+    add(pe + "conv.0.weight", C * 9); add(pe + "conv.0.bias", C);
+    add(pe + "conv.2.weight", C * 9); add(pe + "conv.2.bias", C);
+    add(pe + "conv.3.weight", C * C); add(pe + "conv.3.bias", C);
+    add(pe + "conv.5.weight", C * 9); add(pe + "conv.5.bias", C);
+    add(pe + "conv.6.weight", C * C); add(pe + "conv.6.bias", C);
+    add(pe + "out.weight", D * C * F3); add(pe + "out.bias", D);
+    for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+        const std::string L = "encoder.layers." + std::to_string(l) + ".";
+        add(L + "norm_feed_forward1.weight", D, true); add(L + "norm_feed_forward1.bias", D);
+        add(L + "feed_forward1.linear1.weight", FF * D); add(L + "feed_forward1.linear2.weight", D * FF);
+        add(L + "norm_self_att.weight", D, true); add(L + "norm_self_att.bias", D);
+        add(L + "self_attn.linear_q.weight", D * D);
+        add(L + "self_attn.linear_k.weight", D * D);
+        add(L + "self_attn.linear_v.weight", D * D);
+        add(L + "self_attn.linear_pos.weight", D * D);
+        add(L + "self_attn.linear_out.weight", D * D);
+        add(L + "self_attn.pos_bias_u", H * hd); add(L + "self_attn.pos_bias_v", H * hd);
+        add(L + "norm_conv.weight", D, true); add(L + "norm_conv.bias", D);
+        add(L + "conv.pointwise_conv1.weight", 2 * D * D);
+        add(L + "conv.depthwise_conv.weight", D * K);
+        add(L + "conv.batch_norm.weight", D, true); add(L + "conv.batch_norm.bias", D);
+        add(L + "conv.batch_norm.running_mean", D); add(L + "conv.batch_norm.running_var", D, true);
+        add(L + "conv.pointwise_conv2.weight", D * D);
+        add(L + "norm_feed_forward2.weight", D, true); add(L + "norm_feed_forward2.bias", D);
+        add(L + "feed_forward2.linear1.weight", FF * D); add(L + "feed_forward2.linear2.weight", D * FF);
+        add(L + "norm_out.weight", D, true); add(L + "norm_out.bias", D);
+    }
+    add("joint.enc.weight", HDd * D); add("joint.enc.bias", HDd);
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 2) return 1;
+    const std::string mode = argv[1];
+    if (mode == "selftest") {
+        // Env & bucket helpers
+        assert(parse_ane_enabled(nullptr, false) == true);
+        assert(parse_ane_enabled("", false) == true);
+        assert(parse_ane_enabled("1", false) == true);
+        assert(parse_ane_enabled("0", false) == false);
+        assert(parse_ane_enabled("off", false) == false);
+        assert(parse_ane_enabled("FALSE", false) == false);
+        assert(parse_ane_enabled("no", false) == false);
+        assert(parse_ane_enabled("1", true) == false);
+
+        const auto def_b = parse_ane_buckets(nullptr, 1024);
+        assert(def_b.size() == 2 && def_b[0] == 64 && def_b[1] == 192);
+        assert(select_bucket(def_b, 0) == -1);
+        assert(select_bucket(def_b, 15) == 0);
+        assert(select_bucket(def_b, 64) == 0);
+        assert(select_bucket(def_b, 65) == 1);
+        assert(select_bucket(def_b, 192) == 1);
+        assert(select_bucket(def_b, 193) == -1);
+
+        const auto custom_b = parse_ane_buckets("192, 64, 64, 384, 9999", 512);
+        assert(custom_b.size() == 3 && custom_b[0] == 64 && custom_b[1] == 192 && custom_b[2] == 384);
+        const auto small_cap = parse_ane_buckets(nullptr, 32);
+        assert(small_cap.size() == 1 && small_cap[0] == 32);
+        assert(parse_ane_buckets(nullptr, 10).empty());
+
+        const std::string cname = cache_model_name("/m/model.safetensors", true, 64, 0x1234abcdULL, "14.5.0");
+        assert(cname == "/m/model.safetensors.ane.int8.b64.v1.000000001234abcd.14.5.0.mlmodelc");
+
+        // Mask filling & strided IOSurface-like pack/unpack + NaN/Inf guard
+        std::vector<uint16_t> m1(32 * 2, 0xFFFFu), m2(16 * 2, 0xFFFFu), me(8 * 2, 0xFFFFu), ab(8 * 2, 0xFFFFu);
+        fill_bucket_masks(11, 8, m1.data(), 2, m2.data(), 2, me.data(), 2, ab.data(), 2);
+        // Tm=11 -> V1=6, V2=3, Tv=2
+        for (uint32_t t = 0; t < 32; ++t) assert(f16_to_f32(m1[t * 2]) == (t < 6 ? 1.f : 0.f));
+        for (uint32_t t = 0; t < 16; ++t) assert(f16_to_f32(m2[t * 2]) == (t < 3 ? 1.f : 0.f));
+        for (uint32_t t = 0; t < 8; ++t) {
+            assert(f16_to_f32(me[t * 2]) == (t < 2 ? 1.f : 0.f));
+            assert(f16_to_f32(ab[t * 2]) == (t < 2 ? 0.f : -1e4f));
+        }
+
+        const uint32_t F0 = 4, Tm = 2, Tmb = 4, rstride = 8;
+        std::vector<float> mel = { 1.f, -2.f, 0.5f, 3.25f, -0.25f, 4.f, 0.f, 1.5f };
+        std::vector<uint16_t> packed(Tmb * rstride, 0xBEEFu);
+        pack_mel_f16(mel.data(), Tm, Tmb, F0, packed.data(), rstride, 1);
+        std::vector<float> unpacked(Tmb * F0, 99.f);
+        assert(unpack_f16_to_f32_checked(packed.data(), Tmb, F0, rstride, 1, unpacked.data()));
+        for (size_t i = 0; i < mel.size(); ++i) assert(fabsf(unpacked[i] - mel[i]) < 1e-3f);
+        for (size_t i = mel.size(); i < unpacked.size(); ++i) assert(unpacked[i] == 0.f);
+
+        // NaN and Inf must be rejected by unpack_f16_to_f32_checked
+        packed[rstride + 2] = 0x7E00u;  // quiet NaN
+        assert(!unpack_f16_to_f32_checked(packed.data(), Tm, F0, rstride, 1, unpacked.data()));
+        packed[rstride + 2] = 0x7C00u;  // +Inf
+        assert(!unpack_f16_to_f32_checked(packed.data(), Tm, F0, rstride, 1, unpacked.data()));
+        packed[rstride + 2] = 0xFC00u;  // -Inf
+        assert(!unpack_f16_to_f32_checked(packed.data(), Tm, F0, rstride, 1, unpacked.data()));
+        return 0;
+    }
+    if (mode == "f16") {
+        std::ifstream inf(argv[2], std::ios::binary);
+        inf.seekg(0, std::ios::end); size_t nb = (size_t) inf.tellg(); inf.seekg(0);
+        std::vector<float> xs(nb / 4);
+        inf.read((char *) xs.data(), (std::streamsize) nb);
+        std::vector<uint16_t> hs(xs.size());
+        std::vector<float> rt(xs.size());
+        for (size_t i = 0; i < xs.size(); ++i) { hs[i] = f32_to_f16(xs[i]); rt[i] = f16_to_f32(hs[i]); }
+        std::ofstream oh(argv[3], std::ios::binary);
+        oh.write((const char *) hs.data(), (std::streamsize) (hs.size() * 2));
+        std::ofstream orf(argv[4], std::ios::binary);
+        orf.write((const char *) rt.data(), (std::streamsize) (rt.size() * 4));
+        return 0;
+    }
+    if (mode == "mini") {
+        const std::string out_dir = argv[2];
+        EncoderConfig cfg{16, 16, 32, 4, 64, 9, 2, 24};
+        std::vector<uint16_t> buf;
+        std::map<std::string, uint32_t> woff;
+        fill_weights(cfg, buf, woff, 12345);
+        std::ofstream wf(out_dir + "/weights.bin", std::ios::binary);
+        wf.write((const char *) buf.data(), (std::streamsize) (buf.size() * 2));
+        std::ofstream mf(out_dir + "/weights.idx");
+        for (const auto & kv : woff) mf << kv.first << " " << kv.second << "\n";
+        const bool ok0 = build_parakeet_mlpackage(out_dir + "/fp16.mlpackage", buf.data(), woff, 8, false, cfg);
+        const bool ok1 = build_parakeet_mlpackage(out_dir + "/int8.mlpackage", buf.data(), woff, 8, true, cfg);
+        return (ok0 && ok1) ? 0 : 1;
+    }
+    if (mode == "logmel") {
+        std::ifstream wf(argv[2], std::ios::binary);
+        wf.seekg(0, std::ios::end); size_t wbytes = (size_t) wf.tellg(); wf.seekg(0);
+        std::vector<float> wav(wbytes / 4);
+        wf.read((char *) wav.data(), (std::streamsize) wbytes);
+        std::ifstream ff(argv[3], std::ios::binary);
+        std::vector<float> fb(128 * 257);
+        ff.read((char *) fb.data(), (std::streamsize) (fb.size() * 4));
+        const uint32_t frames = ((uint32_t) wav.size() + 272) / 160;
+        std::vector<float> mel((size_t) frames * 128);
+        compute_logmel_cpu(wav.data(), (uint32_t) wav.size(), fb.data(), frames, mel.data());
+        std::ofstream of(argv[4], std::ios::binary);
+        of.write((const char *) mel.data(), (std::streamsize) (mel.size() * 4));
+        return 0;
+    }
+    return 2;
+}
+'''
+
+
+@pytest.fixture(scope="module")
+def ane_driver(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    cxx = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")
+    if not cxx:
+        pytest.skip("no C++17 compiler available")
+    work = tmp_path_factory.mktemp("pa_ane_driver")
+    src = work / "driver.cpp"
+    exe = work / "driver"
+    src.write_text(_DRIVER_SRC, encoding="utf-8")
+    cmd = [cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{HEADER.parent}", str(src), "-o", str(exe)]
+    if sys.platform == "darwin":
+        cmd += ["-framework", "Accelerate"]
+    subprocess.run(cmd, check=True)
+    return exe
+
+
+# Minimal pure-Python proto3 wire reader (zero external protobuf/coremltools dependency for CI).
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    shift = 0
+    val = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+
+
+def _parse_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+    pos = 0
+    out: list[tuple[int, int, int | bytes]] = []
+    while pos < len(buf):
+        tag, pos = _read_varint(buf, pos)
+        field, wire = tag >> 3, tag & 7
+        if wire == 0:
+            v, pos = _read_varint(buf, pos)
+            out.append((field, wire, v))
+        elif wire == 2:
+            n, pos = _read_varint(buf, pos)
+            out.append((field, wire, buf[pos : pos + n]))
+            pos += n
+        else:
+            raise AssertionError(f"unexpected proto wire type {wire}")
+    return out
+
+
+def _packed_varints(buf: bytes, signed32: bool = False) -> list[int]:
+    pos = 0
+    vals = []
+    while pos < len(buf):
+        v, pos = _read_varint(buf, pos)
+        if signed32:
+            v &= 0xFFFFFFFF
+            if v >= 0x80000000:
+                v -= 0x100000000
+        vals.append(v)
+    return vals
+
+
+def _read_milblob_v2(path: Path) -> dict[int, tuple[int, bytes]]:
+    raw = path.read_bytes()
+    count, ver = struct.unpack_from("<II", raw, 0)
+    assert ver == 2 and count > 0
+    blobs: dict[int, tuple[int, bytes]] = {}
+    pos = 64
+    for _ in range(count):
+        assert pos % 64 == 0
+        sentinel, dtype, sz, data_off = struct.unpack_from("<IIQQ", raw, pos)
+        assert sentinel == 0xDEADBEEF
+        assert data_off == pos + 64
+        assert data_off + sz <= len(raw)
+        blobs[pos] = (dtype, raw[data_off : data_off + sz])
+        pos = ((data_off + sz + 63) // 64) * 64
+    assert len(blobs) == count
+    return blobs
+
+
+def _parse_tensor_type(vt_bytes: bytes) -> tuple[int, tuple[int, ...]]:
+    tt_bytes = next(v for f, w, v in _parse_fields(vt_bytes) if f == 1 and w == 2)
+    dt = 0
+    dims = []
+    for f, w, v in _parse_fields(tt_bytes):
+        if f == 1 and w == 0:
+            dt = int(v)
+        elif f == 3 and w == 2:
+            cd_bytes = next(cv for cf, cw, cv in _parse_fields(v) if cf == 1 and cw == 2)
+            sz = next((int(sv) for sf, sw, sv in _parse_fields(cd_bytes) if sf == 1 and sw == 0), 0)
+            dims.append(sz)
+    return dt, tuple(dims)
+
+
+def _decode_mil_value(val_bytes: bytes, blobs: dict[int, tuple[int, bytes]]):
+    fields = _parse_fields(val_bytes)
+    vt_bytes = next(v for f, w, v in fields if f == 2 and w == 2)
+    dt, shape = _parse_tensor_type(vt_bytes)
+    bf = next((v for f, w, v in fields if f == 5 and w == 2), None)
+    if bf is not None:
+        fname = ""
+        offset = 0
+        for f, w, v in _parse_fields(bf):
+            if f == 1 and w == 2:
+                fname = v.decode("utf-8")
+            elif f == 2 and w == 0:
+                offset = int(v)
+        assert fname == "@model_path/weights/weight.bin"
+        bdtype, data = blobs[offset]
+        if dt == 10:  # FLOAT16
+            assert bdtype == 1
+            return np.frombuffer(data, dtype=np.float16).reshape(shape)
+        if dt == 21:  # INT8
+            assert bdtype == 4
+            return np.frombuffer(data, dtype=np.int8).reshape(shape)
+        raise AssertionError(f"unexpected blob dt {dt}")
+    iv = next(v for f, w, v in fields if f == 3 and w == 2)
+    tv = next(v for f, w, v in _parse_fields(iv) if f == 1 and w == 2)
+    tv_fields = {f: v for f, w, v in _parse_fields(tv) if w == 2}
+    if dt == 2:  # STRING
+        ss = [v.decode("utf-8") for f, w, v in _parse_fields(tv_fields[4]) if f == 1 and w == 2]
+        return ss[0] if not shape else ss
+    if dt == 23:  # INT32
+        raw_i = next(v for f, w, v in _parse_fields(tv_fields[2]) if f == 1 and w == 2)
+        arr = np.array(_packed_varints(raw_i, signed32=True), dtype=np.int32)
+        return int(arr[0]) if not shape else arr.reshape(shape)
+    if dt == 1:  # BOOL
+        raw_b = next(v for f, w, v in _parse_fields(tv_fields[3]) if f == 1 and w == 2)
+        arr = np.array([bool(x) for x in raw_b], dtype=bool)
+        return bool(arr[0]) if not shape else arr.reshape(shape)
+    if dt == 10:  # FLOAT16
+        raw_bytes = next(v for f, w, v in _parse_fields(tv_fields[7]) if f == 1 and w == 2)
+        arr = np.frombuffer(raw_bytes, dtype=np.float16)
+        return np.float16(arr[0]) if not shape else arr.reshape(shape)
+    if dt == 21:  # INT8
+        raw_bytes = next(v for f, w, v in _parse_fields(tv_fields[7]) if f == 1 and w == 2)
+        arr = np.frombuffer(raw_bytes, dtype=np.int8)
+        return np.int8(arr[0]) if not shape else arr.reshape(shape)
+    raise AssertionError(f"unhandled MIL immediate dt {dt}")
+
+
+def _eval_mlpackage(pkg_dir: Path, inputs_np: dict[str, np.ndarray]):
+    manifest = json.loads((pkg_dir / "Manifest.json").read_text(encoding="utf-8"))
+    assert manifest["fileFormatVersion"] == "1.0.0"
+    root_id = manifest["rootModelIdentifier"]
+    assert root_id in manifest["itemInfoEntries"]
+    for entry in manifest["itemInfoEntries"].values():
+        assert (pkg_dir / "Data" / entry["path"]).exists()
+
+    blobs = _read_milblob_v2(pkg_dir / "Data/com.apple.CoreML/weights/weight.bin")
+    model_fields = _parse_fields((pkg_dir / "Data/com.apple.CoreML/model.mlmodel").read_bytes())
+    spec_ver = next(int(v) for f, w, v in model_fields if f == 1 and w == 0)
+    assert spec_ver == 8
+    prog_bytes = next(v for f, w, v in model_fields if f == 502 and w == 2)
+    fn_entry = next(v for f, w, v in _parse_fields(prog_bytes) if f == 2 and w == 2)
+    fn_name = next(v.decode("utf-8") for f, w, v in _parse_fields(fn_entry) if f == 1 and w == 2)
+    assert fn_name == "main"
+    fn_bytes = next(v for f, w, v in _parse_fields(fn_entry) if f == 2 and w == 2)
+    bse_bytes = next(v for f, w, v in _parse_fields(fn_bytes) if f == 3 and w == 2)
+    opset = next(v.decode("utf-8") for f, w, v in _parse_fields(bse_bytes) if f == 1 and w == 2)
+    assert opset == "CoreML7"
+    blk_bytes = next(v for f, w, v in _parse_fields(bse_bytes) if f == 2 and w == 2)
+    blk_fields = _parse_fields(blk_bytes)
+    blk_outputs = [v.decode("utf-8") for f, w, v in blk_fields if f == 2 and w == 2]
+    assert blk_outputs == ["joint_enc", "encoder_out"]
+
+    env = {k: v.astype(np.float16) for k, v in inputs_np.items()}
+    n_ops = 0
+    for f, w, op_bytes in blk_fields:
+        if f != 3 or w != 2:
+            continue
+        n_ops += 1
+        op_fields = _parse_fields(op_bytes)
+        op_type = next(v.decode("utf-8") for of, ow, v in op_fields if of == 1 and ow == 2)
+        ins: dict[str, str] = {}
+        outs: list[tuple[str, tuple[int, ...]]] = []
+        attrs: dict[str, bytes] = {}
+        for of, ow, ov in op_fields:
+            if of == 2 and ow == 2:
+                ef = _parse_fields(ov)
+                k = next(v.decode("utf-8") for kf, kw, v in ef if kf == 1 and kw == 2)
+                arg = next(v for kf, kw, v in ef if kf == 2 and kw == 2)
+                bind = next(v for af, aw, v in _parse_fields(arg) if af == 1 and aw == 2)
+                vname = next(v.decode("utf-8") for bf, bw, v in _parse_fields(bind) if bf == 1 and bw == 2)
+                ins[k] = vname
+            elif of == 3 and ow == 2:
+                nf = _parse_fields(ov)
+                oname = next(v.decode("utf-8") for kf, kw, v in nf if kf == 1 and kw == 2)
+                vt = next(v for kf, kw, v in nf if kf == 2 and kw == 2)
+                _, oshape = _parse_tensor_type(vt)
+                outs.append((oname, oshape))
+            elif of == 5 and ow == 2:
+                ef = _parse_fields(ov)
+                k = next(v.decode("utf-8") for kf, kw, v in ef if kf == 1 and kw == 2)
+                val = next(v for kf, kw, v in ef if kf == 2 and kw == 2)
+                attrs[k] = val
+
+        if op_type == "const":
+            env[outs[0][0]] = _decode_mil_value(attrs["val"], blobs)
+        elif op_type == "constexpr_affine_dequantize":
+            q = _decode_mil_value(attrs["quantized_data"], blobs).astype(np.float32)
+            sc = _decode_mil_value(attrs["scale"], blobs).astype(np.float32)
+            zp = np.float32(_decode_mil_value(attrs["zero_point"], blobs))
+            assert _decode_mil_value(attrs["axis"], blobs) == 0
+            env[outs[0][0]] = ((q - zp) * sc[:, None]).astype(np.float16)
+        elif op_type == "conv":
+            x = env[ins["x"]].astype(np.float32)
+            wt = env[ins["weight"]].astype(np.float32)
+            b = env[ins["bias"]].astype(np.float32)
+            strides = env[ins["strides"]]
+            pad = env[ins["pad"]]
+            groups = int(env[ins["groups"]])
+            if x.ndim == 4:
+                n_b, ci, hi, wi = x.shape
+                co, _, kh, kw = wt.shape
+                pt, pb, pl, pr = (int(z) for z in pad)
+                sh, sw = (int(z) for z in strides)
+                xp = np.pad(x, ((0, 0), (0, 0), (pt, pb), (pl, pr)))
+                ho = (hi + pt + pb - kh) // sh + 1
+                wo = (wi + pl + pr - kw) // sw + 1
+                y = np.zeros((n_b, co, ho, wo), dtype=np.float32)
+                cg_in, cg_out = ci // groups, co // groups
+                for g in range(groups):
+                    for c_local in range(cg_out):
+                        oc = g * cg_out + c_local
+                        for oh in range(ho):
+                            for ow in range(wo):
+                                sl = xp[0, g * cg_in : (g + 1) * cg_in, oh * sh : oh * sh + kh, ow * sw : ow * sw + kw]
+                                y[0, oc, oh, ow] = np.sum(sl * wt[oc]) + b[oc]
+            else:
+                n_b, ci, length = x.shape
+                co, _, ksz = wt.shape
+                assert groups == ci == co
+                lo = length - ksz + 1
+                y = np.zeros((n_b, co, lo), dtype=np.float32)
+                for c in range(co):
+                    for t_i in range(lo):
+                        y[0, c, t_i] = np.sum(x[0, c, t_i : t_i + ksz] * wt[c, 0]) + b[c]
+            env[outs[0][0]] = y.astype(np.float16)
+        elif op_type == "relu":
+            env[outs[0][0]] = np.maximum(env[ins["x"]], np.float16(0.0))
+        elif op_type == "silu":
+            x = env[ins["x"]].astype(np.float32)
+            env[outs[0][0]] = (x / (1.0 + np.exp(-x))).astype(np.float16)
+        elif op_type == "sigmoid":
+            x = env[ins["x"]].astype(np.float32)
+            env[outs[0][0]] = (1.0 / (1.0 + np.exp(-x))).astype(np.float16)
+        elif op_type == "add":
+            env[outs[0][0]] = (env[ins["x"]].astype(np.float32) + env[ins["y"]].astype(np.float32)).astype(np.float16)
+        elif op_type == "mul":
+            env[outs[0][0]] = (env[ins["x"]].astype(np.float32) * env[ins["y"]].astype(np.float32)).astype(np.float16)
+        elif op_type == "transpose":
+            env[outs[0][0]] = np.transpose(env[ins["x"]], tuple(int(p) for p in env[ins["perm"]]))
+        elif op_type == "reshape":
+            env[outs[0][0]] = env[ins["x"]].reshape(tuple(int(d) for d in env[ins["shape"]]))
+        elif op_type == "linear":
+            x = env[ins["x"]].astype(np.float32)
+            wt = env[ins["weight"]].astype(np.float32)
+            b = env[ins["bias"]].astype(np.float32)
+            env[outs[0][0]] = (x @ wt.T + b).astype(np.float16)
+        elif op_type == "layer_norm":
+            x = env[ins["x"]].astype(np.float32)
+            g = env[ins["gamma"]].astype(np.float32)
+            b = env[ins["beta"]].astype(np.float32)
+            eps = float(env[ins["epsilon"]])
+            mean = x.mean(axis=-1, keepdims=True)
+            var = np.maximum(((x - mean) ** 2).mean(axis=-1, keepdims=True), 0.0)
+            env[outs[0][0]] = ((x - mean) / np.sqrt(var + eps) * g + b).astype(np.float16)
+        elif op_type == "matmul":
+            env[outs[0][0]] = np.matmul(env[ins["x"]].astype(np.float32), env[ins["y"]].astype(np.float32)).astype(np.float16)
+        elif op_type == "softmax":
+            x = env[ins["x"]].astype(np.float32)
+            e = np.exp(x - x.max(axis=-1, keepdims=True))
+            env[outs[0][0]] = (e / e.sum(axis=-1, keepdims=True)).astype(np.float16)
+        elif op_type == "pad":
+            p = [int(z) for z in env[ins["pad"]]]
+            pairs = [(p[2 * i], p[2 * i + 1]) for i in range(len(p) // 2)]
+            env[outs[0][0]] = np.pad(env[ins["x"]], pairs, mode="constant", constant_values=env[ins["constant_val"]])
+        elif op_type == "slice_by_index":
+            beg = [int(z) for z in env[ins["begin"]]]
+            end = [int(z) for z in env[ins["end"]]]
+            env[outs[0][0]] = env[ins["x"]][tuple(slice(b, e) for b, e in zip(beg, end))]
+        elif op_type == "split":
+            parts = np.split(env[ins["x"]], int(env[ins["num_splits"]]), axis=int(env[ins["axis"]]))
+            for (oname, _), part in zip(outs, parts):
+                env[oname] = part
+        else:
+            raise AssertionError(f"unexpected MIL op {op_type}")
+
+        for oname, oshape in outs:
+            val = env[oname]
+            if isinstance(val, np.ndarray):
+                assert val.shape == oshape, f"{op_type} {oname}: {val.shape} != {oshape}"
+    assert n_ops > 200
+    return env["joint_enc"].astype(np.float32), env["encoder_out"].astype(np.float32)
+
+
+def _ref_pa_metal_encoder(mel_valid: np.ndarray, wbuf: np.ndarray, woff: dict[str, int]):
+    f0, ch, dim, heads, ff, ksz, nl, hdd = 16, 16, 32, 4, 64, 9, 2, 24
+    hd = dim // heads
+
+    def wt(name: str, shape: tuple[int, ...]) -> np.ndarray:
+        off = woff[name]
+        return wbuf[off : off + int(np.prod(shape))].astype(np.float32).reshape(shape)
+
+    def sub_len(t: int) -> int:
+        return (t - 1) // 2 + 1
+
+    tm = mel_valid.shape[0]
+    v1, v2, tv = sub_len(tm), sub_len(sub_len(tm)), sub_len(sub_len(sub_len(tm)))
+
+    def subconv(x, w, b, to_len, fo_len, mode):
+        ti, fi = x.shape[0], x.shape[1]
+        y = np.zeros((to_len, fo_len, ch), dtype=np.float32)
+        for t in range(to_len):
+            for f in range(fo_len):
+                for c in range(ch):
+                    s = b[c]
+                    for dt in range(3):
+                        for df in range(3):
+                            ti_i, fi_i = 2 * t + dt - 1, 2 * f + df - 1
+                            if 0 <= ti_i < ti and 0 <= fi_i < fi:
+                                s += w[c, dt, df] * (x[ti_i, fi_i] if mode == 0 else x[ti_i, fi_i, c])
+                    y[t, f, c] = max(s, 0.0) if mode == 0 else s
+        return y
+
+    s1 = subconv(mel_valid, wt("encoder.pre_encode.conv.0.weight", (ch, 3, 3)), wt("encoder.pre_encode.conv.0.bias", (ch,)), v1, f0 // 2, 0)
+    s2 = subconv(s1, wt("encoder.pre_encode.conv.2.weight", (ch, 3, 3)), wt("encoder.pre_encode.conv.2.bias", (ch,)), v2, f0 // 4, 1)
+    s2 = np.maximum(s2 @ wt("encoder.pre_encode.conv.3.weight", (ch, ch)).T + wt("encoder.pre_encode.conv.3.bias", (ch,)), 0.0)
+    s3 = subconv(s2, wt("encoder.pre_encode.conv.5.weight", (ch, 3, 3)), wt("encoder.pre_encode.conv.5.bias", (ch,)), tv, f0 // 8, 1)
+    s3 = np.maximum(s3 @ wt("encoder.pre_encode.conv.6.weight", (ch, ch)).T + wt("encoder.pre_encode.conv.6.bias", (ch,)), 0.0)
+    x = s3.transpose(0, 2, 1).reshape(tv, ch * (f0 // 8)) @ wt("encoder.pre_encode.out.weight", (dim, ch * (f0 // 8))).T + wt("encoder.pre_encode.out.bias", (dim,))
+
+    def ln(a, pfx):
+        m = a.mean(axis=-1, keepdims=True)
+        v = np.maximum(((a - m) ** 2).mean(axis=-1, keepdims=True), 0.0)
+        return (a - m) / np.sqrt(v + 1e-5) * wt(pfx + ".weight", (dim,)) + wt(pfx + ".bias", (dim,))
+
+    def silu(a):
+        return a / (1.0 + np.exp(-a))
+
+    pt = 2 * tv - 1
+    pos = np.zeros((pt, dim), dtype=np.float32)
+    for r in range(pt):
+        pv = tv - 1 - r
+        for i in range(dim // 2):
+            div = np.exp(2 * i * -(np.log(10000.0) / dim))
+            pos[r, 2 * i] = np.sin(pv * div)
+            pos[r, 2 * i + 1] = np.cos(pv * div)
+
+    for l_idx in range(nl):
+        lpfx = f"encoder.layers.{l_idx}."
+        xn = ln(x, lpfx + "norm_feed_forward1")
+        x = x + 0.5 * (silu(xn @ wt(lpfx + "feed_forward1.linear1.weight", (ff, dim)).T) @ wt(lpfx + "feed_forward1.linear2.weight", (dim, ff)).T)
+        xn = ln(x, lpfx + "norm_self_att")
+        q = (xn @ wt(lpfx + "self_attn.linear_q.weight", (dim, dim)).T).reshape(tv, heads, hd)
+        k = (xn @ wt(lpfx + "self_attn.linear_k.weight", (dim, dim)).T).reshape(tv, heads, hd)
+        v = (xn @ wt(lpfx + "self_attn.linear_v.weight", (dim, dim)).T).reshape(tv, heads, hd)
+        p = (pos @ wt(lpfx + "self_attn.linear_pos.weight", (dim, dim)).T).reshape(pt, heads, hd)
+        qu = q + wt(lpfx + "self_attn.pos_bias_u", (heads, hd))
+        qv = q + wt(lpfx + "self_attn.pos_bias_v", (heads, hd))
+        ao = np.zeros((tv, heads, hd), dtype=np.float32)
+        for h in range(heads):
+            sc = np.zeros((tv, tv), dtype=np.float32)
+            for i in range(tv):
+                for j in range(tv):
+                    sc[i, j] = (np.dot(qu[i, h], k[j, h]) + np.dot(qv[i, h], p[tv - 1 - i + j, h])) / np.sqrt(hd)
+            e = np.exp(sc - sc.max(axis=-1, keepdims=True))
+            ao[:, h, :] = (e / e.sum(axis=-1, keepdims=True)) @ v[:, h, :]
+        x = x + ao.reshape(tv, dim) @ wt(lpfx + "self_attn.linear_out.weight", (dim, dim)).T
+        xn = ln(x, lpfx + "norm_conv")
+        g = xn @ wt(lpfx + "conv.pointwise_conv1.weight", (2 * dim, dim)).T
+        glu = g[:, :dim] * (1.0 / (1.0 + np.exp(-g[:, dim:])))
+        dw = wt(lpfx + "conv.depthwise_conv.weight", (dim, ksz))
+        cm = np.zeros((tv, dim), dtype=np.float32)
+        for t in range(tv):
+            for kk in range(ksz):
+                tt = t + kk - ksz // 2
+                if 0 <= tt < tv:
+                    cm[t] += glu[tt] * dw[:, kk]
+        cm = (cm - wt(lpfx + "conv.batch_norm.running_mean", (dim,))) / np.sqrt(wt(lpfx + "conv.batch_norm.running_var", (dim,)) + 1e-5) * wt(lpfx + "conv.batch_norm.weight", (dim,)) + wt(lpfx + "conv.batch_norm.bias", (dim,))
+        x = x + silu(cm) @ wt(lpfx + "conv.pointwise_conv2.weight", (dim, dim)).T
+        xn = ln(x, lpfx + "norm_feed_forward2")
+        x = x + 0.5 * (silu(xn @ wt(lpfx + "feed_forward2.linear1.weight", (ff, dim)).T) @ wt(lpfx + "feed_forward2.linear2.weight", (dim, ff)).T)
+        x = ln(x, lpfx + "norm_out")
+    joint_e = x @ wt("joint.enc.weight", (hdd, dim)).T + wt("joint.enc.bias", (hdd,))
+    return joint_e, x
+
+
+def test_ane_helpers_masks_and_nan_guard(ane_driver: Path):
+    subprocess.run([str(ane_driver), "selftest"], check=True)
+
+
+def test_f16_conversion_matches_numpy_ieee754(ane_driver: Path, tmp_path: Path):
+    vals = np.array(
+        [
+            0.0, -0.0, 1.0, -1.0, 0.5, 1e-5, 1e-7, 65504.0, -65504.0, 70000.0, -70000.0,
+            np.float32(2**-24), np.float32(2**-14), np.float32(1.0 + 2**-11),
+            np.float32(1.0 + 3 * 2**-11), np.inf, -np.inf, np.nan,
+        ],
+        dtype=np.float32,
+    )
+    rng = np.random.default_rng(1)
+    vals = np.concatenate([vals, (rng.standard_normal(512) * 10.0).astype(np.float32)])
+    in_p, h_p, rt_p = tmp_path / "in.f32", tmp_path / "h.u16", tmp_path / "rt.f32"
+    vals.tofile(in_p)
+    subprocess.run([str(ane_driver), "f16", str(in_p), str(h_p), str(rt_p)], check=True)
+    got_h = np.fromfile(h_p, dtype=np.uint16)
+    got_rt = np.fromfile(rt_p, dtype=np.float32)
+    with np.errstate(over="ignore"):
+        exp_h = vals.astype(np.float16).view(np.uint16)
+        exp_rt = vals.astype(np.float16).astype(np.float32)
+    non_nan = ~np.isnan(vals)
+    assert np.array_equal(got_h[non_nan], exp_h[non_nan])
+    assert np.array_equal(got_rt[non_nan], exp_rt[non_nan])
+    assert np.all(np.isnan(got_rt[~non_nan]))
+
+
+def test_mlpackage_proto_blobs_and_numerical_parity(ane_driver: Path, tmp_path: Path):
+    subprocess.run([str(ane_driver), "mini", str(tmp_path)], check=True)
+    wbuf = np.fromfile(tmp_path / "weights.bin", dtype=np.float16)
+    woff = {ln.split()[0]: int(ln.split()[1]) for ln in (tmp_path / "weights.idx").read_text().splitlines()}
+    rng = np.random.default_rng(7)
+    tb, tmb = 8, 64
+    for tm in (11, 35, 64):
+        v1 = (tm - 1) // 2 + 1
+        v2 = (v1 - 1) // 2 + 1
+        tv = (v2 - 1) // 2 + 1
+        mel_valid = rng.standard_normal((tm, 16)).astype(np.float32)
+        mel_pad = np.zeros((1, 1, tmb, 16), dtype=np.float16)
+        mel_pad[0, 0, :tm, :] = mel_valid.astype(np.float16)
+        m1 = np.zeros((1, 1, 4 * tb, 1), dtype=np.float16)
+        m1[0, 0, :v1, 0] = 1.0
+        m2 = np.zeros((1, 1, 2 * tb, 1), dtype=np.float16)
+        m2[0, 0, :v2, 0] = 1.0
+        me = np.zeros((1, tb, 1), dtype=np.float16)
+        me[0, :tv, 0] = 1.0
+        ab = np.full((1, 1, 1, tb), -1e4, dtype=np.float16)
+        ab[0, 0, 0, :tv] = 0.0
+        ref_e, ref_x = _ref_pa_metal_encoder(mel_valid, wbuf, woff)
+        for kind, tol_rel, tol_cos in (("fp16", 0.005, 0.9999), ("int8", 0.03, 0.999)):
+            out_e, out_x = _eval_mlpackage(
+                tmp_path / f"{kind}.mlpackage",
+                {"mel": mel_pad, "mask1": m1, "mask2": m2, "mask_enc": me, "att_bias": ab},
+            )
+            assert np.all(np.isfinite(out_e)) and np.all(np.isfinite(out_x))
+            if tv < tb:
+                assert np.max(np.abs(out_x[0, tv:])) == 0.0
+            rel_e = float(np.linalg.norm(out_e[0, :tv] - ref_e) / np.linalg.norm(ref_e))
+            min_cos = min(
+                float(np.dot(out_x[0, t], ref_x[t]) / (np.linalg.norm(out_x[0, t]) * np.linalg.norm(ref_x[t])))
+                for t in range(tv)
+            )
+            assert rel_e < tol_rel
+            assert min_cos > tol_cos
+
+
+def test_cpu_logmel_matches_pa_metal_on_startup_wav(ane_driver: Path, tmp_path: Path):
+    with wave.open(str(ROOT / "assets" / "startup.wav")) as wf:
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    fb = np.load(ROOT / "kernels" / "metal" / "asr" / "melfb.npy").astype(np.float32)
+    wav_p, fb_p, out_p = tmp_path / "wav.f32", tmp_path / "fb.f32", tmp_path / "mel.f32"
+    pcm.tofile(wav_p)
+    fb.tofile(fb_p)
+    subprocess.run([str(ane_driver), "logmel", str(wav_p), str(fb_p), str(out_p)], check=True)
+    frames = (len(pcm) + 272) // 160
+    got = np.fromfile(out_p, dtype=np.float32).reshape(frames, 128)
+
+    pre = np.empty_like(pcm)
+    pre[0] = pcm[0]
+    pre[1:] = pcm[1:] - 0.97 * pcm[:-1]
+    pre_pad = np.pad(pre, (256, 256), mode="reflect")
+    win = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(400) / 400.0)).astype(np.float32)
+    pow_spec = np.zeros((frames, 257), dtype=np.float32)
+    for t in range(frames):
+        seg = np.zeros(512, dtype=np.float32)
+        seg[:400] = pre_pad[160 * t : 160 * t + 400] * win
+        sp = np.fft.rfft(seg)
+        mag = np.abs(sp.real) + np.abs(sp.imag)
+        pow_spec[t] = (mag * mag).astype(np.float32)
+    lm = np.log(pow_spec @ fb.T + 1e-5)
+    mean = lm.mean(axis=0, keepdims=True)
+    std = np.sqrt(((lm - mean) ** 2).mean(axis=0, keepdims=True))
+    ref = (lm - mean) / (std + 1e-5)
+    assert float(np.max(np.abs(got - ref))) < 1e-4
+    assert float(np.linalg.norm(got - ref) / np.linalg.norm(ref)) < 1e-5
+
+
+def test_build_engine_links_coreml_and_pa_hooks_lifecycle():
+    build_sh = (ROOT / "scripts" / "build-engine.sh").read_text(encoding="utf-8")
+    assert "-framework CoreML" in build_sh
+    assert "-framework CoreVideo" in build_sh
+    pa_mm = (ROOT / "engine" / "asr" / "pa.mm").read_text(encoding="utf-8")
+    assert '#include "pa_ane.hpp"' in pa_mm
+    assert "ane.trim()" in pa_mm
+    assert "ane.prewarm_async()" in pa_mm
+    assert "ane.shutdown()" in pa_mm
