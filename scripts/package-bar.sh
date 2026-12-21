@@ -72,7 +72,7 @@ cp "$project_dir/third_party/uv/LICENSE-APACHE" "$project_dir/third_party/uv/LIC
 # still corrects on the MLX refiner, only slower; PHONON_REQUIRE_ENGINE=1 (the
 # DMG release) makes a missing engine an error instead.
 engine_dir=${PHONON_ENGINE_DIR:-$project_dir/target/engine}
-if [[ -x "$engine_dir/pe" && -f "$engine_dir/mk.metal" && -f "$engine_dir/df.metal" ]]; then
+if [[ -x "$engine_dir/pe" && -f "$engine_dir/mk.metal" && -f "$engine_dir/df.metal" && -f "$engine_dir/dflash2_vocab_48k.bin" ]]; then
 	lipo "$engine_dir/pe" -verify_arch arm64
 	# dyld refuses a binary whose minimum macOS is newer than the system, and
 	# the Command Line Tools SDK defaults it to the build machine's version.
@@ -86,7 +86,7 @@ if [[ -x "$engine_dir/pe" && -f "$engine_dir/mk.metal" && -f "$engine_dir/df.met
 	mkdir -p "$staged_app/Contents/Resources/engine" "$staged_app/Contents/Resources/licenses/llama.cpp"
 	cp "$engine_dir/pe" "$staged_app/Contents/Helpers/pe"
 	chmod 755 "$staged_app/Contents/Helpers/pe"
-	cp "$engine_dir/mk.metal" "$engine_dir/df.metal" "$staged_app/Contents/Resources/engine/"
+	cp "$engine_dir/mk.metal" "$engine_dir/df.metal" "$engine_dir/dflash2_vocab_48k.bin" "$staged_app/Contents/Resources/engine/"
 	cp "$project_dir"/third_party/llama.cpp/LICENSE* "$staged_app/Contents/Resources/licenses/llama.cpp/"
 elif [[ ${PHONON_REQUIRE_ENGINE:-0} == 1 ]]; then
 	printf 'native refiner engine not found in %s; run scripts/build-engine.sh\n' "$engine_dir" >&2

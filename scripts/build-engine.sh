@@ -78,7 +78,7 @@ clang++ -std=c++17 -O2 -mcpu=apple-m1 -fobjc-arc $prefix_map \
 	"$build/ggml/src/ggml-blas/libggml-blas.a" "$build/ggml/src/libggml-cpu.a" "$build/ggml/src/libggml-base.a" \
 	-framework Metal -framework Foundation -framework Accelerate -framework MetalKit
 mv "$out_dir/pe.new" "$out_dir/pe"
-cp "$project_dir/kernels/metal/refiner/mk.metal" "$project_dir/kernels/metal/refiner/df.metal" "$out_dir/"
+cp "$project_dir/kernels/metal/refiner/mk.metal" "$project_dir/kernels/metal/refiner/df.metal" "$project_dir/kernels/metal/refiner/dflash2_vocab_48k.bin" "$out_dir/"
 printf '%s (minimum macOS %s)\n' "$out_dir/pe" \
 	"$(otool -l "$out_dir/pe" | awk '/LC_BUILD_VERSION/ {found = 1} found && $1 == "minos" {print $2; exit}')"
 

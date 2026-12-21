@@ -1009,3 +1009,87 @@ def test_main_wired_t1_and_t2_end_to_end(tmp_path, monkeypatch):
     assert "BogusDistractor" not in last_prompt
     assert "AnotherFakeTerm" not in last_prompt
     assert MODE_LINES["minimal"] in last_prompt
+
+
+def test_engine_command_supports_pinned_dflash2_override(tmp_path):
+    bundled = tmp_path / "pe"
+    bundled.write_text("", encoding="utf-8")
+    override = tmp_path / "LFM3-1.7B-DFlash2-Q4_0.gguf"
+    override.write_text("", encoding="utf-8")
+    config = {"target": "t.gguf", "draft": "legacy.gguf", "draft_kind": "dflash2n"}
+    command, env = engine_command(
+        str(tmp_path), config, str(bundled), "/shaders", draft_override=str(override)
+    )
+    assert command == [
+        str(bundled),
+        str(tmp_path / "t.gguf"),
+        "serve",
+        "--draft",
+        "dflash2n",
+        str(override),
+    ]
+    assert env["PE_DIR"] == "/shaders"
+
+
+def test_pinned_liquid_dflash2_and_48k_vocab_shortlist():
+    import struct
+    from pathlib import Path
+    from sidecar.model_pins import load_pins
+    from sidecar.polish_server import DFLASH2_DRAFTER_FILE, DFLASH2_DRAFTER_MODEL
+
+    pins = load_pins()
+    assert DFLASH2_DRAFTER_MODEL in pins
+    entry = pins[DFLASH2_DRAFTER_MODEL]
+    assert len(entry["revision"]) == 40
+    meta = entry["files"][DFLASH2_DRAFTER_FILE]
+    assert meta["size"] == 231948000
+    assert len(meta["sha256"]) == 64
+
+    vocab_bin = Path(__file__).resolve().parent.parent / "kernels/metal/refiner/dflash2_vocab_48k.bin"
+    raw = vocab_bin.read_bytes()
+    assert len(raw) == 49152 * 4
+    ids = struct.unpack("<49152I", raw)
+    assert ids[0] == 0 and ids[-1] < 128000
+    assert list(ids) == sorted(set(ids))
+
+
+def test_resolve_pinned_drafter_verifies_cached_snapshot(tmp_path, monkeypatch):
+    import hashlib
+    from sidecar import model_pins, polish_server
+
+    shaders = tmp_path / "engine"
+    shaders.mkdir()
+    (shaders / polish_server.DFLASH2_VOCAB_FILE).write_bytes(b"\x00" * 16)
+
+    payload = b"fake-dflash2-gguf"
+    rev = "d061c25fbbc1c516a1e0ff077e0195bf860d2277"
+    hub = tmp_path / "hub"
+    snap = hub / "models--LiquidAI--LFM3-1.7B-DFlash2-GGUF" / "snapshots" / rev
+    snap.mkdir(parents=True)
+    gguf = snap / polish_server.DFLASH2_DRAFTER_FILE
+    gguf.write_bytes(payload)
+
+    pins = {
+        polish_server.DFLASH2_DRAFTER_MODEL: {
+            "revision": rev,
+            "files": {
+                polish_server.DFLASH2_DRAFTER_FILE: {
+                    "size": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                }
+            },
+        }
+    }
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub))
+    monkeypatch.delenv("PHONON_LEGACY_DRAFTER", raising=False)
+    monkeypatch.setattr(model_pins, "load_pins", lambda: pins)
+    monkeypatch.setattr(model_pins, "default_marker_dir", lambda: str(tmp_path / "markers"))
+    monkeypatch.delitem(sys.modules, "huggingface_hub", raising=False)
+
+    resolved = polish_server.resolve_pinned_drafter(str(shaders))
+    assert resolved == str(gguf)
+
+    monkeypatch.setenv("PHONON_LEGACY_DRAFTER", "1")
+    assert polish_server.resolve_pinned_drafter(str(shaders)) is None
+
+

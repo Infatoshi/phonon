@@ -131,6 +131,16 @@
     }
    }
   },
+  "LiquidAI/LFM3-1.7B-DFlash2-GGUF": {
+   "_about": "Official Liquid AI LFM3-1.7B DFlash2 speculative drafter (5L, HD=128, FFN=6144, block 16, Q4_0) run natively in Phonon 1.8 pe/df.metal with the bundled 48k vocab shortlist.",
+   "revision": "d061c25fbbc1c516a1e0ff077e0195bf860d2277",
+   "files": {
+    "LFM3-1.7B-DFlash2-Q4_0.gguf": {
+     "size": 231948000,
+     "sha256": "21f902addbb3c402f022a63fc2b06f94393eccc091de3c9da7f61451ddd63707"
+    }
+   }
+  },
   "mlx-community/gemma-4-e2b-it-4bit": {
    "revision": "238767527555cb75a05732a84dff5d6ba0dd6809",
    "files": {

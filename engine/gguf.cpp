@@ -52,6 +52,7 @@ void type_size(uint32_t type, uint64_t * bs, uint64_t * be) {
     switch (type) {
         case 0:  *bs = 4;   *be = 1;   return;  // F32
         case 1:  *bs = 2;   *be = 1;   return;  // F16
+        case 2:  *bs = 18;  *be = 32;  return;  // Q4_0
         case 8:  *bs = 34;  *be = 32;  return;  // Q8_0
         case 12: *bs = 144; *be = 256; return;  // Q4_K
         case 13: *bs = 176; *be = 256; return;  // Q5_K

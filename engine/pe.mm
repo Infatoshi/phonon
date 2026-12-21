@@ -2,9 +2,9 @@
 // megakernel (mk.metal) compiled at startup for NB = 1 (decode) and NB = 8 (verify: last token + 7 drafted); prompts
 // are prefilled by llama.cpp (512-token chunks, flash attention) and the KV / conv state is handed to the megakernel;
 // the refiner's fixed system-prompt prefix can be cached. Context cap 2048 tokens (>= 99.9% of real requests); a
-// request that reaches it continues on the llama.cpp path. Drafters: DFlash2 natively (df.metal, dflash2n; 1-4
-// layers, any draft vocab) or DFlash2 / DSpark through libllama (dflash2, dspark), draft length 7, fed with the
-// target's layer inputs. llama.cpp's prefill mat-muls use kernel_mul_mm_ph (64-token tiles) where the device tune
+// request that reaches it continues on the llama.cpp path. Drafters: DFlash2 natively (df.metal, dflash2n; 1-8
+// layers, Q8_0 or Q4_0, HD 64 or 128, block 8 or 16, embedded or shared Q4_K head with shortlist) or DFlash2 /
+// DSpark through libllama (dflash2, dspark), draft length up to 15, fed with the target's layer inputs. llama.cpp's prefill mat-muls use kernel_mul_mm_ph (64-token tiles) where the device tune
 // says so (M1).
 //
 //   pe TARGET.gguf serve [--draft ...]         JSON lines on stdin / stdout: one-shot {"prefix"} / {"prompt"} requests
@@ -688,7 +688,7 @@ struct Drafter {
         dflash2 = top_k > 0;
         mask = llama_vocab_mask(llama_model_get_vocab(model));
         n_embd = llama_model_n_embd(model);
-        n_max = std::min(7, dspark && from_anchor ? block : block - 1);
+        n_max = std::min(15, dspark && from_anchor ? block : block - 1);
         batch = common_batch(ctx);
         inject = common_batch(ctx);
         llama_set_embeddings_nextn(ctx, true, /*masked*/ !dflash2);
@@ -767,14 +767,16 @@ static_assert(sizeof(DfOp) == 64 && sizeof(DfMv) == 40, "layout must match df.me
 
 struct NativeDrafter {
     enum { DF_EMBED = 1, DF_RESID = 2, DF_OUT_YQ = 4, MV_ROWS = 0, MV_YQ = 1, MV_SWIGLU = 2 };
-    static const int NL_MAX = 4, RANK = 256, TOPK = 16, NQ = 32, NKV = 8, HDD = 64, NFEAT = 5;
-    // layers, draft vocab, FFN width (from the GGUF: dflt / s1a 2 x 32k x 6144, d3_v16k 3 x 16k x 6144, the public
-    // stock drafter 3 x 16k x 4096)
-    int nl_d = 2, nvd = 32768, ffd = 6144;
+    static const int NL_MAX = 8, RANK = 256, TOPK = 16, NFEAT = 5;
+    // shape & quant loaded from GGUF: e.g. G16 (3L, 32Q/8KV HD64, FF1024, B8, Q8_0, own 24k head) or
+    // LiquidAI LFM3-1.7B-DFlash2 (5L, 16Q/4KV HD128, FF6144, B16, Q4_0/Q8_0, shared Q4_K target head + 48k shortlist)
+    int nl_d = 2, nvd = 32768, ffd = 6144, nb_d = 8, nq_d = 32, nkv_d = 8, hdd_d = 64;
+    uint32_t wtype_d = 8, head_wtype = 8;
+    bool shared_head = false;
     GGUF g;
     Target * T = nullptr;
-    id<MTLBuffer> wbuf, abuf, kc, vc, stage, tofs;
-    id<MTLComputePipelineState> p_mv, p_mv4, p_norm, p_conv, p_qk, p_attn, p_feat;
+    id<MTLBuffer> wbuf, abuf, kc, vc, stage, tofs, d2t_buf;
+    id<MTLComputePipelineState> p_mv1, p_mv2, p_mv4, p_head1, p_head2, p_topk, p_norm, p_conv, p_qk, p_attn, p_feat;
     int tn = 2, nsg = 8;
     float eps = 1e-5f, rope_base = 1e6f;
     std::vector<int> layers;
@@ -782,7 +784,8 @@ struct NativeDrafter {
     llama_token mask = 0;
     int n_max = 7;
     // arena offsets (floats)
-    uint32_t X, Y, DYN, YC, Q, K, V, QR, ATT, O, OC, HH, Y2, DYN2, Y2C, ACT, F, FCV, GATE, LOGITS, FEAT, G, GY, KI, VI, SIZE;
+    uint32_t X, Y, DYN, YC, Q, K, V, QR, ATT, O, OC, HH, Y2, DYN2, Y2C, ACT, F, FCV, GATE, LOGITS, TOP_VAL, TOP_IDX;
+    uint32_t FEAT, G, GY, KI, VI, SIZE;
     static const int IG = 4;              // prompt injection: 4 groups of 8 rows per pass (one weight read per 32 rows)
     static const int STAGE_ROWS = 512;    // prompt rows staged per command buffer
     struct Layer { uint64_t attn_norm, conv_proj, conv_base, q, k, v, q_norm, k_norm, o, ffn_norm, fconv_proj, fconv_base, gate, up, down; };
@@ -806,79 +809,135 @@ struct NativeDrafter {
         std::string err;
         if (!g.open(path, &err)) { fprintf(stderr, "%s\n", err.c_str()); return false; }
         nl_d = (int) g.num("dflash.block_count");
-        const GGUFTensor & out_w = g.t("output.weight");
-        const GGUFTensor & d2t_t = g.t("d2t");
-        if (out_w.ne.size() < 2 || d2t_t.ne.size() < 1 || out_w.ne[0] != (uint64_t) H) {
-            fprintf(stderr, "drafter output.weight or d2t has invalid tensor shape\n");
-            return false;
-        }
-        nvd = (int) out_w.ne[1];
         ffd = (int) g.num("dflash.feed_forward_length");
-        if (nl_d < 1 || nl_d > NL_MAX || nvd <= 0 || nvd % 64 != 0 || d2t_t.ne[0] != (uint64_t) nvd || ffd % 256 != 0 ||
-            (int) g.num("dflash.selector_top_k") != TOPK ||
-            (int) g.num("dflash.selector_rank") != RANK || (int) g.num("dflash.block_size") != 8 ||
-            (int) g.num("dflash.conv_kernel_size") != 2 || (int) g.num("dflash.conv_group_size") != 16 ||
-            (int) g.num("dflash.attention.head_count") != NQ ||
-            (int) g.num("dflash.attention.head_count_kv") != NKV || (int) g.num("dflash.attention.key_length") != HDD) {
-            fprintf(stderr, "this native drafter is built for the DFlash2 shapes (1-4 layers, top-16, rank 256, block 8)\n");
+        nb_d = (int) g.num("dflash.block_size");
+        nq_d = (int) g.num("dflash.attention.head_count");
+        nkv_d = (int) g.num("dflash.attention.head_count_kv");
+        hdd_d = (int) g.num("dflash.attention.key_length");
+        wtype_d = g.t("fc.weight").type;
+        if (nl_d < 1 || nl_d > NL_MAX || (nb_d != 8 && nb_d != 16) || (hdd_d != 64 && hdd_d != 128) ||
+            nq_d * hdd_d != H || nq_d % nkv_d != 0 || nkv_d * hdd_d != 512 || ffd % 256 != 0 ||
+            (wtype_d != 2 && wtype_d != 8) ||
+            (int) g.num("dflash.selector_top_k") != TOPK || (int) g.num("dflash.selector_rank") != RANK ||
+            (int) g.num("dflash.conv_kernel_size") != 2 || (int) g.num("dflash.conv_group_size") != 16) {
+            fprintf(stderr, "unsupported native DFlash2 shape (L=%d FF=%d B=%d Q=%d KV=%d HD=%d wt=%u)\n",
+                    nl_d, ffd, nb_d, nq_d, nkv_d, hdd_d, wtype_d);
             return false;
         }
+        n_max = nb_d - 1;
         eps = (float) g.num("dflash.attention.layer_norm_rms_epsilon");
         rope_base = (float) g.num("dflash.rope.freq_base");
         for (double v : g.arr("dflash.target_layers")) layers.push_back((int) v);
         if ((int) layers.size() != NFEAT) return false;
+        tok_embd = T->w("token_embd.weight");
+        const uint32_t embd_wt = T->wt("token_embd.weight");
+        if (embd_wt != 12) {
+            fprintf(stderr, "native drafter expects Q4_K target embeddings, got type %u\n", embd_wt);
+            return false;
+        }
+        if (g.has("output.weight") && g.has("d2t")) {
+            shared_head = false;
+            const GGUFTensor & out_w = g.t("output.weight");
+            const GGUFTensor & d2t_t = g.t("d2t");
+            if (out_w.ne.size() < 2 || d2t_t.ne.size() < 1 || out_w.ne[0] != (uint64_t) H ||
+                out_w.type != wtype_d) {
+                fprintf(stderr, "drafter output.weight or d2t has invalid shape/type\n");
+                return false;
+            }
+            nvd = (int) out_w.ne[1];
+            if (nvd <= 0 || nvd % 64 != 0 || d2t_t.ne[0] != (uint64_t) nvd ||
+                d2t_t.type != 27 || d2t_t.nbytes != (uint64_t) nvd * sizeof(int64_t)) {
+                fprintf(stderr, "drafter d2t must be I64[%d]\n", nvd);
+                return false;
+            }
+            head = out_w.offset;
+            head_wtype = out_w.type;
+            d2t.resize(nvd);
+            memcpy(d2t.data(), (const uint8_t *) g.map + d2t_t.offset, (size_t) nvd * sizeof(int64_t));
+            for (int i = 0; i < nvd; ++i) {
+                if (d2t[i] < 0 || d2t[i] >= T->n_vocab) {
+                    fprintf(stderr, "d2t[%d] = %lld out of vocab range [0, %d)\n", i, (long long) d2t[i], T->n_vocab);
+                    return false;
+                }
+            }
+        } else {
+            // Shared target output head (Q4_K token_embd.weight) with 48k shortlist if available, else full target vocab.
+            shared_head = true;
+            head = tok_embd;
+            head_wtype = embd_wt;
+            std::vector<uint32_t> ids;
+            const char * env_v = getenv("PE_DRAFT_VOCAB");
+            const std::string vpath = env_v && *env_v ? std::string(env_v) : (dir + "/dflash2_vocab_48k.bin");
+            if (!(env_v && strcmp(env_v, "full") == 0)) {
+                std::ifstream vf(vpath, std::ios::binary | std::ios::ate);
+                if (vf.is_open()) {
+                    const std::streamsize sz = vf.tellg();
+                    if (sz > 0 && sz % 4 == 0) {
+                        ids.resize((size_t) sz / 4);
+                        vf.seekg(0);
+                        vf.read((char *) ids.data(), sz);
+                    }
+                }
+            }
+            if (ids.empty()) {
+                ids.resize((size_t) T->n_vocab);
+                for (int i = 0; i < T->n_vocab; ++i) ids[i] = (uint32_t) i;
+            }
+            nvd = (int) ids.size();
+            if (nvd <= 0 || nvd % 64 != 0) {
+                fprintf(stderr, "draft shortlist size %d must be positive multiple of 64\n", nvd);
+                return false;
+            }
+            d2t.resize(nvd);
+            for (int i = 0; i < nvd; ++i) {
+                if (ids[i] >= (uint32_t) T->n_vocab) {
+                    fprintf(stderr, "shortlist[%d] = %u out of vocab range [0, %d)\n", i, ids[i], T->n_vocab);
+                    return false;
+                }
+                d2t[i] = (int64_t) ids[i];
+            }
+            d2t_buf = [T->dev newBufferWithBytes:ids.data() length:ids.size() * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        }
         wbuf = [T->dev newBufferWithBytesNoCopy:g.map length:g.map_size options:MTLResourceStorageModeShared deallocator:nil];
         auto Lt = [](int il, const char * n) { return "blk." + std::to_string(il) + "." + n; };
         for (int il = 0; il < nl_d; ++il) {
             Layer & l = L[il];
             l.attn_norm = off(Lt(il, "attn_norm.weight"), 0);
-            l.conv_proj = off(Lt(il, "attn_conv_proj.weight"), 8);
+            l.conv_proj = off(Lt(il, "attn_conv_proj.weight"), wtype_d);
             l.conv_base = off(Lt(il, "attn_conv_base"), 0);
-            l.q = off(Lt(il, "attn_q.weight"), 8);
-            l.k = off(Lt(il, "attn_k.weight"), 8);
-            l.v = off(Lt(il, "attn_v.weight"), 8);
+            l.q = off(Lt(il, "attn_q.weight"), wtype_d);
+            l.k = off(Lt(il, "attn_k.weight"), wtype_d);
+            l.v = off(Lt(il, "attn_v.weight"), wtype_d);
             l.q_norm = off(Lt(il, "attn_q_norm.weight"), 0);
             l.k_norm = off(Lt(il, "attn_k_norm.weight"), 0);
-            l.o = off(Lt(il, "attn_output.weight"), 8);
+            l.o = off(Lt(il, "attn_output.weight"), wtype_d);
             l.ffn_norm = off(Lt(il, "ffn_norm.weight"), 0);
-            l.fconv_proj = off(Lt(il, "ffn_conv_proj.weight"), 8);
+            l.fconv_proj = off(Lt(il, "ffn_conv_proj.weight"), wtype_d);
             l.fconv_base = off(Lt(il, "ffn_conv_base"), 0);
-            l.gate = off(Lt(il, "ffn_gate.weight"), 8);
-            l.up = off(Lt(il, "ffn_up.weight"), 8);
-            l.down = off(Lt(il, "ffn_down.weight"), 8);
+            l.gate = off(Lt(il, "ffn_gate.weight"), wtype_d);
+            l.up = off(Lt(il, "ffn_up.weight"), wtype_d);
+            l.down = off(Lt(il, "ffn_down.weight"), wtype_d);
         }
-        fc = off("fc.weight", 8);
+        fc = off("fc.weight", wtype_d);
         enc_norm = off("enc.output_norm.weight", 0);
         out_norm = off("output_norm.weight", 0);
-        head = off("output.weight", 8);
-        sel_hidden = off("selector_hidden.weight", 8);
+        sel_hidden = off("selector_hidden.weight", wtype_d);
         sel_prev = off("selector_predecessor.weight", 8);
         sel_next = off("selector_successor.weight", 8);
-        tok_embd = T->w("token_embd.weight");
-        const GGUFTensor & dt = g.t("d2t");
-        if (dt.type != 27 || dt.nbytes != (uint64_t) nvd * sizeof(int64_t)) {
-            fprintf(stderr, "d2t tensor must be I64 with %d elements\n", nvd);
-            return false;
-        }
-        d2t.resize(nvd);
-        memcpy(d2t.data(), (const uint8_t *) g.map + dt.offset, (size_t) nvd * sizeof(int64_t));
-        for (int i = 0; i < nvd; ++i) {
-            if (d2t[i] < 0 || d2t[i] >= T->n_vocab) {
-                fprintf(stderr, "d2t[%d] = %lld out of vocab range [0, %d)\n", i, (long long) d2t[i], T->n_vocab);
-                return false;
-            }
-        }
         // arena
         uint32_t o = 0;
         auto take = [&](uint32_t n) { const uint32_t r = o; o += (n + 15) / 16 * 16; return r; };
-        X = take(8 * H); Y = take(8 * H); DYN = take(8 * 512); YC = take(8 * H); Q = take(8 * H); K = take(8 * 512);
-        V = take(8 * 512); QR = take(8 * H); ATT = take(8 * H); O = take(8 * H); OC = take(8 * H); HH = take(8 * H);
-        Y2 = take(8 * H); DYN2 = take(8 * 512); Y2C = take(8 * H); ACT = take(8 * ffd); F = take(8 * H); FCV = take(8 * H);
-        GATE = take(8 * RANK); LOGITS = take(8 * nvd); FEAT = take(IG * 8 * NFEAT * H); G = take(IG * 8 * H); GY = take(IG * 8 * H);
-        KI = take(IG * 8 * 512); VI = take(IG * 8 * 512);
+        const uint32_t B = (uint32_t) nb_d;
+        const uint32_t KV_W = (uint32_t) (nkv_d * hdd_d);
+        X = take(B * H); Y = take(B * H); DYN = take(B * 512); YC = take(B * H); Q = take(B * H); K = take(B * KV_W);
+        V = take(B * KV_W); QR = take(B * H); ATT = take(B * H); O = take(B * H); OC = take(B * H); HH = take(B * H);
+        Y2 = take(B * H); DYN2 = take(B * 512); Y2C = take(B * H); ACT = take(B * ffd); F = take(B * H); FCV = take(B * H);
+        GATE = take(B * RANK); LOGITS = take(B * nvd); TOP_VAL = take(B * TOPK); TOP_IDX = take(B * TOPK);
+        FEAT = take(IG * 8 * NFEAT * H); G = take(IG * 8 * H); GY = take(IG * 8 * H);
+        KI = take(IG * 8 * KV_W); VI = take(IG * 8 * KV_W);
         SIZE = o;
         abuf = [T->dev newBufferWithLength:(size_t) SIZE * 4 options:MTLResourceStorageModeShared];
-        const size_t kv = (size_t) nl_d * CTX * NKV * HDD * 2;
+        const size_t kv = (size_t) nl_d * CTX * nkv_d * hdd_d * 2;
         kc = [T->dev newBufferWithLength:kv options:MTLResourceStorageModePrivate];
         vc = [T->dev newBufferWithLength:kv options:MTLResourceStorageModePrivate];
         stage = [T->dev newBufferWithLength:(size_t) STAGE_ROWS * NFEAT * H * 4 options:MTLResourceStorageModeShared];
@@ -888,15 +947,23 @@ struct NativeDrafter {
                                                    encoding:NSUTF8StringEncoding error:nil];
         if (!src) { fprintf(stderr, "cannot read df.metal\n"); return false; }
         NSError * e = nil;
-        id<MTLLibrary> lib = [T->dev newLibraryWithSource:[NSString stringWithFormat:@"#define NSG %d\n#define TN %d\n%@", nsg, tn, src]
-                                                   options:[MTLCompileOptions new] error:&e];
+        NSString * defs = [NSString stringWithFormat:@"#define NSG %d\n#define TN %d\n#define NB %d\n#define NQH %d\n#define NKVH %d\n#define HD %d\n%@",
+                           nsg, tn, nb_d, nq_d, nkv_d, hdd_d, src];
+        id<MTLLibrary> lib = [T->dev newLibraryWithSource:defs options:[MTLCompileOptions new] error:&e];
         if (!lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return false; }
         auto P = [&](const char * n) {
             id<MTLComputePipelineState> p = [T->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:[NSString stringWithUTF8String:n]] error:nil];
             if (!p) { fprintf(stderr, "df pipeline %s failed\n", n); exit(1); }
             return p;
         };
-        p_mv = P("df_mv"); p_mv4 = P("df_mv4"); p_norm = P("df_norm"); p_conv = P("df_conv"); p_qk = P("df_qk"); p_attn = P("df_attn"); p_feat = P("df_feat");
+        if (wtype_d == 2) { p_mv1 = P("df_mv_q40_1"); p_mv2 = P("df_mv_q40_2"); p_mv4 = P("df_mv_q40_4"); }
+        else              { p_mv1 = P("df_mv_q8_1");  p_mv2 = P("df_mv_q8_2");  p_mv4 = P("df_mv_q8_4"); }
+        if (shared_head) {
+            p_head1 = P("df_head_q4k_1");
+            if (nb_d == 16) p_head2 = P("df_head_q4k_2");
+        }
+        p_topk = P("df_topk16");
+        p_norm = P("df_norm"); p_conv = P("df_conv"); p_qk = P("df_qk"); p_attn = P("df_attn"); p_feat = P("df_feat");
         return true;
     }
 
@@ -919,33 +986,58 @@ struct NativeDrafter {
         [enc setBuffer:wbuf offset:0 atIndex:1];
         [enc setBuffer:abuf offset:0 atIndex:2];
     }
-    void mv(uint64_t w, uint32_t n_rows, uint32_t k, uint32_t y, uint32_t out, uint32_t mode, uint64_t w2 = 0, bool g4 = false) {
+    void mv(uint64_t w, uint32_t n_rows, uint32_t k, uint32_t y, uint32_t out, uint32_t mode, uint64_t w2 = 0, int groups = 1) {
         DfMv a = { w, w2, n_rows, k, y, out, mode, 0 };
-        [enc setComputePipelineState:g4 ? p_mv4 : p_mv];
+        [enc setComputePipelineState:groups == 4 ? p_mv4 : (groups == 2 ? p_mv2 : p_mv1)];
         [enc setBytes:&a length:sizeof a atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake((n_rows + 8 * tn - 1) / (8 * tn), 1, 1) threadsPerThreadgroup:MTLSizeMake(nsg * 32, 1, 1)];
     }
+    void head_proj(int cur_nb) {
+        const int grp = cur_nb / 8;
+        if (!shared_head) {
+            mv(head, (uint32_t) nvd, H, Y, LOGITS, MV_ROWS, 0, grp);
+            return;
+        }
+        DfMv a = { head, 0, (uint32_t) nvd, H, Y, LOGITS, MV_ROWS, head_wtype };
+        [enc setComputePipelineState:grp == 2 ? p_head2 : p_head1];
+        [enc setBytes:&a length:sizeof a atIndex:0];
+        [enc setBuffer:T->wbuf offset:0 atIndex:1];
+        [enc setBuffer:abuf offset:0 atIndex:2];
+        [enc setBuffer:d2t_buf offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((nvd + 8 * tn - 1) / (8 * tn), 1, 1) threadsPerThreadgroup:MTLSizeMake(nsg * 32, 1, 1)];
+        [enc setBuffer:wbuf offset:0 atIndex:1];  // restore drafter weights buffer for subsequent mv() calls
+    }
+    void topk16(int cur_nb) {
+        DfOp O = {};
+        O.x = LOGITS; O.y = TOP_VAL; O.out = TOP_IDX; O.n_rows = (uint32_t) nvd;
+        [enc setComputePipelineState:p_topk];
+        [enc setBytes:&O length:sizeof O atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(cur_nb - 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(nsg * 32, 1, 1)];
+    }
     void norm(uint32_t flags, uint32_t x, uint32_t y, uint32_t z, uint32_t out, uint64_t w, const uint32_t * toks = nullptr,
-              int rows = 8) {
+              int rows = 0) {
+        if (rows == 0) rows = nb_d;
         DfOp O = {};
         O.x = x; O.y = y; O.z = z; O.out = out; O.w0 = w; O.w1 = tok_embd; O.flags = flags;
         [enc setComputePipelineState:p_norm];
         [enc setBytes:&O length:sizeof O atIndex:0];
         [enc setBuffer:T->wbuf offset:0 atIndex:3];
-        uint32_t tb[8] = { 0 };
-        if (toks) memcpy(tb, toks, sizeof tb);
+        uint32_t tb[16] = { 0 };
+        if (toks) memcpy(tb, toks, (size_t) std::min(rows, 16) * sizeof(uint32_t));
         [enc setBytes:tb length:sizeof tb atIndex:4];
         [enc setBytes:&eps length:4 atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(nsg * 32, 1, 1)];
     }
-    void conv(uint32_t in, uint32_t dyn, uint32_t out, uint64_t base, uint32_t side, uint32_t flags) {
+    void conv(uint32_t in, uint32_t dyn, uint32_t out, uint64_t base, uint32_t side, uint32_t flags, int rows = 0) {
+        if (rows == 0) rows = nb_d;
         DfOp O = {};
         O.x = in; O.y = dyn; O.out = out; O.w0 = base; O.side = side; O.flags = flags;
         [enc setComputePipelineState:p_conv];
         [enc setBytes:&O length:sizeof O atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(8, H / (nsg * 32), 1) threadsPerThreadgroup:MTLSizeMake(nsg * 32, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, H / (nsg * 32), 1) threadsPerThreadgroup:MTLSizeMake(nsg * 32, 1, 1)];
     }
-    void qk(int il, uint32_t pos0, bool kv_only, int rows = 8) {
+    void qk(int il, uint32_t pos0, bool kv_only, int rows = 0) {
+        if (rows == 0) rows = nb_d;
         DfOp O = {};
         O.x = Q; O.y = kv_only ? KI : K; O.z = kv_only ? VI : V; O.out = QR; O.w0 = L[il].q_norm; O.w1 = L[il].k_norm;
         O.pos0 = pos0; O.layer = (uint32_t) il;
@@ -958,9 +1050,10 @@ struct NativeDrafter {
         [enc setBuffer:vc offset:0 atIndex:4];
         [enc setBytes:&ctx length:4 atIndex:5];
         [enc setBytes:&eps length:4 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(rows, NQ + 2 * NKV, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, nq_d + 2 * nkv_d, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
-    void attn(int il, uint32_t n_kv) {
+    void attn(int il, uint32_t n_kv, int rows = 0) {
+        if (rows == 0) rows = nb_d;
         DfOp O = {};
         O.x = QR; O.out = ATT; O.n_kv = n_kv; O.layer = (uint32_t) il;
         const uint32_t ctx = CTX;
@@ -969,20 +1062,20 @@ struct NativeDrafter {
         [enc setBuffer:kc offset:0 atIndex:3];
         [enc setBuffer:vc offset:0 atIndex:4];
         [enc setBytes:&ctx length:4 atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(8, NQ, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, nq_d, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     void begin(id<MTLCommandBuffer> cb) { enc = [cb computeCommandEncoder]; bind_common(); }
 
-    // K/V injection of rows already in FEAT (YQ groups of 8 rows, 5 * H each) at positions pos0.. : 8 rows, or 32
-    // (IG groups, one weight read). Rows past the real ones write positions that a later injection or the next draft
-    // block overwrites before they are read.
-    void encode_inject(uint32_t pos0, bool wide) {
-        const int rows = wide ? IG * 8 : 8;
-        mv(fc, H, NFEAT * H, FEAT, G, MV_ROWS, 0, wide);
+    // K/V injection of rows already in FEAT (YQ2 groups of 8 rows, 5 * H each) at positions pos0.. :
+    // groups = 1 (8 rows), 2 (16 rows, NB=16 verify), or 4 (32 rows, prompt prefill).
+    void encode_inject(uint32_t pos0, int groups) {
+        const int rows = groups * 8;
+        const uint32_t kv_w = (uint32_t) (nkv_d * hdd_d);
+        mv(fc, H, NFEAT * H, FEAT, G, MV_ROWS, 0, groups);
         norm(DF_OUT_YQ, G, 0, 0, GY, enc_norm, nullptr, rows);
         for (int il = 0; il < nl_d; ++il) {
-            mv(L[il].k, NKV * HDD, H, GY, KI, MV_ROWS, 0, wide);
-            mv(L[il].v, NKV * HDD, H, GY, VI, MV_ROWS, 0, wide);
+            mv(L[il].k, kv_w, H, GY, KI, MV_ROWS, 0, groups);
+            mv(L[il].v, kv_w, H, GY, VI, MV_ROWS, 0, groups);
             qk(il, pos0, true, rows);
         }
     }
@@ -1020,12 +1113,13 @@ struct NativeDrafter {
             cb = [T->queue commandBufferWithUnretainedReferences];
             begin(cb);
             for (int r0 = 0; r0 < ns; r0 += IG * 8) {
-                const bool wide = ns - r0 > 8;
-                const int rows = wide ? std::min(IG * 8, ns - r0) : ns - r0;
+                const int rem = ns - r0;
+                const int groups = rem > 16 ? 4 : (rem > 8 ? 2 : 1);
+                const int rows = std::min(groups * 8, rem);
                 uint32_t offs[NFEAT];
                 for (int k = 0; k < NFEAT; ++k) offs[k] = (uint32_t) ((size_t) r0 * NFEAT * H + (size_t) k * H);
                 feat_from(stage, offs, NFEAT * H, rows, r0 / (IG * 8));
-                encode_inject((uint32_t) (start + s0 + r0), wide);
+                encode_inject((uint32_t) (start + s0 + r0), groups);
             }
             [enc endEncoding];
             enc = nil;
@@ -1040,21 +1134,14 @@ struct NativeDrafter {
     }
 
     // the target's last NB=8 or NB=16 step rows (their layer inputs are in the megakernel arena) at positions
-    // pos0..pos0 + nb - 1: encoded into cb (the verify step's own command buffer: no extra round trip). Rejected
-    // rows' positions are rewritten by the next draft block or verify step before anything reads them.
+    // pos0..pos0 + nb - 1: encoded into cb (the verify step's own command buffer: no extra round trip).
     void encode_inject_target(id<MTLCommandBuffer> cb, int pos0, int nb = 8) {
         const Arena & a = T->variant(nb).ar;
         uint32_t offs0[NFEAT];
         for (int k = 0; k < NFEAT; ++k) offs0[k] = a.hin[layers[k]];
         begin(cb);
-        feat_from(T->abuf, offs0, H, 8, 0);
-        encode_inject((uint32_t) pos0, false);
-        if (nb == 16) {
-            uint32_t offs1[NFEAT];
-            for (int k = 0; k < NFEAT; ++k) offs1[k] = a.hin[layers[k]] + 8 * H;
-            feat_from(T->abuf, offs1, H, 8, 1);
-            encode_inject((uint32_t) (pos0 + 8), false);
-        }
+        feat_from(T->abuf, offs0, H, nb == 16 ? 16 : 8, 0);
+        encode_inject((uint32_t) pos0, nb == 16 ? 2 : 1);
         [enc endEncoding];
         enc = nil;
     }
@@ -1082,59 +1169,54 @@ struct NativeDrafter {
         }
     }
 
-    // draft block [last, mask x 7] at positions pos0..pos0 + 7 -> up to 7 draft tokens
-    void draft(int last, int pos0, std::vector<int> & out) {
+    // draft block [last, mask x (cur_nb - 1)] at positions pos0..pos0 + cur_nb - 1 -> cur_nb - 1 draft tokens
+    void draft(int last, int pos0, std::vector<int> & out, int req_nb = 0) {
         out.clear();
-        const uint32_t toks[8] = { (uint32_t) last, (uint32_t) mask, (uint32_t) mask, (uint32_t) mask, (uint32_t) mask,
-                                   (uint32_t) mask, (uint32_t) mask, (uint32_t) mask };
+        const int cur_nb = (req_nb == 8 || nb_d == 8) ? 8 : 16;
+        const int cur_max = cur_nb - 1;
+        uint32_t toks[16];
+        toks[0] = (uint32_t) last;
+        for (int i = 1; i < cur_nb; ++i) toks[i] = (uint32_t) mask;
+        const int grp = cur_nb / 8;
+        const uint32_t kv_w = (uint32_t) (nkv_d * hdd_d);
         id<MTLCommandBuffer> cb = [T->queue commandBufferWithUnretainedReferences];
         begin(cb);
         for (int il = 0; il < nl_d; ++il) {
             const Layer & l = L[il];
-            if (il == 0) norm(DF_EMBED | DF_OUT_YQ, 0, 0, X, Y, l.attn_norm, toks);
-            else         norm(DF_RESID | DF_OUT_YQ, FCV, HH, X, Y, l.attn_norm);
-            mv(l.conv_proj, 512, H, Y, DYN, MV_ROWS);
-            conv(Y, DYN, YC, l.conv_base, 0, DF_OUT_YQ | 8);
-            mv(l.q, H, H, YC, Q, MV_ROWS);
-            mv(l.k, NKV * HDD, H, YC, K, MV_ROWS);
-            mv(l.v, NKV * HDD, H, YC, V, MV_ROWS);
-            qk(il, (uint32_t) pos0, false);
-            attn(il, (uint32_t) pos0 + 8);
-            mv(l.o, H, H, ATT, O, MV_ROWS);
-            conv(O, DYN, OC, l.conv_base, 1, 0);
-            norm(DF_RESID | DF_OUT_YQ, OC, X, HH, Y2, l.ffn_norm);
-            mv(l.fconv_proj, 512, H, Y2, DYN2, MV_ROWS);
-            conv(Y2, DYN2, Y2C, l.fconv_base, 0, DF_OUT_YQ | 8);
-            mv(l.gate, ffd, H, Y2C, ACT, MV_SWIGLU, l.up);
-            mv(l.down, H, ffd, ACT, F, MV_ROWS);
-            conv(F, DYN2, FCV, l.fconv_base, 1, 0);
+            if (il == 0) norm(DF_EMBED | DF_OUT_YQ, 0, 0, X, Y, l.attn_norm, toks, cur_nb);
+            else         norm(DF_RESID | DF_OUT_YQ, FCV, HH, X, Y, l.attn_norm, nullptr, cur_nb);
+            mv(l.conv_proj, 512, H, Y, DYN, MV_ROWS, 0, grp);
+            conv(Y, DYN, YC, l.conv_base, 0, DF_OUT_YQ | 8, cur_nb);
+            mv(l.q, H, H, YC, Q, MV_ROWS, 0, grp);
+            mv(l.k, kv_w, H, YC, K, MV_ROWS, 0, grp);
+            mv(l.v, kv_w, H, YC, V, MV_ROWS, 0, grp);
+            qk(il, (uint32_t) pos0, false, cur_nb);
+            attn(il, (uint32_t) (pos0 + cur_nb), cur_nb);
+            mv(l.o, H, H, ATT, O, MV_ROWS, 0, grp);
+            conv(O, DYN, OC, l.conv_base, 1, 0, cur_nb);
+            norm(DF_RESID | DF_OUT_YQ, OC, X, HH, Y2, l.ffn_norm, nullptr, cur_nb);
+            mv(l.fconv_proj, 512, H, Y2, DYN2, MV_ROWS, 0, grp);
+            conv(Y2, DYN2, Y2C, l.fconv_base, 0, DF_OUT_YQ | 8, cur_nb);
+            mv(l.gate, (uint32_t) ffd, H, Y2C, ACT, MV_SWIGLU, l.up, grp);
+            mv(l.down, H, (uint32_t) ffd, ACT, F, MV_ROWS, 0, grp);
+            conv(F, DYN2, FCV, l.fconv_base, 1, 0, cur_nb);
         }
-        norm(DF_RESID | DF_OUT_YQ, FCV, HH, X, Y, out_norm);
-        mv(head, nvd, H, Y, LOGITS, MV_ROWS);
-        mv(sel_hidden, RANK, H, Y, GATE, MV_ROWS);
+        norm(DF_RESID | DF_OUT_YQ, FCV, HH, X, Y, out_norm, nullptr, cur_nb);
+        head_proj(cur_nb);
+        mv(sel_hidden, RANK, H, Y, GATE, MV_ROWS, 0, grp);
+        topk16(cur_nb);
         run(cb);
         const double tw = now();
         struct WalkTimer { double t0; double * acc; ~WalkTimer() { *acc += now() - t0; } } wt_{ tw, &t_walk };
-        // selector walk (llama.cpp common_speculative_impl_draft_dflash, greedy): position i picks, among its top-16
-        // draft-vocab candidates, the one maximising successor[cand] . (predecessor[prev] * gate_i) + logit
+        // selector walk over GPU-extracted top-16 candidates per position
         const float * A = (const float *) abuf.contents;
+        const uint32_t * TI = (const uint32_t *) (A + TOP_IDX);
+        const float * TV = A + TOP_VAL;
         float pe[RANK], se[RANK], cond[RANK];
         int prev = last;
-        for (int i = 1; i <= n_max; ++i) {
-            const float * lg = A + LOGITS + (size_t) i * nvd;
-            int idx[TOPK];
-            float val[TOPK];
-            int n = 0;
-            float thr = -INFINITY;
-            for (int v = 0; v < nvd; ++v) {  // top-16, kept sorted descending
-                const float x = lg[v];
-                if (n == TOPK && x <= thr) continue;
-                int j = n < TOPK ? n++ : TOPK - 1;
-                while (j > 0 && val[j - 1] < x) { val[j] = val[j - 1]; idx[j] = idx[j - 1]; --j; }
-                val[j] = x;
-                idx[j] = v;
-                thr = val[n - 1];
-            }
+        for (int i = 1; i <= cur_max; ++i) {
+            const uint32_t * idx = TI + (size_t) i * TOPK;
+            const float * val = TV + (size_t) i * TOPK;
             q8_row(sel_prev, prev, pe);
             const float * gt = A + GATE + (size_t) i * RANK;
             for (int r = 0; r < RANK; ++r) cond[r] = pe[r] * gt[r];
@@ -1769,7 +1851,8 @@ struct Engine {
         int lookup_cooldown = 0;
         std::vector<int> draft, rows(16);
         std::vector<float> feat;
-        while (!llama_vocab_is_eog(vocab, last) && (int) out.size() < max_new && pos + 9 <= CTX) {
+        const int need = std::max(9, (ND ? ND->nb_d : D ? D->n_max + 1 : 8) + 1);
+        while (!llama_vocab_is_eog(vocab, last) && (int) out.size() < max_new && pos + need <= CTX) {
             bool from_lookup = false;
             draft.clear();
             if (use_lookup && lookup_cooldown == 0) {
@@ -1805,9 +1888,23 @@ struct Engine {
             }
             double t0 = now();
             if (!from_lookup) {
-                if (ND) ND->draft(last, pos, draft);
+                int req_nb = ND ? ND->nb_d : 8;
+                // On short utterances or the tail of a dictation where fewer than ~16 tokens remain,
+                // drafting 8 rows (1.6 ms + 6.1 ms verify-8) beats 16 rows (2.8 ms + 10.0 ms verify-16) on M4.
+                if (ND && ND->nb_d == 16 && u_end > u_start) {
+                    const int est_rem = (u_end - u_start) - (int) out.size();
+                    if (est_rem <= 24) req_nb = 8;
+                }
+                if (ND) ND->draft(last, pos, draft, req_nb);
                 else    D->draft(last, pos, draft);
                 t_draft += now() - t0;
+                // Lossless truncation: tokens past EOG or max_new can never be accepted, and keeping
+                // the final draft <= 7 tokens lets verify run NB=8 (6 ms) instead of NB=16 (10 ms).
+                const int remain = max_new - (int) out.size();
+                if ((int) draft.size() > remain) draft.resize(remain);
+                for (size_t i = 0; i < draft.size(); ++i) {
+                    if (llama_vocab_is_eog(vocab, draft[i])) { draft.resize(i + 1); break; }
+                }
             }
             t0 = now();
             const int k = 1 + (int) draft.size();
@@ -1860,7 +1957,7 @@ struct Engine {
             pos += na + 1;
         }
         if ((int) out.size() > max_new) out.resize(max_new);
-        if (!out.empty() && !llama_vocab_is_eog(vocab, out.back()) && (int) out.size() < max_new && pos + 9 > CTX) {
+        if (!out.empty() && !llama_vocab_is_eog(vocab, out.back()) && (int) out.size() < max_new && pos + need > CTX) {
             // the context cap is reached: continue on the llama.cpp path from the full sequence
             std::vector<int> seq = prompt;
             seq.insert(seq.end(), out.begin(), out.end());
@@ -2037,7 +2134,7 @@ int main(int argc, char ** argv) {
                 }
             }
             printf("decode: wall %.3f ms (min %.3f), GPU %.3f ms\n", wall / N * 1e3, best * 1e3, gpu / std::max(1, n_gpu));
-            for (int k : { 8 }) {
+            for (int k : { 8, 16 }) {
                 double bw = 1e9, sw = 0, bg = 1e9;
                 for (int rep = 0; rep < 12; ++rep) {
                     const double a = now();
@@ -2048,7 +2145,8 @@ int main(int argc, char ** argv) {
                 }
                 printf("verify-%d: wall min %.3f ms mean %.3f ms, GPU min %.3f ms\n", k, bw, sw / 10, bg);
             }
-            if (E.ND) {  // one speculative step at 250 tokens of context: draft, verify-8, inject the committed rows
+            if (E.ND) {  // one speculative step at 250 tokens of context: draft, verify-NB, inject the committed rows
+                const int nb = E.ND->nb_d;
                 std::vector<int> dr;
                 double sd = 0, sv = 0, si = 0;
                 const int R = 20;
@@ -2059,16 +2157,16 @@ int main(int argc, char ** argv) {
                     std::vector<int> rows = { toks[250] };
                     rows.insert(rows.end(), dr.begin(), dr.end());
                     a = now();
-                    E.T.step(rows.data(), 8, 8, 250);
-                    for (int b = 0; b < 8; ++b) (void) E.T.pick(8, b);
+                    E.T.step(rows.data(), nb, nb, 250);
+                    for (int b = 0; b < nb; ++b) (void) E.T.pick(nb, b);
                     const double d2 = now() - a;
                     a = now();
-                    E.ND->inject_target(250);
+                    E.ND->inject_target(250, nb);
                     const double d3 = now() - a;
                     if (rep >= 2) { sd += d1; sv += d2; si += d3; }
                 }
-                printf("spec step (native drafter): draft %.3f ms, verify-8 %.3f ms, inject %.3f ms, total %.3f ms\n",
-                       sd / R * 1e3, sv / R * 1e3, si / R * 1e3, (sd + sv + si) / R * 1e3);
+                printf("spec step (native drafter, B=%d V=%d wt=%u): draft %.3f ms, verify-%d %.3f ms, inject %.3f ms, total %.3f ms\n",
+                       nb, E.ND->nvd, E.ND->wtype_d, sd / R * 1e3, nb, sv / R * 1e3, si / R * 1e3, (sd + sv + si) / R * 1e3);
                 for (int n : { 123, 175, 350 }) {
                     std::vector<float> feat((size_t) n * NativeDrafter::NFEAT * H, 0.01f);
                     double best = 1e9;

@@ -200,6 +200,9 @@ WRITING_MODE_BY_CATEGORY = {
 # "binary" is optional: a downloaded refiner has none and runs on the engine
 # bundled with the app (`--engine-binary`, shaders in `--engine-shaders`).
 REFINER_ENGINE_FILE = "phonon_engine.json"
+DFLASH2_DRAFTER_MODEL = "LiquidAI/LFM3-1.7B-DFlash2-GGUF"
+DFLASH2_DRAFTER_FILE = "LFM3-1.7B-DFlash2-Q4_0.gguf"
+DFLASH2_VOCAB_FILE = "dflash2_vocab_48k.bin"
 # The engine must turn this into real text before it serves anything;
 # otherwise the MLX weights in the same directory take over. The rule matches
 # the engine's own prime check (`llm_prime_passed`): no collapse, no runaway,
@@ -929,6 +932,7 @@ def engine_command(
     config: dict,
     engine_binary: str | None = None,
     engine_shaders: str | None = None,
+    draft_override: str | None = None,
 ) -> tuple[list[str], dict | None] | None:
     """The `pe serve` command and environment for this refiner, or None when no
     engine binary exists. A local directory that names its own binary keeps it
@@ -946,13 +950,85 @@ def engine_command(
     if not os.path.isfile(binary):
         return None
     command = [binary, os.path.join(model_dir, config["target"]), "serve"]
-    if config.get("draft"):
+    if draft_override and not config.get("binary"):
+        command += ["--draft", "dflash2n", draft_override]
+    elif config.get("draft"):
         command += [
             "--draft",
             config.get("draft_kind", "dflash2n"),
             os.path.join(model_dir, config["draft"]),
         ]
     return command, env
+
+
+def resolve_pinned_drafter(engine_shaders: str | None) -> str | None:
+    """Resolve and sha256-verify the pinned LiquidAI LFM3-1.7B-DFlash2 Q4_0 drafter
+    when running the bundled Phonon 1.8 engine (carrying dflash2_vocab_48k.bin).
+    Returns None on opt-out (PHONON_LEGACY_DRAFTER=1) or any resolution failure so
+    the caller falls back cleanly to the model directory's bundled drafter."""
+    if os.environ.get("PHONON_LEGACY_DRAFTER") == "1":
+        return None
+    if not engine_shaders or not os.path.isfile(
+        os.path.join(engine_shaders, DFLASH2_VOCAB_FILE)
+    ):
+        return None
+    try:
+        if __package__:
+            from .model_pins import load_pins, verified_snapshot
+        else:
+            from model_pins import load_pins, verified_snapshot
+
+        entry = load_pins().get(DFLASH2_DRAFTER_MODEL)
+        if not entry:
+            return None
+        revision = entry["revision"]
+        only = [DFLASH2_DRAFTER_FILE]
+
+        def cached_or_download() -> str:
+            cached = _cached_hf_snapshot(DFLASH2_DRAFTER_MODEL, revision, only)
+            if cached is not None:
+                return cached
+            from huggingface_hub import snapshot_download
+
+            try:
+                cached = snapshot_download(
+                    DFLASH2_DRAFTER_MODEL,
+                    revision=revision,
+                    local_files_only=True,
+                    allow_patterns=only,
+                )
+                if snapshot_is_complete(cached, only=only):
+                    return cached
+            except Exception:  # noqa: BLE001, S110 - not cached yet
+                pass
+            return download_with_progress(
+                DFLASH2_DRAFTER_MODEL, revision, allow_patterns=only
+            )
+
+        snap = verified_snapshot(
+            DFLASH2_DRAFTER_MODEL,
+            revision,
+            cached_or_download,
+            label="speculative drafter",
+            refetch=lambda: download_with_progress(
+                DFLASH2_DRAFTER_MODEL, revision, allow_patterns=only
+            ),
+            only=only,
+        )
+        path = os.path.join(snap, DFLASH2_DRAFTER_FILE)
+        if os.path.isfile(path):
+            print(
+                f"drafter: {DFLASH2_DRAFTER_MODEL}@{revision[:7]}/{DFLASH2_DRAFTER_FILE}",
+                file=sys.stderr,
+            )
+            return path
+        return None
+    except Exception as error:  # noqa: BLE001 - fall back to model_dir drafter
+        print(
+            f"pinned DFlash2 drafter unavailable, using model-dir drafter: {error}",
+            file=sys.stderr,
+        )
+        return None
 
 
 def engine_probe_passed(output: str) -> bool:
@@ -1927,9 +2003,21 @@ def main() -> None:
     context_lines = read_context_lines(local_dir) if refiner else frozenset()
     english_lexicon = load_english_words() if refiner else None
     engine_config = read_engine_config(local_dir) if refiner else None
+    draft_override = None
+    if (
+        engine_config is not None
+        and not engine_config.get("binary")
+        and args.engine_binary
+        and engine_config.get("draft_kind", "dflash2n") == "dflash2n"
+    ):
+        draft_override = resolve_pinned_drafter(args.engine_shaders)
     engine_spec = (
         engine_command(
-            local_dir, engine_config, args.engine_binary, args.engine_shaders
+            local_dir,
+            engine_config,
+            args.engine_binary,
+            args.engine_shaders,
+            draft_override=draft_override,
         )
         if engine_config is not None
         else None
