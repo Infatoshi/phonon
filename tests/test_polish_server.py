@@ -1034,6 +1034,7 @@ def test_engine_command_supports_pinned_dflash2_override(tmp_path):
 def test_pinned_liquid_dflash2_and_48k_vocab_shortlist():
     import struct
     from pathlib import Path
+
     from sidecar.model_pins import load_pins
     from sidecar.polish_server import DFLASH2_DRAFTER_FILE, DFLASH2_DRAFTER_MODEL
 
@@ -1055,6 +1056,7 @@ def test_pinned_liquid_dflash2_and_48k_vocab_shortlist():
 
 def test_resolve_pinned_drafter_verifies_cached_snapshot(tmp_path, monkeypatch):
     import hashlib
+
     from sidecar import model_pins, polish_server
 
     shaders = tmp_path / "engine"
