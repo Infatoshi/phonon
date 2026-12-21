@@ -1,5 +1,5 @@
 // macOS 14+ Core ML Neural Engine encoder runtime for pa.mm.
-// Compiles static-bucket Parakeet FastConformer + joint.enc graphs on-device from pa's loaded weights
+// Compiles static-bucket 4D channels-first Parakeet FastConformer + joint.enc graphs on-device
 // with MLComputeUnitsCPUAndNeuralEngine, persistent .mlmodelc caching, and idle-trim / prewarm hooks.
 #pragma once
 
@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,7 +33,9 @@ class AneEncoder {
 public:
     bool enabled() const { return enabled_; }
     bool verbose() const { return verbose_; }
-    bool use_int8() const { return use_int8_; }
+    WeightMode weight_mode() const { return weight_mode_; }
+    const std::string & mode_label() const { return mode_label_; }
+    bool use_int8() const { return weight_mode_ == WeightMode::Int8; }
     uint32_t last_bucket() const { return last_bucket_; }
 
     bool init(const std::string & wpath, void * wptr, size_t wsize, bool wptr_file_backed,
@@ -44,14 +47,27 @@ public:
             enabled_ = false;
             return false;
         }
-        use_int8_ = !parse_bool_env(getenv("PA_ANE_FP16"), false);
+        const NSOperatingSystemVersion osv = NSProcessInfo.processInfo.operatingSystemVersion;
+        macos_major_ = (int) osv.majorVersion;
+        os_ver_ = macos_version_string(osv);
+        const unsigned long long phys_mem = NSProcessInfo.processInfo.physicalMemory;
+        // Default to FP16 on >= 24 GB Macs (fastest compile and lowest latency) and INT8 on <= 16 GB Macs.
+        const bool low_mem = phys_mem < (24ULL << 30);
+        weight_mode_ = parse_weight_mode(getenv("PA_ANE_WEIGHTS"), getenv("PA_ANE_FP16"), low_mem);
+        lut_group_ = parse_lut_group(getenv("PA_ANE_LUT_GROUP"));
+        const bool is_lut = (weight_mode_ == WeightMode::Lut6 || weight_mode_ == WeightMode::Lut4);
+        use_ios18_ = is_lut && macos_major_ >= 15 && lut_group_ > 0;
+        include_encoder_out_ = !serve_mode;
+        mode_label_ = weight_mode_name(weight_mode_);
+        if (use_ios18_) mode_label_ += "g" + std::to_string(lut_group_);
+
         const bool sync_init = !serve_mode || parse_bool_env(getenv("PA_ANE_SYNC"), false);
 
         std::vector<uint32_t> bts = parse_ane_buckets(getenv("PA_ANE_BUCKETS"), serve_mode ? max_frames : 1024u);
         if (!serve_mode) {
             // CLI single-shot: compile/load only the single bucket covering this clip.
             uint32_t chosen = 0;
-            if (explicit_bucket > 0 && (uint32_t) explicit_bucket >= max_frames &&
+            if (explicit_bucket > 0 && (uint32_t) explicit_bucket >= std::max<uint32_t>(max_frames, 32u) &&
                 (uint32_t) explicit_bucket <= 1024u) {
                 chosen = (uint32_t) explicit_bucket;
             } else {
@@ -59,7 +75,7 @@ public:
                 if (idx >= 0) chosen = bts[(size_t) idx];
             }
             bts.clear();
-            if (chosen >= 16u) bts.push_back(chosen);
+            if (chosen >= 32u) bts.push_back(chosen);
         }
         if (bts.empty()) {
             enabled_ = false;
@@ -72,8 +88,6 @@ public:
         wptr_file_backed_ = wptr_file_backed;
         woff_ = woff;
         weight_fp_ = compute_weight_fp(wptr, wsize);
-        os_ver_ = macos_version_string();
-        const unsigned long long phys_mem = NSProcessInfo.processInfo.physicalMemory;
         max_resident_ = phys_mem <= (10ULL << 30) ? 1u : 2u;
         if (const char * mr = getenv("PA_ANE_MAX_RESIDENT")) {
             const int v = atoi(mr);
@@ -85,7 +99,8 @@ public:
         for (uint32_t tb : bts) {
             Bucket b;
             b.Tb = tb;
-            b.cache_path = cache_model_name(wpath_, use_int8_, tb, weight_fp_, os_ver_);
+            b.cache_path = cache_model_name(wpath_, weight_mode_, lut_group_, use_ios18_, include_encoder_out_,
+                                            tb, weight_fp_, os_ver_);
             b.compiled = is_valid_mlmodelc(b.cache_path);
             if (!b.compiled) {
                 const std::string fb = fallback_cache_path(tb);
@@ -189,16 +204,16 @@ public:
                 return false;
             }
             MLMultiArray * arrE = [out featureValueForName:@"joint_enc"].multiArrayValue;
-            if (!arrE || !read_output_2d(arrE, Tv, cfg_.HDd, out_E)) {
+            if (!arrE || !read_output_4d(arrE, Tv, cfg_.HDd, out_E)) {
                 if (!nan_err_logged_) {
                     nan_err_logged_ = true;
                     fprintf(stderr, "pa ane: non-finite or invalid joint_enc output; falling back to Metal\n");
                 }
                 return false;
             }
-            if (out_X) {
+            if (out_X && include_encoder_out_) {
                 MLMultiArray * arrX = [out featureValueForName:@"encoder_out"].multiArrayValue;
-                if (!arrX || !read_output_2d(arrX, Tv, cfg_.D, out_X)) {
+                if (!arrX || !read_output_4d(arrX, Tv, cfg_.D, out_X)) {
                     if (!nan_err_logged_) {
                         nan_err_logged_ = true;
                         fprintf(stderr, "pa ane: non-finite or invalid encoder_out output; falling back to Metal\n");
@@ -206,7 +221,8 @@ public:
                     return false;
                 }
             }
-            pack_ms = (t_pred0 - t_start) * 1e3;
+            const double t_end = steady_now();
+            pack_ms = ((t_pred0 - t_start) + (t_end - t_pred1)) * 1e3;
             enc_ms = (t_pred1 - t_pred0) * 1e3;
             last_bucket_ = b.Tb;
             return true;
@@ -219,6 +235,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         trimmed_ = true;
         for (Bucket & b : buckets_) unload_bucket_locked(b);
+        release_logmel_scratch();
     }
 
     // Key-down prewarm (opcode 0xFFFFFFFC): reload the smallest cached bucket and run a wake ping asynchronously
@@ -308,6 +325,7 @@ private:
         bool compiled = false;
         bool failed = false;
         uint64_t last_used = 0;
+        uint32_t last_Tm = UINT32_MAX;
         MLModel * model = nil;
         MLMultiArray * arr_mel = nil;
         MLMultiArray * arr_mask1 = nil;
@@ -345,8 +363,7 @@ private:
         return h;
     }
 
-    static std::string macos_version_string() {
-        const NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    static std::string macos_version_string(const NSOperatingSystemVersion & v) {
         char buf[64];
         snprintf(buf, sizeof(buf), "%ld.%ld.%ld", (long) v.majorVersion, (long) v.minorVersion, (long) v.patchVersion);
         return std::string(buf);
@@ -363,7 +380,8 @@ private:
         const size_t slash = wpath_.find_last_of('/');
         const std::string base = (slash == std::string::npos) ? wpath_ : wpath_.substr(slash + 1);
         const std::string dir = std::string(tmp.UTF8String);
-        return cache_model_name(dir + "/" + base, use_int8_, Tb, weight_fp_, os_ver_);
+        return cache_model_name(dir + "/" + base, weight_mode_, lut_group_, use_ios18_, include_encoder_out_,
+                                Tb, weight_fp_, os_ver_);
     }
 
     int pick_bucket_locked(uint32_t Tv) const {
@@ -383,6 +401,7 @@ private:
         b.arr_out_X = nil;
         b.feat_in = nil;
         b.pred_opts = nil;
+        b.last_Tm = UINT32_MAX;
     }
 
     void install_loaded_locked(size_t idx, LoadedBucket & ld) {
@@ -415,6 +434,7 @@ private:
         b.arr_out_X = ld.arr_out_X;
         b.feat_in = ld.feat_in;
         b.pred_opts = ld.pred_opts;
+        b.last_Tm = UINT32_MAX;
         b.last_used = ++use_clock_;
     }
 
@@ -452,14 +472,18 @@ private:
                 return false;
             }
             const uint32_t Tmb = 8 * Tb, T1 = 4 * Tb, T2 = 2 * Tb;
-            MLMultiArray * arr_mel = make_surface_f16(@[ @1, @1, @(Tmb), @(cfg_.F0) ], cfg_.F0, Tmb);
-            MLMultiArray * arr_m1 = make_array_f16(@[ @1, @1, @(T1), @1 ]);
-            MLMultiArray * arr_m2 = make_array_f16(@[ @1, @1, @(T2), @1 ]);
-            MLMultiArray * arr_me = make_array_f16(@[ @1, @(Tb), @1 ]);
+            // Channels-first 4D shapes with time on W (>= 32 FP16 = 64B ANE DMA row alignment).
+            MLMultiArray * arr_mel = make_surface_f16(@[ @1, @1, @(cfg_.F0), @(Tmb) ], Tmb, cfg_.F0);
+            MLMultiArray * arr_m1 = make_array_f16(@[ @1, @1, @1, @(T1) ]);
+            MLMultiArray * arr_m2 = make_array_f16(@[ @1, @1, @1, @(T2) ]);
+            MLMultiArray * arr_me = make_array_f16(@[ @1, @1, @1, @(Tb) ]);
             MLMultiArray * arr_ab = make_array_f16(@[ @1, @1, @1, @(Tb) ]);
-            MLMultiArray * arr_E = make_surface_f16(@[ @1, @(Tb), @(cfg_.HDd) ], cfg_.HDd, Tb);
-            MLMultiArray * arr_X = make_surface_f16(@[ @1, @(Tb), @(cfg_.D) ], cfg_.D, Tb);
-            if (!arr_mel || !arr_m1 || !arr_m2 || !arr_me || !arr_ab || !arr_E || !arr_X) return false;
+            MLMultiArray * arr_E = make_surface_f16(@[ @1, @(cfg_.HDd), @1, @(Tb) ], Tb, cfg_.HDd);
+            MLMultiArray * arr_X = include_encoder_out_
+                ? make_surface_f16(@[ @1, @(cfg_.D), @1, @(Tb) ], Tb, cfg_.D)
+                : nil;
+            if (!arr_mel || !arr_m1 || !arr_m2 || !arr_me || !arr_ab || !arr_E || (include_encoder_out_ && !arr_X))
+                return false;
             NSDictionary * dict = @{
                 @"mel" : [MLFeatureValue featureValueWithMultiArray:arr_mel],
                 @"mask1" : [MLFeatureValue featureValueWithMultiArray:arr_m1],
@@ -470,7 +494,9 @@ private:
             MLDictionaryFeatureProvider * feat_in = [[MLDictionaryFeatureProvider alloc] initWithDictionary:dict error:&err];
             if (!feat_in) return false;
             MLPredictionOptions * opts = [MLPredictionOptions new];
-            opts.outputBackings = @{ @"joint_enc" : arr_E, @"encoder_out" : arr_X };
+            opts.outputBackings = include_encoder_out_
+                ? @{ @"joint_enc" : arr_E, @"encoder_out" : arr_X }
+                : @{ @"joint_enc" : arr_E };
 
             out.model = mdl;
             out.arr_mel = arr_mel;
@@ -483,7 +509,7 @@ private:
             out.feat_in = feat_in;
             out.pred_opts = opts;
             if (verbose_)
-                fprintf(stderr, "pa ane: loaded bucket %u (%s) in %.0f ms\n", Tb, use_int8_ ? "int8" : "fp16",
+                fprintf(stderr, "pa ane: loaded bucket %u (%s) in %.0f ms\n", Tb, mode_label_.c_str(),
                         (steady_now() - t0) * 1e3);
             return true;
         }
@@ -492,25 +518,26 @@ private:
     bool write_inputs(Bucket & b, const float * mel_f32, uint32_t Tm, uint32_t Tmb, uint32_t Tb) const {
         const uint32_t f0 = cfg_.F0;
         [b.arr_mel getMutableBytesWithHandler:^(void * ptr, NSInteger /*sz*/, NSArray<NSNumber *> * strides) {
-            const size_t rstride = (size_t) strides[2].unsignedLongLongValue;
-            const size_t cstride = (size_t) strides[3].unsignedLongLongValue;
-            pack_mel_f16(mel_f32, Tm, Tmb, f0, (uint16_t *) ptr, rstride, cstride);
+            const size_t fstride = (size_t) strides[2].unsignedLongLongValue;
+            const size_t tstride = (size_t) strides[3].unsignedLongLongValue;
+            pack_mel_f16_cf(mel_f32, Tm, Tmb, f0, (uint16_t *) ptr, fstride, tstride);
         }];
+        if (b.last_Tm == Tm) return true;
         const uint32_t V1 = sub_len(Tm), V2 = sub_len(V1), Tv = sub_len(V2);
         const uint32_t T1 = 4 * Tb, T2 = 2 * Tb;
         const uint16_t one = f32_to_f16(1.f), zero = 0u, neg_inf = f32_to_f16(-1e4f);
         [b.arr_mask1 getMutableBytesWithHandler:^(void * ptr, NSInteger /*sz*/, NSArray<NSNumber *> * strides) {
-            const size_t st = (size_t) strides[2].unsignedLongLongValue;
+            const size_t st = (size_t) strides[3].unsignedLongLongValue;
             uint16_t * p = (uint16_t *) ptr;
             for (uint32_t t = 0; t < T1; ++t) p[(size_t) t * st] = t < V1 ? one : zero;
         }];
         [b.arr_mask2 getMutableBytesWithHandler:^(void * ptr, NSInteger /*sz*/, NSArray<NSNumber *> * strides) {
-            const size_t st = (size_t) strides[2].unsignedLongLongValue;
+            const size_t st = (size_t) strides[3].unsignedLongLongValue;
             uint16_t * p = (uint16_t *) ptr;
             for (uint32_t t = 0; t < T2; ++t) p[(size_t) t * st] = t < V2 ? one : zero;
         }];
         [b.arr_mask_enc getMutableBytesWithHandler:^(void * ptr, NSInteger /*sz*/, NSArray<NSNumber *> * strides) {
-            const size_t st = (size_t) strides[1].unsignedLongLongValue;
+            const size_t st = (size_t) strides[3].unsignedLongLongValue;
             uint16_t * p = (uint16_t *) ptr;
             for (uint32_t t = 0; t < Tb; ++t) p[(size_t) t * st] = t < Tv ? one : zero;
         }];
@@ -519,21 +546,22 @@ private:
             uint16_t * p = (uint16_t *) ptr;
             for (uint32_t t = 0; t < Tb; ++t) p[(size_t) t * st] = t < Tv ? zero : neg_inf;
         }];
+        b.last_Tm = Tm;
         return true;
     }
 
-    static bool read_output_2d(MLMultiArray * arr, uint32_t Tv, uint32_t cols, float * dst) {
+    static bool read_output_4d(MLMultiArray * arr, uint32_t Tv, uint32_t cols, float * dst) {
         NSArray<NSNumber *> * strides = arr.strides;
-        if (strides.count < 3) return false;
-        const size_t rstride = (size_t) strides[1].unsignedLongLongValue;
-        const size_t cstride = (size_t) strides[2].unsignedLongLongValue;
+        if (strides.count < 4) return false;
+        const size_t cstride = (size_t) strides[1].unsignedLongLongValue;
+        const size_t tstride = (size_t) strides[3].unsignedLongLongValue;
         const MLMultiArrayDataType dt = arr.dataType;
         __block bool ok = false;
         [arr getBytesWithHandler:^(const void * bytes, NSInteger /*sz*/) {
             if (dt == MLMultiArrayDataTypeFloat16) {
-                ok = unpack_f16_to_f32_checked((const uint16_t *) bytes, Tv, cols, rstride, cstride, dst);
+                ok = unpack_cf_f16_to_f32_checked((const uint16_t *) bytes, Tv, cols, cstride, tstride, dst);
             } else if (dt == MLMultiArrayDataTypeFloat32) {
-                ok = unpack_f32_checked((const float *) bytes, Tv, cols, rstride, cstride, dst);
+                ok = unpack_cf_f32_checked((const float *) bytes, Tv, cols, cstride, tstride, dst);
             }
         }];
         return ok;
@@ -569,7 +597,8 @@ private:
             std::string cache_dir = parent_of(dst_path);
             const std::string uniq = std::to_string((long) getpid()) + "." + std::to_string((unsigned) arc4random());
             std::string pkg_dir = cache_dir + "/.pa-ane-pkg." + uniq + ".mlpackage";
-            if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, use_int8_, cfg_, &stop_)) {
+            if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, weight_mode_,
+                                          include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_)) {
                 [fm removeItemAtPath:[NSString stringWithUTF8String:pkg_dir.c_str()] error:nil];
                 if (stop_.load(std::memory_order_relaxed)) return false;
                 // Retry in writable temporary cache if the model weights directory is read-only.
@@ -577,7 +606,8 @@ private:
                 cache_dir = parent_of(dst_path);
                 if (!mkdir_p(cache_dir)) return false;
                 pkg_dir = cache_dir + "/.pa-ane-pkg." + uniq + ".mlpackage";
-                if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, use_int8_, cfg_, &stop_)) {
+                if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, weight_mode_,
+                                              include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_)) {
                     [fm removeItemAtPath:[NSString stringWithUTF8String:pkg_dir.c_str()] error:nil];
                     return false;
                 }
@@ -596,7 +626,7 @@ private:
             [fm removeItemAtURL:pkg_url error:nil];
 
             if (!compiled_url) {
-                fprintf(stderr, "pa ane: compile bucket %u failed: %s\n", Tb,
+                fprintf(stderr, "pa ane: compile bucket %u (%s) failed: %s\n", Tb, mode_label_.c_str(),
                         compile_err ? compile_err.localizedDescription.UTF8String : "unknown");
                 return false;
             }
@@ -624,11 +654,12 @@ private:
             io_cache_path = dst_path;
             const size_t slash = dst_path.find_last_of('/');
             const std::string fname = slash == std::string::npos ? dst_path : dst_path.substr(slash + 1);
-            const std::string tag = ".ane." + std::string(use_int8_ ? "int8" : "fp16") + ".b" + std::to_string(Tb) + ".v1.";
+            const std::string tag = ".ane." + mode_label_ + ".b" + std::to_string(Tb) +
+                                    (include_encoder_out_ ? ".v2x." : ".v2.");
             const size_t pos = fname.find(tag);
             if (pos != std::string::npos) prune_stale_caches(dst_path, fname.substr(0, pos + tag.size()));
             fprintf(stderr, "pa ane: compiled bucket %u (%s) in %.1f s -> %s\n", Tb,
-                    use_int8_ ? "int8" : "fp16", steady_now() - t0, dst_path.c_str());
+                    mode_label_.c_str(), steady_now() - t0, dst_path.c_str());
             return true;
         }
     }
@@ -694,7 +725,12 @@ private:
     EncoderConfig cfg_;
     bool enabled_ = false;
     bool verbose_ = false;
-    bool use_int8_ = true;
+    WeightMode weight_mode_ = WeightMode::Fp16;
+    uint32_t lut_group_ = 64;
+    int macos_major_ = 14;
+    bool use_ios18_ = false;
+    bool include_encoder_out_ = true;
+    std::string mode_label_ = "fp16";
     bool wptr_file_backed_ = false;
     bool advised_dontneed_ = false;
     bool trimmed_ = false;

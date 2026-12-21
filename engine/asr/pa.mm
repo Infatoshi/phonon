@@ -1434,6 +1434,7 @@ int main(int argc, char ** argv) {
                     if (n == 0xFFFFFFFDu) {
                         rs.release();
                         ane.trim();
+                        pa_ane::release_logmel_scratch();
                         eTv = 0;
                         if (!abuf_volatile) {
                             [abuf setPurgeableState:force_empty_trim ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile];
@@ -1584,7 +1585,7 @@ int main(int argc, char ** argv) {
         }
         if (last_enc_ane) {
             printf("pa ane (%s): mel %u -> T %u frames (bucket %u); encoder ANE min %.3f ms",
-                   ane.use_int8() ? "int8" : "fp16", Tm, Tv, ane.last_bucket(), best_gpu);
+                   ane.mode_label().c_str(), Tm, Tv, ane.last_bucket(), best_gpu);
         } else {
             printf("pa%s%s: mel %u -> T %u frames (bucket %u), %d dispatches, GEMM weights %.1f MB/pass (weights resident %.1f MB); encoder GPU min %.3f ms",
                    qv.empty() ? "" : " ", qv.c_str(), Tm, Tv, T, n_disp, wbytes_pass / 1e6, (wsize - qsrc_bytes + qbytes) / 1e6, best_gpu);

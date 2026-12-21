@@ -1,5 +1,6 @@
 // Pure C++17 Core ML MLProgram (.mlpackage) emitter and CPU log-mel for Parakeet TDT 0.6B v2.
-// Emits static-bucket FastConformer + joint.enc graphs targeting macOS 14+ (CoreML7 / ANE).
+// Emits ANE-native 4D channels-first [1, C, 1, Tb] FastConformer + joint.enc graphs targeting
+// macOS 14+ (CoreML7) and macOS 15+ (CoreML8 grouped LUT palettization).
 #pragma once
 
 #include <algorithm>
@@ -20,6 +21,11 @@
 #define ACCELERATE_NEW_LAPACK
 #endif
 #include <Accelerate/Accelerate.h>
+#include <dispatch/dispatch.h>
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#include <arm_neon.h>
 #endif
 
 namespace pa_ane {
@@ -34,6 +40,23 @@ struct EncoderConfig {
     uint32_t n_layers = 24;
     uint32_t HDd = 640;
 };
+
+enum class WeightMode {
+    Fp16,
+    Int8,
+    Lut6,
+    Lut4,
+};
+
+inline const char * weight_mode_name(WeightMode m) {
+    switch (m) {
+        case WeightMode::Fp16: return "fp16";
+        case WeightMode::Int8: return "int8";
+        case WeightMode::Lut6: return "lut6";
+        case WeightMode::Lut4: return "lut4";
+    }
+    return "fp16";
+}
 
 inline uint32_t sub_len(uint32_t t) { return (t + 2 - 3) / 2 + 1; }
 
@@ -145,7 +168,10 @@ struct PbBuf {
 class MilBlobWriter {
 public:
     static constexpr uint32_t kBlobFloat16 = 1;
+    static constexpr uint32_t kBlobUInt8 = 3;
     static constexpr uint32_t kBlobInt8 = 4;
+    static constexpr uint32_t kBlobUInt4 = 11;
+    static constexpr uint32_t kBlobUInt6 = 13;
 
     bool open(const std::string & path) {
         fp_ = fopen(path.c_str(), "wb");
@@ -158,7 +184,7 @@ public:
         return fwrite(hdr, 1, 64, fp_) == 64;
     }
 
-    uint64_t write_blob(uint32_t blob_dtype, const void * data, size_t nbytes) {
+    uint64_t write_blob(uint32_t blob_dtype, const void * data, size_t nbytes, uint64_t padding_bits = 0) {
         if (!fp_) return 0;
         const size_t pad_before = (64 - (pos_ % 64)) % 64;
         if (pad_before) {
@@ -175,6 +201,7 @@ public:
         memcpy(meta + 4, &blob_dtype, 4);
         memcpy(meta + 8, &sz, 8);
         memcpy(meta + 16, &data_off, 8);
+        if (padding_bits) memcpy(meta + 24, &padding_bits, 8);
         if (fwrite(meta, 1, 64, fp_) != 64) return 0;
         if (nbytes && fwrite(data, 1, nbytes, fp_) != nbytes) return 0;
         pos_ += 64 + nbytes;
@@ -230,12 +257,188 @@ inline void quantize_rows_int8(const uint16_t * src_f16, size_t rows, size_t col
     }
 }
 
+// Pack unsigned nbits (4 or 6) indices LSB-first into bytes matching MILBlob PackSubByteVec.
+inline void pack_subbyte_indices(const uint8_t * idx, size_t n, uint32_t nbits, std::vector<uint8_t> & out) {
+    const size_t nbytes = (n * nbits + 7) / 8;
+    out.assign(nbytes, 0u);
+    if (nbits == 4u) {
+        const size_t pairs = n / 2;
+        for (size_t i = 0; i < pairs; ++i) {
+            out[i] = (uint8_t) ((idx[2 * i] & 0x0Fu) | ((idx[2 * i + 1] & 0x0Fu) << 4));
+        }
+        if (n & 1u) out[pairs] = (uint8_t) (idx[n - 1] & 0x0Fu);
+        return;
+    }
+    if (nbits == 6u) {
+        const size_t quads = n / 4;
+        for (size_t i = 0; i < quads; ++i) {
+            const uint32_t a = idx[4 * i] & 0x3Fu;
+            const uint32_t b = idx[4 * i + 1] & 0x3Fu;
+            const uint32_t c = idx[4 * i + 2] & 0x3Fu;
+            const uint32_t d = idx[4 * i + 3] & 0x3Fu;
+            out[3 * i + 0] = (uint8_t) (a | ((b & 0x03u) << 6));
+            out[3 * i + 1] = (uint8_t) ((b >> 2) | ((c & 0x0Fu) << 4));
+            out[3 * i + 2] = (uint8_t) ((c >> 4) | (d << 2));
+        }
+        for (size_t i = quads * 4; i < n; ++i) {
+            const size_t bit = i * 6;
+            const size_t bi = bit / 8, bo = bit % 8;
+            const uint8_t v = (uint8_t) (idx[i] & 0x3Fu);
+            out[bi] |= (uint8_t) (v << bo);
+            if (bo > 2) out[bi + 1] |= (uint8_t) (v >> (8 - bo));
+        }
+        return;
+    }
+    const uint8_t mask = (uint8_t) ((1u << nbits) - 1u);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t bit = i * nbits;
+        const size_t bi = bit / 8, bo = bit % 8;
+        const uint8_t v = (uint8_t) (idx[i] & mask);
+        out[bi] |= (uint8_t) (v << bo);
+        if (bo + nbits > 8) out[bi + 1] |= (uint8_t) (v >> (8 - bo));
+    }
+}
+
+// Fast exact 1-D weighted Lloyd-Max palettizer over the 65536-entry FP16 value histogram.
+// Fits K = 2^nbits centroids per group of `group_rows` output rows (group_rows == rows => per-tensor).
+inline void palettize_lut_f16(const uint16_t * src_f16, size_t rows, size_t cols, uint32_t nbits,
+                              size_t group_rows, std::vector<uint8_t> & out_packed,
+                              std::vector<uint16_t> & out_lut, size_t & out_ngroups) {
+    const uint32_t K = 1u << nbits;
+    size_t gr = (group_rows == 0 || group_rows >= rows) ? rows : group_rows;
+    while (gr > 1 && (rows % gr) != 0) --gr;
+    const size_t ngroups = rows / gr;
+    out_ngroups = ngroups;
+    out_lut.assign(ngroups * K, 0u);
+    std::vector<uint8_t> raw_idx(rows * cols);
+
+    auto run_groups = [&](size_t g0, size_t g1) {
+        // Reuse a 65536-entry histogram cleared sparsely via the touched list.
+        std::vector<uint32_t> hist(65536, 0u);
+        std::vector<uint8_t> lut_map(65536, 0u);
+        std::vector<uint16_t> touched;
+        touched.reserve(4096);
+
+        struct Bin {
+            float val;
+            uint32_t cnt;
+            uint16_t bits;
+        };
+        std::vector<Bin> bins;
+        std::vector<double> csum, wsum;
+        std::vector<double> cent(K);
+        std::vector<float> cent_f(K);
+
+        for (size_t g = g0; g < g1; ++g) {
+            const uint16_t * gsrc = src_f16 + g * gr * cols;
+            const size_t n = gr * cols;
+            touched.clear();
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t h = gsrc[i];
+                if (hist[h]++ == 0) touched.push_back(h);
+            }
+            bins.clear();
+            bins.reserve(touched.size());
+            for (uint16_t h : touched) {
+                bins.push_back({ f16_to_f32(h), hist[h], h });
+                hist[h] = 0;
+            }
+            std::sort(bins.begin(), bins.end(), [](const Bin & a, const Bin & b) { return a.val < b.val; });
+            const size_t U = bins.size();
+            uint16_t * glut = out_lut.data() + g * K;
+            if (U <= K) {
+                for (size_t k = 0; k < K; ++k) {
+                    const size_t bi = k < U ? k : (U - 1);
+                    glut[k] = bins[bi].bits;
+                    if (k < U) lut_map[bins[bi].bits] = (uint8_t) k;
+                }
+            } else {
+                csum.resize(U);
+                wsum.resize(U);
+                double acc_c = 0.0, acc_w = 0.0;
+                for (size_t i = 0; i < U; ++i) {
+                    acc_c += (double) bins[i].cnt;
+                    acc_w += (double) bins[i].cnt * (double) bins[i].val;
+                    csum[i] = acc_c;
+                    wsum[i] = acc_w;
+                }
+                // Quantile init spanning [0.05%, 99.95%] keeps both dense core and outlier tails covered.
+                for (uint32_t k = 0; k < K; ++k) {
+                    const double q = K > 1 ? (0.0005 + 0.999 * (double) k / (double) (K - 1)) : 0.5;
+                    const double target = q * acc_c;
+                    auto it = std::lower_bound(csum.begin(), csum.end(), target);
+                    const size_t idx = (it == csum.end()) ? (U - 1) : (size_t) (it - csum.begin());
+                    cent[k] = (double) bins[idx].val;
+                }
+                for (int iter = 0; iter < 16; ++iter) {
+                    size_t prev = 0;
+                    bool changed = false;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        size_t end = U;
+                        if (k + 1 < K) {
+                            const float mid = (float) (0.5 * (cent[k] + cent[k + 1]));
+                            auto it = std::lower_bound(bins.begin() + (ptrdiff_t) prev, bins.end(), mid,
+                                                       [](const Bin & b, float m) { return b.val < m; });
+                            end = (size_t) (it - bins.begin());
+                        }
+                        if (end > prev) {
+                            const double tc = csum[end - 1] - (prev > 0 ? csum[prev - 1] : 0.0);
+                            const double tw = wsum[end - 1] - (prev > 0 ? wsum[prev - 1] : 0.0);
+                            if (tc > 0.0) {
+                                const double nc = tw / tc;
+                                if (fabs(nc - cent[k]) > 1e-6) changed = true;
+                                cent[k] = nc;
+                            }
+                        }
+                        prev = end;
+                    }
+                    if (!changed) break;
+                }
+                for (uint32_t k = 0; k < K; ++k) glut[k] = f32_to_f16((float) cent[k]);
+                std::sort(glut, glut + K, [](uint16_t a, uint16_t b) { return f16_to_f32(a) < f16_to_f32(b); });
+                for (uint32_t k = 0; k < K; ++k) cent_f[k] = f16_to_f32(glut[k]);
+                uint32_t cur = 0;
+                for (size_t i = 0; i < U; ++i) {
+                    const float v = bins[i].val;
+                    while (cur + 1 < K && fabsf(cent_f[cur + 1] - v) < fabsf(cent_f[cur] - v)) ++cur;
+                    lut_map[bins[i].bits] = (uint8_t) cur;
+                }
+            }
+            uint8_t * gdst = raw_idx.data() + g * gr * cols;
+            for (size_t i = 0; i < n; ++i) gdst[i] = lut_map[gsrc[i]];
+        }
+    };
+#ifdef __APPLE__
+    if (ngroups >= 4 && rows * cols >= 65536) {
+        const size_t nworkers = std::min<size_t>(8, ngroups);
+        const size_t gchunk = (ngroups + nworkers - 1) / nworkers;
+        struct GroupCtx { decltype(run_groups) * fn; size_t gchunk; size_t ngroups; };
+        GroupCtx ctx{ &run_groups, gchunk, ngroups };
+        dispatch_apply_f(nworkers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), &ctx, [](void * p, size_t wi) {
+            const auto * c = (const GroupCtx *) p;
+            const size_t g0 = wi * c->gchunk;
+            const size_t g1 = std::min(c->ngroups, g0 + c->gchunk);
+            if (g0 < g1) (*c->fn)(g0, g1);
+        });
+    } else {
+        run_groups(0, ngroups);
+    }
+#else
+    run_groups(0, ngroups);
+#endif
+    pack_subbyte_indices(raw_idx.data(), raw_idx.size(), nbits, out_packed);
+}
+
 namespace mil_dt {
 constexpr int32_t BOOL = 1;
 constexpr int32_t STRING = 2;
 constexpr int32_t FLOAT16 = 10;
 constexpr int32_t INT8 = 21;
 constexpr int32_t INT32 = 23;
+constexpr int32_t UINT8 = 31;
+constexpr int32_t UINT32 = 33;
+constexpr int32_t UINT4 = 35;
+constexpr int32_t UINT6 = 38;
 constexpr int32_t ARRAY_FLOAT16 = 65552;
 }
 
@@ -293,6 +496,17 @@ public:
         tv.f_msg(2, ri);
         iv.f_msg(1, tv);
         v.f_msg(2, value_type(mil_dt::INT32, { (int64_t) xs.size() }));
+        v.f_msg(3, iv);
+        return v;
+    }
+
+    // MILProto stores UINT32 immediate tensors in TensorValue.bytes (little-endian raw bytes).
+    static PbBuf val_u32_vec(const std::vector<uint32_t> & xs) {
+        PbBuf rb, tv, iv, v;
+        rb.f_bytes(1, xs.data(), xs.size() * sizeof(uint32_t));
+        tv.f_msg(7, rb);
+        iv.f_msg(1, tv);
+        v.f_msg(2, value_type(mil_dt::UINT32, { (int64_t) xs.size() }));
         v.f_msg(3, iv);
         return v;
     }
@@ -363,13 +577,25 @@ public:
         op.f_msg(2, e);
     }
 
+    // CoreML8 constexpr ops bind constant Value parameters via Argument.Binding.value (field 2).
+    static void add_in_val(PbBuf & op, const std::string & k, const PbBuf & val) {
+        PbBuf bind, arg, e;
+        bind.f_msg(2, val);
+        arg.f_msg(1, bind);
+        e.f_str(1, k);
+        e.f_msg(2, arg);
+        op.f_msg(2, e);
+    }
+
     void emit_op(const std::string & type, const std::vector<std::pair<std::string, std::string>> & ins,
                  const std::vector<std::tuple<std::string, int32_t, std::vector<int64_t>>> & outs,
                  const std::string & op_name,
-                 const std::vector<std::pair<std::string, PbBuf>> & extra_attrs = {}) {
+                 const std::vector<std::pair<std::string, PbBuf>> & extra_attrs = {},
+                 const std::vector<std::pair<std::string, PbBuf>> & val_ins = {}) {
         PbBuf op;
         op.f_str(1, type);
         for (const auto & kv : ins) add_in(op, kv.first, kv.second);
+        for (const auto & kv : val_ins) add_in_val(op, kv.first, kv.second);
         for (const auto & o : outs) op.f_msg(3, named_type(std::get<0>(o), std::get<1>(o), std::get<2>(o)));
         add_attr(op, "name", val_str(op_name));
         for (const auto & kv : extra_attrs) add_attr(op, kv.first, kv.second);
@@ -433,51 +659,78 @@ public:
         return nm;
     }
 
-    std::string c_zero_f16(int64_t len) {
-        auto it = zero_bias_cache_.find(len);
-        if (it != zero_bias_cache_.end()) return it->second;
-        std::vector<uint16_t> z((size_t) len, 0u);
-        return zero_bias_cache_[len] = c_blob_f16(z.data(), { len });
-    }
-
-    std::string c_weight_2d(const uint16_t * data, int64_t rows, int64_t cols, bool use_int8) {
-        if (!use_int8) return c_blob_f16(data, { rows, cols });
-        std::vector<int8_t> q;
-        std::vector<uint16_t> sc;
-        quantize_rows_int8(data, (size_t) rows, (size_t) cols, q, sc);
-        const uint64_t qoff = blobs_.write_blob(MilBlobWriter::kBlobInt8, q.data(), q.size());
-        const uint64_t soff = blobs_.write_blob(MilBlobWriter::kBlobFloat16, sc.data(), sc.size() * 2);
-        if (!qoff || !soff) ok_ = false;
-        const std::string nm = next_name("wq");
-        emit_op("constexpr_affine_dequantize", {}, { { nm, mil_dt::FLOAT16, { rows, cols } } }, nm,
-                { { "axis", val_i32_scalar(0) },
-                  { "quantized_data", val_blob(mil_dt::INT8, { rows, cols }, qoff) },
-                  { "scale", val_blob(mil_dt::FLOAT16, { rows }, soff) },
-                  { "zero_point", val_i8_scalar(0) } });
+    // Emit a 4D [rows, cols, 1, 1] 1x1 conv weight in FP16, INT8 affine, or 4/6-bit LUT palettized form.
+    std::string c_weight_1x1(const uint16_t * data, int64_t rows, int64_t cols, WeightMode mode,
+                             uint32_t lut_group, bool use_ios18) {
+        const std::vector<int64_t> wshape = { rows, cols, 1, 1 };
+        if (mode == WeightMode::Fp16) return c_blob_f16(data, wshape);
+        if (mode == WeightMode::Int8) {
+            std::vector<int8_t> q;
+            std::vector<uint16_t> sc;
+            quantize_rows_int8(data, (size_t) rows, (size_t) cols, q, sc);
+            const uint64_t qoff = blobs_.write_blob(MilBlobWriter::kBlobInt8, q.data(), q.size());
+            const uint64_t soff = blobs_.write_blob(MilBlobWriter::kBlobFloat16, sc.data(), sc.size() * 2);
+            if (!qoff || !soff) ok_ = false;
+            const std::string nm = next_name("wq");
+            emit_op("constexpr_affine_dequantize", {}, { { nm, mil_dt::FLOAT16, wshape } }, nm,
+                    { { "axis", val_i32_scalar(0) },
+                      { "quantized_data", val_blob(mil_dt::INT8, wshape, qoff) },
+                      { "scale", val_blob(mil_dt::FLOAT16, { rows }, soff) },
+                      { "zero_point", val_i8_scalar(0) } });
+            return nm;
+        }
+        const uint32_t nbits = (mode == WeightMode::Lut4) ? 4u : 6u;
+        const uint32_t K = 1u << nbits;
+        const size_t group_rows = (use_ios18 && lut_group > 0) ? (size_t) lut_group : (size_t) rows;
+        std::vector<uint8_t> packed;
+        std::vector<uint16_t> lut;
+        size_t ngroups = 1;
+        palettize_lut_f16(data, (size_t) rows, (size_t) cols, nbits, group_rows, packed, lut, ngroups);
+        const std::string nm = next_name("wl");
+        if (use_ios18) {
+            const uint32_t bdt = (nbits == 4u) ? MilBlobWriter::kBlobUInt4 : MilBlobWriter::kBlobUInt6;
+            const int32_t mdt = (nbits == 4u) ? mil_dt::UINT4 : mil_dt::UINT6;
+            const uint64_t rem = ((uint64_t) rows * (uint64_t) cols * nbits) % 8u;
+            const uint64_t pad_bits = rem ? (8u - rem) : 0u;
+            const uint64_t ioff = blobs_.write_blob(bdt, packed.data(), packed.size(), pad_bits);
+            const uint64_t loff = blobs_.write_blob(MilBlobWriter::kBlobFloat16, lut.data(), lut.size() * 2);
+            if (!ioff || !loff) ok_ = false;
+            emit_op("constexpr_lut_to_dense", {}, { { nm, mil_dt::FLOAT16, wshape } }, nm, {},
+                    { { "indices", val_blob(mdt, wshape, ioff) },
+                      { "lut", val_blob(mil_dt::FLOAT16, { (int64_t) ngroups, 1, 1, 1, (int64_t) K, 1 }, loff) } });
+        } else {
+            const uint64_t ioff = blobs_.write_blob(MilBlobWriter::kBlobUInt8, packed.data(), packed.size());
+            const uint64_t loff = blobs_.write_blob(MilBlobWriter::kBlobFloat16, lut.data(), lut.size() * 2);
+            if (!ioff || !loff) ok_ = false;
+            emit_op("constexpr_lut_to_dense", {}, { { nm, mil_dt::FLOAT16, wshape } }, nm,
+                    { { "indices", val_blob(mil_dt::UINT8, { (int64_t) packed.size() }, ioff) },
+                      { "lut", val_blob(mil_dt::FLOAT16, { (int64_t) K }, loff) },
+                      { "shape", val_u32_vec({ (uint32_t) rows, (uint32_t) cols, 1u, 1u }) } });
+        }
         return nm;
     }
 
     std::string op_conv2d(const std::string & x, const std::string & w, const std::string & b,
-                          int32_t stride, int32_t pad, int32_t groups, const std::vector<int64_t> & out_shape) {
-        const std::string nm = next_name("conv");
-        const std::string pt = pad ? c_str("custom") : c_str("valid");
-        emit_op("conv",
-                { { "x", x }, { "weight", w }, { "bias", b }, { "strides", c_i32v({ stride, stride }) },
-                  { "pad_type", pt }, { "pad", c_i32v({ pad, pad, pad, pad }) },
-                  { "dilations", c_i32v({ 1, 1 }) }, { "groups", c_i32(groups) } },
-                { { nm, mil_dt::FLOAT16, out_shape } }, nm);
+                          int32_t sh, int32_t sw, int32_t pt, int32_t pb, int32_t pl, int32_t pr,
+                          int32_t groups, const std::vector<int64_t> & out_shape,
+                          const char * out_name = nullptr) {
+        const std::string nm = out_name ? std::string(out_name) : next_name("conv");
+        const bool has_pad = (pt | pb | pl | pr) != 0;
+        const std::string ptype = has_pad ? c_str("custom") : c_str("valid");
+        std::vector<std::pair<std::string, std::string>> ins = { { "x", x }, { "weight", w } };
+        if (!b.empty()) ins.push_back({ "bias", b });
+        ins.push_back({ "strides", c_i32v({ sh, sw }) });
+        ins.push_back({ "pad_type", ptype });
+        ins.push_back({ "pad", c_i32v({ pt, pb, pl, pr }) });
+        ins.push_back({ "dilations", c_i32v({ 1, 1 }) });
+        ins.push_back({ "groups", c_i32(groups) });
+        emit_op("conv", ins, { { nm, mil_dt::FLOAT16, out_shape } }, nm);
         return nm;
     }
 
-    std::string op_conv1d(const std::string & x, const std::string & w, const std::string & b,
-                          int32_t groups, const std::vector<int64_t> & out_shape) {
-        const std::string nm = next_name("conv1");
-        emit_op("conv",
-                { { "x", x }, { "weight", w }, { "bias", b }, { "strides", c_i32v({ 1 }) },
-                  { "pad_type", c_str("valid") }, { "pad", c_i32v({ 0, 0 }) },
-                  { "dilations", c_i32v({ 1 }) }, { "groups", c_i32(groups) } },
-                { { nm, mil_dt::FLOAT16, out_shape } }, nm);
-        return nm;
+    std::string op_conv1x1(const std::string & x, const std::string & w, const std::string & b,
+                           const std::vector<int64_t> & out_shape, const char * out_name = nullptr) {
+        return op_conv2d(x, w, b, 1, 1, 0, 0, 0, 0, 1, out_shape, out_name);
     }
 
     std::string op_unary(const char * type, const std::string & x, const std::vector<int64_t> & shape) {
@@ -486,16 +739,10 @@ public:
         return nm;
     }
 
-    std::string op_binary(const char * type, const std::string & x, const std::string & y, const std::vector<int64_t> & shape,
-                          const char * out_name = nullptr) {
+    std::string op_binary(const char * type, const std::string & x, const std::string & y,
+                          const std::vector<int64_t> & shape, const char * out_name = nullptr) {
         const std::string nm = out_name ? std::string(out_name) : next_name(type);
         emit_op(type, { { "x", x }, { "y", y } }, { { nm, mil_dt::FLOAT16, shape } }, nm);
-        return nm;
-    }
-
-    std::string op_transpose(const std::string & x, const std::vector<int32_t> & perm, const std::vector<int64_t> & shape) {
-        const std::string nm = next_name("tr");
-        emit_op("transpose", { { "x", x }, { "perm", c_i32v(perm) } }, { { nm, mil_dt::FLOAT16, shape } }, nm);
         return nm;
     }
 
@@ -508,26 +755,20 @@ public:
         return nm;
     }
 
-    std::string op_linear(const std::string & x, const std::string & w, const std::string & b,
-                          const std::vector<int64_t> & shape, const char * out_name = nullptr) {
-        const std::string nm = out_name ? std::string(out_name) : next_name("lin");
-        emit_op("linear", { { "x", x }, { "weight", w }, { "bias", b } }, { { nm, mil_dt::FLOAT16, shape } }, nm);
-        return nm;
-    }
-
-    std::string op_layer_norm(const std::string & x, const std::string & g, const std::string & b,
+    std::string op_layer_norm(const std::string & x, int32_t axis, const std::string & g, const std::string & b,
                               const std::vector<int64_t> & shape) {
         const std::string nm = next_name("ln");
         emit_op("layer_norm",
-                { { "x", x }, { "axes", c_i32v({ -1 }) }, { "gamma", g }, { "beta", b }, { "epsilon", c_f16(1e-5f) } },
+                { { "x", x }, { "axes", c_i32v({ axis }) }, { "gamma", g }, { "beta", b }, { "epsilon", c_f16(1e-5f) } },
                 { { nm, mil_dt::FLOAT16, shape } }, nm);
         return nm;
     }
 
-    std::string op_matmul(const std::string & x, const std::string & y, const std::vector<int64_t> & shape) {
+    std::string op_matmul(const std::string & x, const std::string & y, bool tx, bool ty,
+                          const std::vector<int64_t> & shape) {
         const std::string nm = next_name("mm");
         emit_op("matmul",
-                { { "x", x }, { "y", y }, { "transpose_x", c_bool(false) }, { "transpose_y", c_bool(false) } },
+                { { "x", x }, { "y", y }, { "transpose_x", c_bool(tx) }, { "transpose_y", c_bool(ty) } },
                 { { nm, mil_dt::FLOAT16, shape } }, nm);
         return nm;
     }
@@ -559,16 +800,27 @@ public:
         return nm;
     }
 
-    std::pair<std::string, std::string> op_split2(const std::string & x, int32_t axis, const std::vector<int64_t> & half_shape) {
+    std::vector<std::string> op_split(const std::string & x, int32_t num_splits, int32_t axis,
+                                      const std::vector<int64_t> & part_shape) {
         const std::string nm = next_name("sp");
-        const std::string o0 = nm + "_0", o1 = nm + "_1";
-        emit_op("split", { { "x", x }, { "num_splits", c_i32(2) }, { "axis", c_i32(axis) } },
-                { { o0, mil_dt::FLOAT16, half_shape }, { o1, mil_dt::FLOAT16, half_shape } }, nm);
-        return { o0, o1 };
+        std::vector<std::tuple<std::string, int32_t, std::vector<int64_t>>> outs;
+        std::vector<std::string> names;
+        outs.reserve((size_t) num_splits);
+        names.reserve((size_t) num_splits);
+        for (int32_t i = 0; i < num_splits; ++i) {
+            std::string oi = nm + "_" + std::to_string(i);
+            names.push_back(oi);
+            outs.emplace_back(std::move(oi), mil_dt::FLOAT16, part_shape);
+        }
+        emit_op("split", { { "x", x }, { "num_splits", c_i32(num_splits) }, { "axis", c_i32(axis) } }, outs, nm);
+        return names;
     }
 
     PbBuf finish(const std::vector<std::pair<std::string, std::vector<int64_t>>> & inputs,
-                 const std::vector<std::pair<std::string, std::vector<int64_t>>> & outputs) const {
+                 const std::vector<std::pair<std::string, std::vector<int64_t>>> & outputs,
+                 bool use_ios18) const {
+        const std::string opset = use_ios18 ? "CoreML8" : "CoreML7";
+        const int32_t spec_ver = use_ios18 ? 9 : 8;
         PbBuf desc;
         auto add_feat = [&](uint32_t field, const std::string & name, const std::vector<int64_t> & shape) {
             PbBuf aft, ft, fd;
@@ -587,12 +839,12 @@ public:
         for (const auto & op : ops_) blk.f_msg(3, op);
 
         PbBuf bse;
-        bse.f_str(1, "CoreML7");
+        bse.f_str(1, opset);
         bse.f_msg(2, blk);
 
         PbBuf fn;
         for (const auto & in : inputs) fn.f_msg(1, named_type(in.first, mil_dt::FLOAT16, in.second));
-        fn.f_str(2, "CoreML7");
+        fn.f_str(2, opset);
         fn.f_msg(3, bse);
 
         PbBuf fe;
@@ -604,7 +856,7 @@ public:
         prog.f_msg(2, fe);
 
         PbBuf model;
-        model.f_i32(1, 8);  // specificationVersion 8 (macOS 14 / iOS 17)
+        model.f_i32(1, spec_ver);
         model.f_msg(2, desc);
         model.f_msg(502, prog);
         return model;
@@ -622,7 +874,6 @@ private:
     std::map<std::vector<int32_t>, std::string> i32v_cache_;
     std::string bool_cache_[2];
     std::map<uint16_t, std::string> f16_cache_;
-    std::map<int64_t, std::string> zero_bias_cache_;
 };
 
 inline bool mkdir_p(const std::string & dir) {
@@ -637,12 +888,27 @@ inline bool mkdir_p(const std::string & dir) {
     return mkdir(dir.c_str(), 0755) == 0;
 }
 
-// Build a complete Core ML .mlpackage for one static encoder bucket Tb (Tmb = 8 * Tb).
-// Inputs: mel [1,1,Tmb,F0], mask1 [1,1,T1,1], mask2 [1,1,T2,1], mask_enc [1,Tb,1], att_bias [1,1,1,Tb].
-// Outputs: E [1,Tb,HDd] (joint.enc output) and enc [1,Tb,D] (final Conformer output).
+// Transpose [C, 3_t, 3_f] subsampling kernels to [C, 3_f, 3_t] so time stays on the W axis.
+inline void transpose_3x3_hw(const uint16_t * src, uint32_t count, std::vector<uint16_t> & dst) {
+    dst.resize((size_t) count * 9);
+    for (uint32_t c = 0; c < count; ++c) {
+        const uint16_t * s = src + (size_t) c * 9;
+        uint16_t * d = dst.data() + (size_t) c * 9;
+        for (int dt = 0; dt < 3; ++dt)
+            for (int df = 0; df < 3; ++df)
+                d[df * 3 + dt] = s[dt * 3 + df];
+    }
+}
+
+// Build an ANE-native 4D channels-first Core ML .mlpackage for one static encoder bucket Tb (Tmb = 8 * Tb).
+// Inputs: mel [1,1,F0,Tmb], mask1 [1,1,1,T1], mask2 [1,1,1,T2], mask_enc [1,1,1,Tb], att_bias [1,1,1,Tb].
+// Outputs: joint_enc [1,HDd,1,Tb] (and optional encoder_out [1,D,1,Tb] for CLI dumps).
 inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t * wptr,
                                      const std::map<std::string, uint32_t> & woff,
-                                     uint32_t Tb, bool use_int8,
+                                     uint32_t Tb, WeightMode mode,
+                                     bool include_encoder_out = true,
+                                     uint32_t lut_group = 64,
+                                     bool allow_ios18 = false,
                                      const EncoderConfig & cfg = EncoderConfig(),
                                      const std::atomic<bool> * cancel = nullptr) {
     auto cancelled = [&]() { return cancel && cancel->load(std::memory_order_relaxed); };
@@ -657,6 +923,9 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
     const uint32_t Tmb = 8 * Tb, T1 = sub_len(Tmb), T2 = sub_len(T1), T3 = sub_len(T2);
     if (T3 != Tb || D % H != 0 || K % 2 != 1) return false;
     const uint32_t PT = 2 * Tb - 1;
+    const bool is_lut = (mode == WeightMode::Lut6 || mode == WeightMode::Lut4);
+    const bool use_ios18 = is_lut && allow_ios18 && lut_group > 0;
+    const bool per_tensor_lut = is_lut && !use_ios18;
 
     const std::string data_dir = pkg_dir + "/Data/com.apple.CoreML";
     const std::string wt_dir = data_dir + "/weights";
@@ -666,7 +935,7 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
     if (!blobs.open(wt_dir + "/weight.bin")) return false;
     MilBuilder mb(blobs);
 
-    // Precompute relative positional sinusoidal table [PT, D] matching pa.mm:1025-1032.
+    // Precompute relative positional sinusoidal table [PT, D] matching pa.mm:1032-1040.
     std::vector<float> pos_emb((size_t) PT * D);
     for (uint32_t r = 0; r < PT; ++r) {
         const float pos = (float) ((int) Tb - 1 - (int) r);
@@ -676,9 +945,10 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
             pos_emb[(size_t) r * D + 2 * i + 1] = cosf(pos * div);
         }
     }
-    const float att_scale = 1.f / sqrtf((float) hd);
+    // Split 1/sqrt(hd) symmetrically across Q and K/P (hd^(-1/4)) so both stay well-scaled in FP16.
+    const float s_half = powf((float) hd, -0.25f);
 
-    // Subsampling (encoder.pre_encode) with exact valid-length masks after conv.0 and conv.3.
+    // Subsampling (encoder.pre_encode) with time on W so s3 [1,C,F3,Tb] flattens with zero transposes.
     const std::string pe = "encoder.pre_encode.";
     const uint16_t *w_c0 = W(pe + "conv.0.weight"), *b_c0 = W(pe + "conv.0.bias");
     const uint16_t *w_c2 = W(pe + "conv.2.weight"), *b_c2 = W(pe + "conv.2.bias");
@@ -689,41 +959,41 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
     if (!w_c0 || !b_c0 || !w_c2 || !b_c2 || !w_c3 || !b_c3 || !w_c5 || !b_c5 || !w_c6 || !b_c6 || !w_po || !b_po)
         return false;
 
-    std::string s1 = mb.op_conv2d("mel", mb.c_blob_f16(w_c0, { C, 1, 3, 3 }), mb.c_blob_f16(b_c0, { C }),
-                                  2, 1, 1, { 1, C, T1, F1 });
-    s1 = mb.op_unary("relu", s1, { 1, C, T1, F1 });
-    s1 = mb.op_binary("mul", s1, "mask1", { 1, C, T1, F1 });
+    std::vector<uint16_t> w3t;
+    transpose_3x3_hw(w_c0, C, w3t);
+    std::string s1 = mb.op_conv2d("mel", mb.c_blob_f16(w3t.data(), { C, 1, 3, 3 }), mb.c_blob_f16(b_c0, { C }),
+                                  2, 2, 1, 1, 1, 1, 1, { 1, C, F1, T1 });
+    s1 = mb.op_unary("relu", s1, { 1, C, F1, T1 });
+    s1 = mb.op_binary("mul", s1, "mask1", { 1, C, F1, T1 });
 
-    std::string s2 = mb.op_conv2d(s1, mb.c_blob_f16(w_c2, { C, 1, 3, 3 }), mb.c_blob_f16(b_c2, { C }),
-                                  2, 1, (int32_t) C, { 1, C, T2, F2 });
-    s2 = mb.op_conv2d(s2, mb.c_blob_f16(w_c3, { C, C, 1, 1 }), mb.c_blob_f16(b_c3, { C }),
-                      1, 0, 1, { 1, C, T2, F2 });
-    s2 = mb.op_unary("relu", s2, { 1, C, T2, F2 });
-    s2 = mb.op_binary("mul", s2, "mask2", { 1, C, T2, F2 });
+    transpose_3x3_hw(w_c2, C, w3t);
+    std::string s2 = mb.op_conv2d(s1, mb.c_blob_f16(w3t.data(), { C, 1, 3, 3 }), mb.c_blob_f16(b_c2, { C }),
+                                  2, 2, 1, 1, 1, 1, (int32_t) C, { 1, C, F2, T2 });
+    s2 = mb.op_conv1x1(s2, mb.c_blob_f16(w_c3, { C, C, 1, 1 }), mb.c_blob_f16(b_c3, { C }), { 1, C, F2, T2 });
+    s2 = mb.op_unary("relu", s2, { 1, C, F2, T2 });
+    s2 = mb.op_binary("mul", s2, "mask2", { 1, C, F2, T2 });
 
-    std::string s3 = mb.op_conv2d(s2, mb.c_blob_f16(w_c5, { C, 1, 3, 3 }), mb.c_blob_f16(b_c5, { C }),
-                                  2, 1, (int32_t) C, { 1, C, Tb, F3 });
-    s3 = mb.op_conv2d(s3, mb.c_blob_f16(w_c6, { C, C, 1, 1 }), mb.c_blob_f16(b_c6, { C }),
-                      1, 0, 1, { 1, C, Tb, F3 });
-    s3 = mb.op_unary("relu", s3, { 1, C, Tb, F3 });
-    // Match pa.metal subflat layout: [1, C, Tb, F3] -> [1, Tb, C, F3] -> [1, Tb, C * F3].
-    std::string flat = mb.op_transpose(s3, { 0, 2, 1, 3 }, { 1, Tb, C, F3 });
-    flat = mb.op_reshape(flat, { 1, Tb, (int64_t) C * F3 });
-    std::string x = mb.op_linear(flat, mb.c_weight_2d(w_po, D, (int64_t) C * F3, use_int8),
-                                 mb.c_blob_f16(b_po, { D }), { 1, Tb, D });
-    x = mb.op_binary("mul", x, "mask_enc", { 1, Tb, D });
-
-    const std::string half_const = mb.c_f16(0.5f);
-    const std::string scale_const = mb.c_f16(att_scale);
-    const std::string zb_d = mb.c_zero_f16(D);
-    const std::string zb_2d = mb.c_zero_f16(2 * D);
-    const std::string zb_ff = mb.c_zero_f16(FF);
+    transpose_3x3_hw(w_c5, C, w3t);
+    std::string s3 = mb.op_conv2d(s2, mb.c_blob_f16(w3t.data(), { C, 1, 3, 3 }), mb.c_blob_f16(b_c5, { C }),
+                                  2, 2, 1, 1, 1, 1, (int32_t) C, { 1, C, F3, Tb });
+    s3 = mb.op_conv1x1(s3, mb.c_blob_f16(w_c6, { C, C, 1, 1 }), mb.c_blob_f16(b_c6, { C }), { 1, C, F3, Tb });
+    s3 = mb.op_unary("relu", s3, { 1, C, F3, Tb });
+    // [1, C, F3, Tb] -> [1, C*F3, 1, Tb] preserves c * F3 + f order matching pa.metal subflat.
+    std::string flat = mb.op_reshape(s3, { 1, (int64_t) C * F3, 1, Tb });
+    std::string x = mb.op_conv1x1(flat, mb.c_weight_1x1(w_po, D, (int64_t) C * F3, mode, lut_group, use_ios18),
+                                  mb.c_blob_f16(b_po, { D }), { 1, D, 1, Tb });
+    x = mb.op_binary("mul", x, "mask_enc", { 1, D, 1, Tb });
 
     std::vector<float> lp_f32((size_t) D * D);
     std::vector<float> p_raw((size_t) PT * D);
     std::vector<uint16_t> p_mat((size_t) H * hd * PT);
+    std::vector<uint16_t> w_half((size_t) D * FF);
+    std::vector<uint16_t> w_qkv((size_t) 3 * D * D);
+    std::vector<uint16_t> b_qkv((size_t) 3 * D, 0u);
+    std::vector<uint16_t> pb_diff(D);
     std::vector<uint16_t> dw_folded((size_t) D * K);
     std::vector<uint16_t> dw_bias(D);
+    const int32_t kpad = (int32_t) (K / 2);
 
     for (uint32_t l = 0; l < cfg.n_layers; ++l) {
         if (cancelled()) return false;
@@ -749,36 +1019,57 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
             !nff2_w || !nff2_b || !ff2_1 || !ff2_2 || !no_w || !no_b)
             return false;
 
-        // 1. Feed-forward 1 (0.5x residual)
-        std::string xn = mb.op_layer_norm(x, mb.c_blob_f16(nff1_w, { D }), mb.c_blob_f16(nff1_b, { D }), { 1, Tb, D });
-        std::string h = mb.op_linear(xn, mb.c_weight_2d(ff1_1, FF, D, use_int8), zb_ff, { 1, Tb, FF });
-        h = mb.op_unary("silu", h, { 1, Tb, FF });
-        h = mb.op_linear(h, mb.c_weight_2d(ff1_2, D, FF, use_int8), zb_d, { 1, Tb, D });
-        h = mb.op_binary("mul", h, half_const, { 1, Tb, D });
-        x = mb.op_binary("add", x, h, { 1, Tb, D });
+        // 1. Feed-forward 1 (0.5x residual folded into linear2 weights)
+        std::string xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nff1_w, { D }), mb.c_blob_f16(nff1_b, { D }),
+                                          { 1, D, 1, Tb });
+        std::string h = mb.op_conv1x1(xn, mb.c_weight_1x1(ff1_1, FF, D, mode, lut_group, use_ios18), "",
+                                      { 1, FF, 1, Tb });
+        h = mb.op_unary("silu", h, { 1, FF, 1, Tb });
+        for (size_t i = 0; i < (size_t) D * FF; ++i) w_half[i] = f32_to_f16(0.5f * f16_to_f32(ff1_2[i]));
+        h = mb.op_conv1x1(h, mb.c_weight_1x1(w_half.data(), D, FF, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        x = mb.op_binary("add", x, h, { 1, D, 1, Tb });
 
-        // 2. RelPos Multi-Head Self-Attention (1/sqrt(hd) applied pre-matmul to prevent FP16 overflow)
-        xn = mb.op_layer_norm(x, mb.c_blob_f16(nsa_w, { D }), mb.c_blob_f16(nsa_b, { D }), { 1, Tb, D });
-        std::string q = mb.op_reshape(mb.op_linear(xn, mb.c_weight_2d(lq, D, D, use_int8), zb_d, { 1, Tb, D }), { 1, Tb, H, hd });
-        std::string k = mb.op_reshape(mb.op_linear(xn, mb.c_weight_2d(lk, D, D, use_int8), zb_d, { 1, Tb, D }), { 1, Tb, H, hd });
-        std::string v = mb.op_reshape(mb.op_linear(xn, mb.c_weight_2d(lv, D, D, use_int8), zb_d, { 1, Tb, D }), { 1, Tb, H, hd });
+        // 2. RelPos Multi-Head Self-Attention (fused QKV, folded s_half and pos_bias_u, zero transposes)
+        xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nsa_w, { D }), mb.c_blob_f16(nsa_b, { D }), { 1, D, 1, Tb });
+        const size_t dd = (size_t) D * D;
+        for (size_t i = 0; i < dd; ++i) w_qkv[i] = f32_to_f16(s_half * f16_to_f32(lq[i]));
+        for (size_t i = 0; i < dd; ++i) w_qkv[dd + i] = f32_to_f16(s_half * f16_to_f32(lk[i]));
+        for (uint32_t i = 0; i < D; ++i) {
+            const float u = f16_to_f32(pbu[i]), v = f16_to_f32(pbv[i]);
+            b_qkv[i] = f32_to_f16(s_half * u);
+            pb_diff[i] = f32_to_f16(s_half * (v - u));
+        }
+        std::string qu, k, v;
+        if (per_tensor_lut) {
+            // Keep unscaled V in its own per-tensor LUT so V's range does not stretch scaled Q/K.
+            std::string qk = mb.op_conv1x1(xn, mb.c_weight_1x1(w_qkv.data(), 2 * D, D, mode, lut_group, use_ios18),
+                                           mb.c_blob_f16(b_qkv.data(), { 2 * D }), { 1, 2 * D, 1, Tb });
+            auto qk_sp = mb.op_split(qk, 2, 1, { 1, D, 1, Tb });
+            qu = qk_sp[0];
+            k = qk_sp[1];
+            v = mb.op_conv1x1(xn, mb.c_weight_1x1(lv, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        } else {
+            memcpy(w_qkv.data() + 2 * dd, lv, dd * sizeof(uint16_t));
+            std::string qkv = mb.op_conv1x1(xn, mb.c_weight_1x1(w_qkv.data(), 3 * D, D, mode, lut_group, use_ios18),
+                                            mb.c_blob_f16(b_qkv.data(), { 3 * D }), { 1, 3 * D, 1, Tb });
+            auto sp = mb.op_split(qkv, 3, 1, { 1, D, 1, Tb });
+            qu = sp[0];
+            k = sp[1];
+            v = sp[2];
+        }
+        std::string qv = mb.op_binary("add", qu, mb.c_blob_f16(pb_diff.data(), { 1, D, 1, 1 }), { 1, D, 1, Tb });
 
-        std::string qu = mb.op_binary("add", q, mb.c_blob_f16(pbu, { H, hd }), { 1, Tb, H, hd });
-        qu = mb.op_transpose(qu, { 0, 2, 1, 3 }, { 1, H, Tb, hd });
-        qu = mb.op_binary("mul", qu, scale_const, { 1, H, Tb, hd });
+        std::string qu_h = mb.op_reshape(qu, { 1, H, hd, Tb });
+        std::string qv_h = mb.op_reshape(qv, { 1, H, hd, Tb });
+        std::string k_h = mb.op_reshape(k, { 1, H, hd, Tb });
+        std::string v_h = mb.op_reshape(v, { 1, H, hd, Tb });
+        std::string ac = mb.op_matmul(qu_h, k_h, true, false, { 1, H, Tb, Tb });
 
-        std::string qv = mb.op_binary("add", q, mb.c_blob_f16(pbv, { H, hd }), { 1, Tb, H, hd });
-        qv = mb.op_transpose(qv, { 0, 2, 1, 3 }, { 1, H, Tb, hd });
-
-        std::string kt = mb.op_transpose(k, { 0, 2, 3, 1 }, { 1, H, hd, Tb });
-        std::string vh = mb.op_transpose(v, { 0, 2, 1, 3 }, { 1, H, Tb, hd });
-        std::string ac = mb.op_matmul(qu, kt, { 1, H, Tb, Tb });
-
-        // Pre-project P_l = pos_emb @ linear_pos^T * (1/sqrt(hd)) -> [1, H, hd, PT]
-        for (size_t i = 0; i < (size_t) D * D; ++i) lp_f32[i] = f16_to_f32(lp[i]);
+        // Pre-project P_l = pos_emb @ linear_pos^T * s_half -> [1, H, hd, PT] (total scale s_half^2 = 1/sqrt(hd)).
+        for (size_t i = 0; i < dd; ++i) lp_f32[i] = f16_to_f32(lp[i]);
 #ifdef __APPLE__
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) PT, (int) D, (int) D,
-                    att_scale, pos_emb.data(), (int) D, lp_f32.data(), (int) D, 0.f, p_raw.data(), (int) D);
+                    s_half, pos_emb.data(), (int) D, lp_f32.data(), (int) D, 0.f, p_raw.data(), (int) D);
 #else
         for (uint32_t r = 0; r < PT; ++r) {
             const float * pr = pos_emb.data() + (size_t) r * D;
@@ -786,7 +1077,7 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
                 const float * wr = lp_f32.data() + (size_t) d * D;
                 float acc = 0.f;
                 for (uint32_t j = 0; j < D; ++j) acc += pr[j] * wr[j];
-                p_raw[(size_t) r * D + d] = acc * att_scale;
+                p_raw[(size_t) r * D + d] = acc * s_half;
             }
         }
 #endif
@@ -795,7 +1086,8 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
                 for (uint32_t r = 0; r < PT; ++r)
                     p_mat[((size_t) hi * hd + di) * PT + r] = f32_to_f16(p_raw[(size_t) r * D + hi * hd + di]);
 
-        std::string bd = mb.op_matmul(qv, mb.c_blob_f16(p_mat.data(), { 1, H, hd, PT }), { 1, H, Tb, PT });
+        std::string bd = mb.op_matmul(qv_h, mb.c_blob_f16(p_mat.data(), { 1, H, hd, PT }), true, false,
+                                      { 1, H, Tb, PT });
         // Transformer-XL relative shift: bd[i, j] = bd_raw[i, Tb - 1 - i + j], matching pa.metal:354.
         bd = mb.op_pad(bd, { 0, 0, 0, 0, 0, 0, 1, 0 }, { 1, H, Tb, 2 * Tb });
         bd = mb.op_reshape(bd, { 1, H, 2 * Tb, Tb });
@@ -806,67 +1098,66 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
         std::string sc = mb.op_binary("add", ac, bd, { 1, H, Tb, Tb });
         sc = mb.op_binary("add", sc, "att_bias", { 1, H, Tb, Tb });
         std::string probs = mb.op_softmax(sc, { 1, H, Tb, Tb });
-        std::string ao = mb.op_matmul(probs, vh, { 1, H, Tb, hd });
-        ao = mb.op_transpose(ao, { 0, 2, 1, 3 }, { 1, Tb, H, hd });
-        ao = mb.op_reshape(ao, { 1, Tb, D });
-        ao = mb.op_linear(ao, mb.c_weight_2d(lo, D, D, use_int8), zb_d, { 1, Tb, D });
-        x = mb.op_binary("add", x, ao, { 1, Tb, D });
+        std::string ao = mb.op_matmul(v_h, probs, false, true, { 1, H, hd, Tb });
+        ao = mb.op_reshape(ao, { 1, D, 1, Tb });
+        ao = mb.op_conv1x1(ao, mb.c_weight_1x1(lo, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        x = mb.op_binary("add", x, ao, { 1, D, 1, Tb });
 
-        // 3. Convolution module (GLU + mask_enc + depthwise conv with folded batch_norm + SiLU)
-        xn = mb.op_layer_norm(x, mb.c_blob_f16(nc_w, { D }), mb.c_blob_f16(nc_b, { D }), { 1, Tb, D });
-        std::string g = mb.op_linear(xn, mb.c_weight_2d(pw1, 2 * D, D, use_int8), zb_2d, { 1, Tb, 2 * D });
-        auto [ga, gb] = mb.op_split2(g, -1, { 1, Tb, D });
-        std::string glu = mb.op_binary("mul", ga, mb.op_unary("sigmoid", gb, { 1, Tb, D }), { 1, Tb, D });
-        glu = mb.op_binary("mul", glu, "mask_enc", { 1, Tb, D });
-        std::string ct = mb.op_transpose(glu, { 0, 2, 1 }, { 1, D, Tb });
-        const int32_t kpad = (int32_t) (K / 2);
-        ct = mb.op_pad(ct, { 0, 0, 0, 0, kpad, kpad }, { 1, D, Tb + K - 1 });
+        // 3. Convolution module (stays natively in [1, D, 1, Tb]: zero transposes, zero separate pad op)
+        xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nc_w, { D }), mb.c_blob_f16(nc_b, { D }), { 1, D, 1, Tb });
+        std::string g = mb.op_conv1x1(xn, mb.c_weight_1x1(pw1, 2 * D, D, mode, lut_group, use_ios18), "",
+                                      { 1, 2 * D, 1, Tb });
+        auto gsp = mb.op_split(g, 2, 1, { 1, D, 1, Tb });
+        std::string glu = mb.op_binary("mul", gsp[0], mb.op_unary("sigmoid", gsp[1], { 1, D, 1, Tb }),
+                                       { 1, D, 1, Tb });
+        glu = mb.op_binary("mul", glu, "mask_enc", { 1, D, 1, Tb });
 
         for (uint32_t c = 0; c < D; ++c) {
             const float scale = f16_to_f32(bnw[c]) / sqrtf(f16_to_f32(bnv[c]) + 1e-5f);
             dw_bias[c] = f32_to_f16(f16_to_f32(bnb[c]) - f16_to_f32(bnm[c]) * scale);
-            for (uint32_t k = 0; k < K; ++k)
-                dw_folded[(size_t) c * K + k] = f32_to_f16(f16_to_f32(dw[(size_t) c * K + k]) * scale);
+            for (uint32_t k_i = 0; k_i < K; ++k_i)
+                dw_folded[(size_t) c * K + k_i] = f32_to_f16(f16_to_f32(dw[(size_t) c * K + k_i]) * scale);
         }
-        std::string cm = mb.op_conv1d(ct, mb.c_blob_f16(dw_folded.data(), { D, 1, K }),
-                                      mb.c_blob_f16(dw_bias.data(), { D }), (int32_t) D, { 1, D, Tb });
-        cm = mb.op_unary("silu", cm, { 1, D, Tb });
-        cm = mb.op_transpose(cm, { 0, 2, 1 }, { 1, Tb, D });
-        cm = mb.op_linear(cm, mb.c_weight_2d(pw2, D, D, use_int8), zb_d, { 1, Tb, D });
-        x = mb.op_binary("add", x, cm, { 1, Tb, D });
+        std::string cm = mb.op_conv2d(glu, mb.c_blob_f16(dw_folded.data(), { D, 1, 1, K }),
+                                      mb.c_blob_f16(dw_bias.data(), { D }), 1, 1, 0, 0, kpad, kpad, (int32_t) D,
+                                      { 1, D, 1, Tb });
+        cm = mb.op_unary("silu", cm, { 1, D, 1, Tb });
+        cm = mb.op_conv1x1(cm, mb.c_weight_1x1(pw2, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        x = mb.op_binary("add", x, cm, { 1, D, 1, Tb });
 
-        // 4. Feed-forward 2 (0.5x residual) + final layer_norm
-        xn = mb.op_layer_norm(x, mb.c_blob_f16(nff2_w, { D }), mb.c_blob_f16(nff2_b, { D }), { 1, Tb, D });
-        h = mb.op_linear(xn, mb.c_weight_2d(ff2_1, FF, D, use_int8), zb_ff, { 1, Tb, FF });
-        h = mb.op_unary("silu", h, { 1, Tb, FF });
-        h = mb.op_linear(h, mb.c_weight_2d(ff2_2, D, FF, use_int8), zb_d, { 1, Tb, D });
-        h = mb.op_binary("mul", h, half_const, { 1, Tb, D });
-        x = mb.op_binary("add", x, h, { 1, Tb, D });
-        x = mb.op_layer_norm(x, mb.c_blob_f16(no_w, { D }), mb.c_blob_f16(no_b, { D }), { 1, Tb, D });
+        // 4. Feed-forward 2 (0.5x residual folded into linear2 weights) + final layer_norm
+        xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nff2_w, { D }), mb.c_blob_f16(nff2_b, { D }), { 1, D, 1, Tb });
+        h = mb.op_conv1x1(xn, mb.c_weight_1x1(ff2_1, FF, D, mode, lut_group, use_ios18), "", { 1, FF, 1, Tb });
+        h = mb.op_unary("silu", h, { 1, FF, 1, Tb });
+        for (size_t i = 0; i < (size_t) D * FF; ++i) w_half[i] = f32_to_f16(0.5f * f16_to_f32(ff2_2[i]));
+        h = mb.op_conv1x1(h, mb.c_weight_1x1(w_half.data(), D, FF, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        x = mb.op_binary("add", x, h, { 1, D, 1, Tb });
+        x = mb.op_layer_norm(x, 1, mb.c_blob_f16(no_w, { D }), mb.c_blob_f16(no_b, { D }), { 1, D, 1, Tb });
         // Zero padded frames each layer so k/v stay finite and never produce 0*inf NaNs in attention.
-        x = mb.op_binary("mul", x, "mask_enc", { 1, Tb, D }, l + 1 == cfg.n_layers ? "encoder_out" : nullptr);
+        const char * enc_name = (include_encoder_out && l + 1 == cfg.n_layers) ? "encoder_out" : nullptr;
+        x = mb.op_binary("mul", x, "mask_enc", { 1, D, 1, Tb }, enc_name);
     }
 
     // Fused joint.enc projection (D -> HDd, FP16) so pa.mm reads A + aE directly.
     const uint16_t *je_w = W("joint.enc.weight"), *je_b = W("joint.enc.bias");
     if (!je_w || !je_b) return false;
-    std::string E = mb.op_linear(x, mb.c_blob_f16(je_w, { HDd, D }), mb.c_blob_f16(je_b, { HDd }),
-                                 { 1, Tb, HDd }, "joint_enc");
+    std::string E = mb.op_conv1x1(x, mb.c_blob_f16(je_w, { HDd, D, 1, 1 }), mb.c_blob_f16(je_b, { HDd }),
+                                  { 1, HDd, 1, Tb }, "joint_enc");
 
     if (!blobs.close() || !mb.ok() || cancelled()) return false;
 
     const std::vector<std::pair<std::string, std::vector<int64_t>>> inputs = {
-        { "mel", { 1, 1, Tmb, F0 } },
-        { "mask1", { 1, 1, T1, 1 } },
-        { "mask2", { 1, 1, T2, 1 } },
-        { "mask_enc", { 1, Tb, 1 } },
+        { "mel", { 1, 1, F0, Tmb } },
+        { "mask1", { 1, 1, 1, T1 } },
+        { "mask2", { 1, 1, 1, T2 } },
+        { "mask_enc", { 1, 1, 1, Tb } },
         { "att_bias", { 1, 1, 1, Tb } },
     };
-    const std::vector<std::pair<std::string, std::vector<int64_t>>> outputs = {
-        { E, { 1, Tb, HDd } },
-        { x, { 1, Tb, D } },
+    std::vector<std::pair<std::string, std::vector<int64_t>>> outputs = {
+        { E, { 1, HDd, 1, Tb } },
     };
-    PbBuf model = mb.finish(inputs, outputs);
+    if (include_encoder_out) outputs.push_back({ x, { 1, D, 1, Tb } });
+    PbBuf model = mb.finish(inputs, outputs, use_ios18);
 
     {   // Write Data/com.apple.CoreML/model.mlmodel
         std::ofstream mf(data_dir + "/model.mlmodel", std::ios::binary);
@@ -902,51 +1193,114 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
     return true;
 }
 
-// Exact CPU log-mel matching kernels/metal/asr/pa.metal (melpow/melfb/melnorm), avoiding GPU contention.
+struct LogMelScratch {
+    std::vector<float> pre_buf;
+    std::vector<float> pow_spec;
+    std::vector<float> lmel;
+    void release() {
+        std::vector<float>().swap(pre_buf);
+        std::vector<float>().swap(pow_spec);
+        std::vector<float>().swap(lmel);
+    }
+};
+
+inline LogMelScratch & logmel_scratch() {
+    thread_local LogMelScratch s;
+    return s;
+}
+
+inline void release_logmel_scratch() { logmel_scratch().release(); }
+
+// Fast exact CPU log-mel matching kernels/metal/asr/pa.metal (melpow/melfb/melnorm), avoiding GPU contention.
 inline void compute_logmel_cpu(const float * wav, uint32_t nwav, const float * fb_128x257,
                                uint32_t frames, float * mel_out) {
     if (frames == 0 || nwav == 0) return;
-    float win[400];
-    for (int i = 0; i < 400; ++i) win[i] = (float) (0.5 - 0.5 * cos(2.0 * M_PI * i / 400.0));
-    auto preemph_at = [&](int i) -> float {
-        int j = i - 256;
+    static const auto & win = *[]() {
+        static float w[400];
+        for (int i = 0; i < 400; ++i) w[i] = (float) (0.5 - 0.5 * cos(2.0 * M_PI * i / 400.0));
+        return &w;
+    }();
+
+    // Reuse scratch buffers across calls to avoid per-chunk heap churn; freed on idle trim.
+    auto & scratch = logmel_scratch();
+    auto & pre_buf = scratch.pre_buf;
+    auto & pow_spec = scratch.pow_spec;
+    auto & lmel = scratch.lmel;
+    const size_t need_pre = std::max<size_t>((size_t) nwav + 512, (size_t) (frames - 1) * 160 + 400);
+    if (pre_buf.size() < need_pre) pre_buf.resize(need_pre);
+    if (pow_spec.size() < (size_t) frames * 257) pow_spec.resize((size_t) frames * 257);
+    if (lmel.size() < (size_t) frames * 128) lmel.resize((size_t) frames * 128);
+
+    // Precompute pre-emphasized signal linearly with 256-sample reflect margins on both ends.
+    auto reflect_idx = [&](int j) -> uint32_t {
         if (j < 0) j = -j;
         else if (j >= (int) nwav) j = 2 * ((int) nwav - 1) - j;
         if (j < 0) j = 0;
         else if (j >= (int) nwav) j = (int) nwav - 1;
-        return j == 0 ? wav[0] : wav[j] - 0.97f * wav[j - 1];
+        return (uint32_t) j;
     };
+    float * pre = pre_buf.data();
+    pre[256] = wav[0];
+#ifdef __APPLE__
+    if (nwav > 1) {
+        const float neg_pre = -0.97f;
+        vDSP_vsma(wav, 1, &neg_pre, wav + 1, 1, pre + 257, 1, (vDSP_Length) (nwav - 1));
+    }
+#else
+    for (uint32_t j = 1; j < nwav; ++j) pre[256 + j] = wav[j] - 0.97f * wav[j - 1];
+#endif
+    for (int i = 0; i < 256; ++i) pre[i] = pre[256 + reflect_idx(i - 256)];
+    for (size_t i = (size_t) 256 + nwav; i < need_pre; ++i) pre[i] = pre[256 + reflect_idx((int) i - 256)];
 
-    std::vector<float> pow_spec((size_t) frames * 257);
 #ifdef __APPLE__
     static FFTSetup fft_setup = vDSP_create_fftsetup(9, kFFTRadix2);
-    float frame[512], re[256], im[256];
-    DSPSplitComplex sc = { re, im };
-    for (uint32_t t = 0; t < frames; ++t) {
-        const int base = (int) (160 * t);
-        for (int j = 0; j < 400; ++j) frame[j] = preemph_at(base + j) * win[j];
+    float * pow_ptr = pow_spec.data();
+    const float * win_ptr = win;
+    auto run_range = [&](uint32_t t0, uint32_t t1) {
+        float frame[512], re[256], im[256], mag[256];
+        DSPSplitComplex sc = { re, im };
         memset(frame + 400, 0, 112 * sizeof(float));
-        vDSP_ctoz((const DSPComplex *) frame, 2, &sc, 1, 256);
-        vDSP_fft_zrip(fft_setup, &sc, 1, 9, kFFTDirection_Forward);
-        float * p = pow_spec.data() + (size_t) t * 257;
-        const float dc = fabsf(0.5f * re[0]);
-        p[0] = dc * dc;
-        for (int f = 1; f < 256; ++f) {
-            const float mag = fabsf(0.5f * re[f]) + fabsf(0.5f * im[f]);
-            p[f] = mag * mag;
+        for (uint32_t t = t0; t < t1; ++t) {
+            vDSP_vmul(pre + (size_t) 160 * t, 1, win_ptr, 1, frame, 1, 400);
+            vDSP_ctoz((const DSPComplex *) frame, 2, &sc, 1, 256);
+            vDSP_fft_zrip(fft_setup, &sc, 1, 9, kFFTDirection_Forward);
+            float * p = pow_ptr + (size_t) t * 257;
+            // vDSP_fft_zrip scales by 2; the 0.25 power factor is folded into cblas_sgemm alpha.
+            const float dc = re[0], nyq = im[0];
+            p[0] = dc * dc;
+            vDSP_vabs(re + 1, 1, re + 1, 1, 255);
+            vDSP_vabs(im + 1, 1, im + 1, 1, 255);
+            vDSP_vadd(re + 1, 1, im + 1, 1, mag + 1, 1, 255);
+            vDSP_vsq(mag + 1, 1, p + 1, 1, 255);
+            p[256] = nyq * nyq;
         }
-        const float nyq = fabsf(0.5f * im[0]);
-        p[256] = nyq * nyq;
+    };
+    if (frames >= 256) {
+        const size_t nchunks = std::min<size_t>(8, (frames + 127) / 128);
+        const uint32_t chunk = (frames + (uint32_t) nchunks - 1) / (uint32_t) nchunks;
+        struct MelCtx { decltype(run_range) * fn; uint32_t chunk; uint32_t frames; };
+        MelCtx ctx{ &run_range, chunk, frames };
+        dispatch_apply_f(nchunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx, [](void * p, size_t ci) {
+            const auto * c = (const MelCtx *) p;
+            const uint32_t t0 = (uint32_t) ci * c->chunk;
+            const uint32_t t1 = std::min(c->frames, t0 + c->chunk);
+            if (t0 < t1) (*c->fn)(t0, t1);
+        });
+    } else {
+        run_range(0, frames);
     }
-    std::vector<float> lmel((size_t) frames * 128);
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) frames, 128, 257,
-                1.f, pow_spec.data(), 257, fb_128x257, 257, 0.f, lmel.data(), 128);
+                0.25f, pow_ptr, 257, fb_128x257, 257, 0.f, lmel.data(), 128);
+    const int n_lmel = (int) ((size_t) frames * 128);
+    const float eps = 1e-5f;
+    vDSP_vsadd(lmel.data(), 1, &eps, lmel.data(), 1, (vDSP_Length) n_lmel);
+    vvlogf(lmel.data(), lmel.data(), &n_lmel);
 #else
     // Portable 512-point radix-2 FFT fallback for non-Apple unit tests.
     float re[512], im[512];
     for (uint32_t t = 0; t < frames; ++t) {
-        const int base = (int) (160 * t);
-        for (int j = 0; j < 400; ++j) { re[j] = preemph_at(base + j) * win[j]; im[j] = 0.f; }
+        const float * seg = pre + (size_t) 160 * t;
+        for (int j = 0; j < 400; ++j) { re[j] = seg[j] * win[j]; im[j] = 0.f; }
         for (int j = 400; j < 512; ++j) { re[j] = 0.f; im[j] = 0.f; }
         for (int i = 1, j = 0; i < 512; ++i) {
             int bit = 256;
@@ -976,30 +1330,39 @@ inline void compute_logmel_cpu(const float * wav, uint32_t nwav, const float * f
             p[f] = mag * mag;
         }
     }
-    std::vector<float> lmel((size_t) frames * 128);
     for (uint32_t t = 0; t < frames; ++t) {
         const float * p = pow_spec.data() + (size_t) t * 257;
         for (uint32_t m = 0; m < 128; ++m) {
             const float * fb = fb_128x257 + (size_t) m * 257;
             float s = 0.f;
             for (uint32_t f = 0; f < 257; ++f) s += fb[f] * p[f];
-            lmel[(size_t) t * 128 + m] = s;
+            lmel[(size_t) t * 128 + m] = logf(s + 1e-5f);
         }
     }
 #endif
-    for (size_t i = 0; i < (size_t) frames * 128; ++i) lmel[i] = logf(lmel[i] + 1e-5f);
-    for (uint32_t m = 0; m < 128; ++m) {
-        double sum = 0.0;
-        for (uint32_t t = 0; t < frames; ++t) sum += lmel[(size_t) t * 128 + m];
-        const float mean = (float) (sum / (double) frames);
-        double var = 0.0;
-        for (uint32_t t = 0; t < frames; ++t) {
-            const double d = (double) lmel[(size_t) t * 128 + m] - (double) mean;
-            var += d * d;
+    // Row-major cache-friendly per-feature normalization (exact double accumulation).
+    double sum[128] = {};
+    double var[128] = {};
+    const float * lm = lmel.data();
+    for (uint32_t t = 0; t < frames; ++t) {
+        const float * row = lm + (size_t) t * 128;
+        for (uint32_t m = 0; m < 128; ++m) sum[m] += (double) row[m];
+    }
+    float mean[128], inv[128];
+    const double inv_f = 1.0 / (double) frames;
+    for (uint32_t m = 0; m < 128; ++m) mean[m] = (float) (sum[m] * inv_f);
+    for (uint32_t t = 0; t < frames; ++t) {
+        const float * row = lm + (size_t) t * 128;
+        for (uint32_t m = 0; m < 128; ++m) {
+            const double d = (double) row[m] - (double) mean[m];
+            var[m] += d * d;
         }
-        const float inv = 1.f / (sqrtf((float) (var / (double) frames)) + 1e-5f);
-        for (uint32_t t = 0; t < frames; ++t)
-            mel_out[(size_t) t * 128 + m] = (lmel[(size_t) t * 128 + m] - mean) * inv;
+    }
+    for (uint32_t m = 0; m < 128; ++m) inv[m] = 1.f / (sqrtf((float) (var[m] * inv_f)) + 1e-5f);
+    for (uint32_t t = 0; t < frames; ++t) {
+        const float * row = lm + (size_t) t * 128;
+        float * out = mel_out + (size_t) t * 128;
+        for (uint32_t m = 0; m < 128; ++m) out[m] = (row[m] - mean[m]) * inv[m];
     }
 }
 
@@ -1023,10 +1386,39 @@ inline bool parse_ane_enabled(const char * env_ane, bool has_metal_only_flags) {
     return parse_bool_env(env_ane, true);
 }
 
+inline WeightMode parse_weight_mode(const char * env_weights, const char * env_fp16, bool low_mem) {
+    if (env_weights && *env_weights) {
+        std::string s;
+        for (const char * p = env_weights; *p; ++p) {
+            const char c = *p;
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            s.push_back((c >= 'A' && c <= 'Z') ? (char) (c - 'A' + 'a') : c);
+        }
+        if (s == "fp16" || s == "f16") return WeightMode::Fp16;
+        if (s == "int8" || s == "i8") return WeightMode::Int8;
+        if (s == "lut6" || s == "6bit" || s == "pal6") return WeightMode::Lut6;
+        if (s == "lut4" || s == "4bit" || s == "pal4") return WeightMode::Lut4;
+    }
+    if (env_fp16 && *env_fp16) {
+        return parse_bool_env(env_fp16, false) ? WeightMode::Fp16 : WeightMode::Int8;
+    }
+    return low_mem ? WeightMode::Int8 : WeightMode::Fp16;
+}
+
+inline uint32_t parse_lut_group(const char * env_group) {
+    if (!env_group || !*env_group) return 64u;
+    char * end = nullptr;
+    const unsigned long v = strtoul(env_group, &end, 10);
+    if (end == env_group) return 64u;
+    if (v == 0ul) return 0u;  // 0 forces per-tensor CoreML7 LUT
+    return (uint32_t) std::min<unsigned long>(v, 4096ul);
+}
+
+// Enforce >= 32 encoder frames (64 bytes in FP16 = ANE DMA row alignment) to avoid sub-64B quirks.
 inline std::vector<uint32_t> parse_ane_buckets(const char * env_buckets, uint32_t max_frames) {
     const uint32_t cap = std::min<uint32_t>(max_frames, 1024u);
     std::vector<uint32_t> out;
-    if (cap < 16u) return out;
+    if (cap < 32u) return out;
     if (env_buckets && *env_buckets) {
         const char * p = env_buckets;
         while (*p) {
@@ -1036,10 +1428,10 @@ inline std::vector<uint32_t> parse_ane_buckets(const char * env_buckets, uint32_
             const unsigned long v = strtoul(p, &end, 10);
             if (end == p) break;
             p = end;
-            if (v >= 16ul && v <= cap) out.push_back((uint32_t) v);
+            if (v >= 32ul && v <= cap) out.push_back((uint32_t) v);
         }
     } else {
-        for (uint32_t b : { 64u, 192u })
+        for (uint32_t b : { 32u, 64u, 192u })
             if (b <= cap) out.push_back(b);
         if (out.empty()) out.push_back(cap);
     }
@@ -1071,70 +1463,164 @@ inline void fill_bucket_masks(uint32_t Tm, uint32_t Tb,
     }
 }
 
-inline void pack_mel_f16(const float * mel_f32, uint32_t Tm, uint32_t Tmb, uint32_t F0,
-                         uint16_t * dst_f16, size_t row_stride, size_t col_stride) {
+// Pack row-major float32 mel [Tm, F0] -> channels-first FP16 [F0, Tmb] (zero-padded past Tm).
+inline void pack_mel_f16_cf(const float * mel_f32, uint32_t Tm, uint32_t Tmb, uint32_t F0,
+                            uint16_t * dst_f16, size_t freq_stride, size_t time_stride) {
     const uint32_t nvalid = std::min(Tm, Tmb);
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    if (time_stride == 1) {
+        uint32_t t = 0;
+        for (; t + 4 <= nvalid; t += 4) {
+            const float * r0 = mel_f32 + (size_t) (t + 0) * F0;
+            const float * r1 = mel_f32 + (size_t) (t + 1) * F0;
+            const float * r2 = mel_f32 + (size_t) (t + 2) * F0;
+            const float * r3 = mel_f32 + (size_t) (t + 3) * F0;
+            uint32_t f = 0;
+            for (; f + 4 <= F0; f += 4) {
+                const float32x4_t a0 = vld1q_f32(r0 + f);
+                const float32x4_t a1 = vld1q_f32(r1 + f);
+                const float32x4_t a2 = vld1q_f32(r2 + f);
+                const float32x4_t a3 = vld1q_f32(r3 + f);
+                const float32x4_t t0 = vtrn1q_f32(a0, a1);
+                const float32x4_t t1 = vtrn2q_f32(a0, a1);
+                const float32x4_t t2 = vtrn1q_f32(a2, a3);
+                const float32x4_t t3 = vtrn2q_f32(a2, a3);
+                const float32x4_t c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+                const float32x4_t c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+                const float32x4_t c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+                const float32x4_t c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+                vst1_u16(dst_f16 + (size_t) (f + 0) * freq_stride + t, vreinterpret_u16_f16(vcvt_f16_f32(c0)));
+                vst1_u16(dst_f16 + (size_t) (f + 1) * freq_stride + t, vreinterpret_u16_f16(vcvt_f16_f32(c1)));
+                vst1_u16(dst_f16 + (size_t) (f + 2) * freq_stride + t, vreinterpret_u16_f16(vcvt_f16_f32(c2)));
+                vst1_u16(dst_f16 + (size_t) (f + 3) * freq_stride + t, vreinterpret_u16_f16(vcvt_f16_f32(c3)));
+            }
+            for (; f < F0; ++f) {
+                uint16_t * d = dst_f16 + (size_t) f * freq_stride + t;
+                d[0] = f32_to_f16(r0[f]); d[1] = f32_to_f16(r1[f]);
+                d[2] = f32_to_f16(r2[f]); d[3] = f32_to_f16(r3[f]);
+            }
+        }
+        for (; t < nvalid; ++t) {
+            const float * row = mel_f32 + (size_t) t * F0;
+            for (uint32_t f = 0; f < F0; ++f) dst_f16[(size_t) f * freq_stride + t] = f32_to_f16(row[f]);
+        }
+        if (nvalid < Tmb) {
+            const size_t zbytes = (size_t) (Tmb - nvalid) * sizeof(uint16_t);
+            for (uint32_t f = 0; f < F0; ++f) memset(dst_f16 + (size_t) f * freq_stride + nvalid, 0, zbytes);
+        }
+        return;
+    }
+#endif
     for (uint32_t t = 0; t < nvalid; ++t) {
-        const float * src = mel_f32 + (size_t) t * F0;
-        uint16_t * dst = dst_f16 + (size_t) t * row_stride;
-        if (col_stride == 1) {
-            for (uint32_t f = 0; f < F0; ++f) dst[f] = f32_to_f16(src[f]);
-        } else {
-            for (uint32_t f = 0; f < F0; ++f) dst[(size_t) f * col_stride] = f32_to_f16(src[f]);
+        const float * row = mel_f32 + (size_t) t * F0;
+        for (uint32_t f = 0; f < F0; ++f) {
+            dst_f16[(size_t) f * freq_stride + (size_t) t * time_stride] = f32_to_f16(row[f]);
         }
     }
-    for (uint32_t t = nvalid; t < Tmb; ++t) {
-        uint16_t * dst = dst_f16 + (size_t) t * row_stride;
-        if (col_stride == 1) {
-            memset(dst, 0, (size_t) F0 * sizeof(uint16_t));
+    if (nvalid < Tmb) {
+        if (time_stride == 1) {
+            const size_t zbytes = (size_t) (Tmb - nvalid) * sizeof(uint16_t);
+            for (uint32_t f = 0; f < F0; ++f) memset(dst_f16 + (size_t) f * freq_stride + nvalid, 0, zbytes);
         } else {
-            for (uint32_t f = 0; f < F0; ++f) dst[(size_t) f * col_stride] = 0u;
+            for (uint32_t f = 0; f < F0; ++f) {
+                uint16_t * d = dst_f16 + (size_t) f * freq_stride;
+                for (uint32_t t = nvalid; t < Tmb; ++t) d[(size_t) t * time_stride] = 0u;
+            }
         }
     }
 }
 
-inline bool unpack_f16_to_f32_checked(const uint16_t * src_f16, uint32_t Tv, uint32_t cols,
-                                      size_t row_stride, size_t col_stride, float * dst_f32) {
-    for (uint32_t t = 0; t < Tv; ++t) {
-        const uint16_t * src = src_f16 + (size_t) t * row_stride;
-        float * dst = dst_f32 + (size_t) t * cols;
-        if (col_stride == 1) {
+// Unpack channels-first FP16 [cols, Tb] -> row-major float32 [Tv, cols], rejecting any NaN/Inf.
+inline bool unpack_cf_f16_to_f32_checked(const uint16_t * src_f16, uint32_t Tv, uint32_t cols,
+                                         size_t chan_stride, size_t time_stride, float * dst_f32) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    if (time_stride == 1) {
+        const uint16x4_t exp_mask = vdup_n_u16(0x7C00u);
+        uint16x4_t bad_any = vdup_n_u16(0u);
+        uint32_t t = 0;
+        for (; t + 4 <= Tv; t += 4) {
+            float * d0 = dst_f32 + (size_t) (t + 0) * cols;
+            float * d1 = dst_f32 + (size_t) (t + 1) * cols;
+            float * d2 = dst_f32 + (size_t) (t + 2) * cols;
+            float * d3 = dst_f32 + (size_t) (t + 3) * cols;
+            uint32_t c = 0;
+            for (; c + 4 <= cols; c += 4) {
+                const uint16x4_t h0 = vld1_u16(src_f16 + (size_t) (c + 0) * chan_stride + t);
+                const uint16x4_t h1 = vld1_u16(src_f16 + (size_t) (c + 1) * chan_stride + t);
+                const uint16x4_t h2 = vld1_u16(src_f16 + (size_t) (c + 2) * chan_stride + t);
+                const uint16x4_t h3 = vld1_u16(src_f16 + (size_t) (c + 3) * chan_stride + t);
+                bad_any = vorr_u16(bad_any, vceq_u16(vand_u16(h0, exp_mask), exp_mask));
+                bad_any = vorr_u16(bad_any, vceq_u16(vand_u16(h1, exp_mask), exp_mask));
+                bad_any = vorr_u16(bad_any, vceq_u16(vand_u16(h2, exp_mask), exp_mask));
+                bad_any = vorr_u16(bad_any, vceq_u16(vand_u16(h3, exp_mask), exp_mask));
+                const float32x4_t a0 = vcvt_f32_f16(vreinterpret_f16_u16(h0));
+                const float32x4_t a1 = vcvt_f32_f16(vreinterpret_f16_u16(h1));
+                const float32x4_t a2 = vcvt_f32_f16(vreinterpret_f16_u16(h2));
+                const float32x4_t a3 = vcvt_f32_f16(vreinterpret_f16_u16(h3));
+                const float32x4_t u0 = vtrn1q_f32(a0, a1);
+                const float32x4_t u1 = vtrn2q_f32(a0, a1);
+                const float32x4_t u2 = vtrn1q_f32(a2, a3);
+                const float32x4_t u3 = vtrn2q_f32(a2, a3);
+                vst1q_f32(d0 + c, vcombine_f32(vget_low_f32(u0), vget_low_f32(u2)));
+                vst1q_f32(d1 + c, vcombine_f32(vget_low_f32(u1), vget_low_f32(u3)));
+                vst1q_f32(d2 + c, vcombine_f32(vget_high_f32(u0), vget_high_f32(u2)));
+                vst1q_f32(d3 + c, vcombine_f32(vget_high_f32(u1), vget_high_f32(u3)));
+            }
+            for (; c < cols; ++c) {
+                const uint16_t * s = src_f16 + (size_t) c * chan_stride + t;
+                for (uint32_t dt = 0; dt < 4; ++dt) {
+                    if ((s[dt] & 0x7C00u) == 0x7C00u) return false;
+                    dst_f32[(size_t) (t + dt) * cols + c] = f16_to_f32(s[dt]);
+                }
+            }
+        }
+        if (vmaxv_u16(bad_any) != 0) return false;
+        for (; t < Tv; ++t) {
+            float * dst = dst_f32 + (size_t) t * cols;
             for (uint32_t c = 0; c < cols; ++c) {
-                const uint16_t h = src[c];
+                const uint16_t h = src_f16[(size_t) c * chan_stride + t];
                 if ((h & 0x7C00u) == 0x7C00u) return false;
                 dst[c] = f16_to_f32(h);
             }
-        } else {
-            for (uint32_t c = 0; c < cols; ++c) {
-                const uint16_t h = src[(size_t) c * col_stride];
-                if ((h & 0x7C00u) == 0x7C00u) return false;
-                dst[c] = f16_to_f32(h);
-            }
+        }
+        return true;
+    }
+#endif
+    for (uint32_t c = 0; c < cols; ++c) {
+        const uint16_t * src = src_f16 + (size_t) c * chan_stride;
+        for (uint32_t t = 0; t < Tv; ++t) {
+            const uint16_t h = src[(size_t) t * time_stride];
+            if ((h & 0x7C00u) == 0x7C00u) return false;
+            dst_f32[(size_t) t * cols + c] = f16_to_f32(h);
         }
     }
     return true;
 }
 
-inline bool unpack_f32_checked(const float * src_f32, uint32_t Tv, uint32_t cols,
-                               size_t row_stride, size_t col_stride, float * dst_f32) {
-    for (uint32_t t = 0; t < Tv; ++t) {
-        const float * src = src_f32 + (size_t) t * row_stride;
-        float * dst = dst_f32 + (size_t) t * cols;
-        for (uint32_t c = 0; c < cols; ++c) {
-            const float v = src[(size_t) c * col_stride];
+inline bool unpack_cf_f32_checked(const float * src_f32, uint32_t Tv, uint32_t cols,
+                                  size_t chan_stride, size_t time_stride, float * dst_f32) {
+    for (uint32_t c = 0; c < cols; ++c) {
+        const float * src = src_f32 + (size_t) c * chan_stride;
+        for (uint32_t t = 0; t < Tv; ++t) {
+            const float v = src[(size_t) t * time_stride];
             if (!std::isfinite(v)) return false;
-            dst[c] = v;
+            dst_f32[(size_t) t * cols + c] = v;
         }
     }
     return true;
 }
 
-inline std::string cache_model_name(const std::string & base_path, bool use_int8, uint32_t Tb,
+inline std::string cache_model_name(const std::string & base_path, WeightMode mode, uint32_t lut_group,
+                                    bool use_ios18, bool include_encoder_out, uint32_t Tb,
                                     uint64_t weight_fp, const std::string & os_ver) {
     char fpbuf[24];
     snprintf(fpbuf, sizeof(fpbuf), "%016llx", (unsigned long long) weight_fp);
-    return base_path + ".ane." + (use_int8 ? "int8" : "fp16") + ".b" + std::to_string(Tb) +
-           ".v1." + fpbuf + "." + os_ver + ".mlmodelc";
+    std::string mtag = weight_mode_name(mode);
+    if ((mode == WeightMode::Lut6 || mode == WeightMode::Lut4) && use_ios18 && lut_group > 0) {
+        mtag += "g" + std::to_string(lut_group);
+    }
+    return base_path + ".ane." + mtag + ".b" + std::to_string(Tb) +
+           (include_encoder_out ? ".v2x." : ".v2.") + fpbuf + "." + os_ver + ".mlmodelc";
 }
 
 }  // namespace pa_ane
