@@ -95,6 +95,8 @@ int main(int argc, char ** argv) {
         assert(parse_weight_mode("lut6", "1", false) == WeightMode::Lut6);
         assert(parse_weight_mode("LUT4", nullptr, false) == WeightMode::Lut4);
         assert(parse_weight_mode("int8", nullptr, false) == WeightMode::Int8);
+        assert(parse_weight_mode("a8w8", nullptr, false) == WeightMode::A8W8);
+        assert(parse_weight_mode("lut8", nullptr, true) == WeightMode::Lut8);
         assert(parse_weight_mode("fp16", nullptr, true) == WeightMode::Fp16);
         assert(parse_lut_group(nullptr) == 64u);
         assert(parse_lut_group("0") == 0u);
@@ -119,13 +121,13 @@ int main(int argc, char ** argv) {
         assert(parse_ane_buckets(nullptr, 24).empty());
 
         assert(cache_model_name("/m/model.safetensors", WeightMode::Fp16, 64, false, false, 64, 0x1234abcdULL, "15.6.0") ==
-               "/m/model.safetensors.ane.fp16.b64.v2.000000001234abcd.15.6.0.mlmodelc");
+               "/m/model.safetensors.ane.fp16.b64.v3.000000001234abcd.15.6.0.mlmodelc");
         assert(cache_model_name("/m/model.safetensors", WeightMode::Int8, 64, false, true, 64, 0x1234abcdULL, "14.5.0") ==
-               "/m/model.safetensors.ane.int8.b64.v2x.000000001234abcd.14.5.0.mlmodelc");
+               "/m/model.safetensors.ane.int8.b64.v3x.000000001234abcd.14.5.0.mlmodelc");
         assert(cache_model_name("/m/model.safetensors", WeightMode::Lut6, 64, true, false, 192, 0x1234abcdULL, "15.6.0") ==
-               "/m/model.safetensors.ane.lut6g64.b192.v2.000000001234abcd.15.6.0.mlmodelc");
+               "/m/model.safetensors.ane.lut6g64.b192.v3.000000001234abcd.15.6.0.mlmodelc");
         assert(cache_model_name("/m/model.safetensors", WeightMode::Lut4, 64, false, true, 32, 0x1234abcdULL, "14.5.0") ==
-               "/m/model.safetensors.ane.lut4.b32.v2x.000000001234abcd.14.5.0.mlmodelc");
+               "/m/model.safetensors.ane.lut4.b32.v3x.000000001234abcd.14.5.0.mlmodelc");
 
         // Mask filling & channels-first strided IOSurface-like pack/unpack + NaN/Inf guard
         std::vector<uint16_t> m1(32 * 2, 0xFFFFu), m2(16 * 2, 0xFFFFu), me(8 * 2, 0xFFFFu), ab(8 * 2, 0xFFFFu);
@@ -163,6 +165,25 @@ int main(int argc, char ** argv) {
         release_logmel_scratch();
         return 0;
     }
+    if (mode == "palettize") {  // in.f16 rows cols nbits group_rows out.f16 -> dequantized weights
+        const size_t rows = strtoul(argv[3], nullptr, 10), cols = strtoul(argv[4], nullptr, 10);
+        const uint32_t nbits = (uint32_t) atoi(argv[5]);
+        std::vector<uint16_t> w(rows * cols), lut, out(rows * cols);
+        std::ifstream inf(argv[2], std::ios::binary);
+        inf.read((char *) w.data(), (std::streamsize) (w.size() * 2));
+        std::vector<uint8_t> packed;
+        size_t ng = 0;
+        palettize_lut_f16(w.data(), rows, cols, nbits, strtoul(argv[6], nullptr, 10), packed, lut, ng);
+        for (size_t i = 0; i < w.size(); ++i) {
+            const size_t bit = i * nbits, bi = bit / 8, bo = bit % 8;
+            uint32_t v = packed[bi] >> bo;
+            if (bo + nbits > 8) v |= (uint32_t) packed[bi + 1] << (8 - bo);
+            out[i] = lut[(i / cols / (rows / ng)) * ((size_t) 1 << nbits) + (v & ((1u << nbits) - 1u))];
+        }
+        std::ofstream of(argv[7], std::ios::binary);
+        of.write((const char *) out.data(), (std::streamsize) (out.size() * 2));
+        return 0;
+    }
     if (mode == "f16") {
         std::ifstream inf(argv[2], std::ios::binary);
         inf.seekg(0, std::ios::end); size_t nb = (size_t) inf.tellg(); inf.seekg(0);
@@ -195,6 +216,13 @@ int main(int argc, char ** argv) {
         ok &= build_parakeet_mlpackage(out_dir + "/lut4_c7.mlpackage", buf.data(), woff, 8, WeightMode::Lut4, true, 0, false, cfg);
         ok &= build_parakeet_mlpackage(out_dir + "/lut6_c8.mlpackage", buf.data(), woff, 8, WeightMode::Lut6, true, 16, true, cfg);
         ok &= build_parakeet_mlpackage(out_dir + "/lut4_c8.mlpackage", buf.data(), woff, 8, WeightMode::Lut4, true, 16, true, cfg);
+        ok &= build_parakeet_mlpackage(out_dir + "/lut8_c7.mlpackage", buf.data(), woff, 8, WeightMode::Lut8, true, 0, false, cfg);
+        ok &= build_parakeet_mlpackage(out_dir + "/lut8_c8.mlpackage", buf.data(), woff, 8, WeightMode::Lut8, true, 16, true, cfg);
+        std::vector<float> a8(cfg.n_layers * kA8Slots, 0.05f);
+        std::ifstream sf(out_dir + "/a8.f32", std::ios::binary);
+        if (sf.good()) sf.read((char *) a8.data(), (std::streamsize) (a8.size() * 4));
+        ok &= build_parakeet_mlpackage(out_dir + "/a8w8.mlpackage", buf.data(), woff, 8, WeightMode::A8W8, true, 64, false, cfg, nullptr, a8.data());
+        ok &= !build_parakeet_mlpackage(out_dir + "/noscale.mlpackage", buf.data(), woff, 8, WeightMode::A8W8, true, 64, false, cfg);
         return ok ? 0 : 1;
     }
     if (mode == "logmel") {
@@ -298,6 +326,8 @@ def _read_milblob_v2(path: Path) -> dict[int, tuple[int, bytes, int]]:
 
 def _unpack_subbyte_lsb(data: bytes, count: int, nbits: int) -> np.ndarray:
     arr = np.frombuffer(data, dtype=np.uint8)
+    if nbits == 8:
+        return arr[:count]
     if nbits == 4:
         out = np.empty(len(arr) * 2, dtype=np.uint8)
         out[0::2] = arr & 0x0F
@@ -395,6 +425,7 @@ def _eval_mlpackage(
     inputs_np: dict[str, np.ndarray],
     expected_spec: int = 8,
     expected_outputs: tuple[str, ...] = ("joint_enc", "encoder_out"),
+    capture: list[float] | None = None,
 ):
     manifest = json.loads((pkg_dir / "Manifest.json").read_text(encoding="utf-8"))
     assert manifest["fileFormatVersion"] == "1.0.0"
@@ -548,14 +579,21 @@ def _eval_mlpackage(
             if bool(env[ins["transpose_y"]]):
                 y = np.swapaxes(y, -1, -2)
             env[outs[0][0]] = np.matmul(x, y).astype(np.float16)
+        elif op_type == "quantize":
+            assert env[ins["output_dtype"]] == "int8" and int(env[ins["zero_point"]]) == 0
+            x = env[ins["input"]].astype(np.float32)
+            scaled = x / np.float32(env[ins["scale"]])
+            if capture is not None:  # calibration: record the range, leave the value unrounded
+                capture.append(float(np.abs(x).max()))
+                env[outs[0][0]] = scaled
+            else:
+                env[outs[0][0]] = np.clip(np.rint(scaled), -128, 127).astype(np.int8)
+        elif op_type == "dequantize":
+            env[outs[0][0]] = (env[ins["input"]].astype(np.float32) * np.float32(env[ins["scale"]])).astype(np.float16)
         elif op_type == "softmax":
             x = env[ins["x"]].astype(np.float32)
             e = np.exp(x - x.max(axis=-1, keepdims=True))
             env[outs[0][0]] = (e / e.sum(axis=-1, keepdims=True)).astype(np.float16)
-        elif op_type == "pad":
-            p = [int(z) for z in env[ins["pad"]]]
-            pairs = [(p[2 * i], p[2 * i + 1]) for i in range(len(p) // 2)]
-            env[outs[0][0]] = np.pad(env[ins["x"]], pairs, mode="constant", constant_values=env[ins["constant_val"]])
         elif op_type == "slice_by_index":
             beg = [int(z) for z in env[ins["begin"]]]
             end = [int(z) for z in env[ins["end"]]]
@@ -698,33 +736,103 @@ def test_f16_conversion_matches_numpy_ieee754(ane_driver: Path, tmp_path: Path):
     assert np.all(np.isnan(got_rt[~non_nan]))
 
 
+def _mini_feeds(mel_valid: np.ndarray, tb: int) -> tuple[dict[str, np.ndarray], int]:
+    tm = mel_valid.shape[0]
+    v1 = (tm - 1) // 2 + 1
+    v2 = (v1 - 1) // 2 + 1
+    tv = (v2 - 1) // 2 + 1
+    mel_pad = np.zeros((1, 1, 16, 8 * tb), dtype=np.float16)
+    mel_pad[0, 0, :, :tm] = mel_valid.T.astype(np.float16)
+
+    def mask(n: int, valid: int) -> np.ndarray:
+        m = np.zeros((1, 1, 1, n), dtype=np.float16)
+        m[..., :valid] = 1.0
+        return m
+
+    ab = np.full((1, 1, 1, tb), -1e4, dtype=np.float16)
+    ab[..., :tv] = 0.0
+    return {"mel": mel_pad, "mask1": mask(4 * tb, v1), "mask2": mask(2 * tb, v2), "mask_enc": mask(tb, tv), "att_bias": ab}, tv
+
+
+def _calibrate_mini_a8(driver: Path, work: Path) -> None:
+    """Measure the mini model's activation ranges through its own quantize ops, then rebuild with real scales."""
+    rng = np.random.default_rng(7)
+    peak = None
+    for tm in (11, 35, 64):
+        feeds, _ = _mini_feeds(rng.standard_normal((tm, 16)).astype(np.float32), 8)
+        cap: list[float] = []
+        _eval_mlpackage(work / "a8w8.mlpackage", feeds, capture=cap)
+        peak = np.array(cap) if peak is None else np.maximum(peak, cap)
+    per_layer = peak.reshape(2, 17)
+    assert np.all(per_layer[:, 11] <= 1.0)  # the fixed 1/127 sigmoid scale has no table slot
+    np.delete(per_layer, 11, axis=1).astype(np.float32).__truediv__(127.0).tofile(work / "a8.f32")
+    subprocess.run([str(driver), "mini", str(work)], check=True)
+
+
+def _palettize(driver: Path, work: Path, w: np.ndarray, nbits: int, group: int) -> np.ndarray:
+    w.astype(np.float16).tofile(work / "w.f16")
+    cmd = [str(driver), "palettize", str(work / "w.f16"), *map(str, w.shape), str(nbits), str(group), str(work / "o.f16")]
+    subprocess.run(cmd, check=True)
+    return np.fromfile(work / "o.f16", dtype=np.float16).reshape(w.shape)
+
+
+def test_palettizer_on_int8_derived_weights(ane_driver: Path, tmp_path: Path):
+    # Phonon's weights come from a per-tensor int8 export: at most 256 levels, tightly peaked at zero, long tails.
+    rng = np.random.default_rng(3)
+    q = np.clip(np.rint(rng.standard_t(4, size=(128, 512)) * 6.0), -127, 127)
+    w = (q * 0.0021).astype(np.float16)
+    ref = w.astype(np.float64)
+    for group in (0, 64):
+        assert np.array_equal(_palettize(ane_driver, tmp_path, w, 8, group), w)
+        for nbits, tol in ((6, 0.03), (4, 0.16)):
+            got = _palettize(ane_driver, tmp_path, w, nbits, group).astype(np.float64)
+            rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+            assert rel < tol, f"lut{nbits} group={group}: {rel:.4f}"
+            for r0 in range(0, 128, group or 128):  # within a palette, larger weights never map to smaller values
+                g, r = got[r0 : r0 + (group or 128)].ravel(), ref[r0 : r0 + (group or 128)].ravel()
+                assert np.all(np.diff(g[np.argsort(r, kind="stable")]) >= 0)
+
+
+def test_palettizer_is_optimal_and_handles_float_sources(ane_driver: Path, tmp_path: Path):
+    rng = np.random.default_rng(5)
+    vals = np.sort(rng.normal(size=40)).astype(np.float16).astype(np.float64)
+    w = rng.choice(vals, size=(8, 64)).astype(np.float16)
+    u, cnt = np.unique(w.astype(np.float64), return_counts=True)
+    m, k = len(u), 16
+    c, s1, s2 = (np.concatenate([[0.0], np.cumsum(x)]) for x in (cnt, cnt * u, cnt * u * u))
+    best = np.full((k + 1, m + 1), np.inf)
+    best[0, 0] = 0.0
+    for kk in range(1, k + 1):
+        for j in range(kk, m + 1):
+            best[kk, j] = min(
+                best[kk - 1, i] + (s2[j] - s2[i]) - (s1[j] - s1[i]) ** 2 / (c[j] - c[i]) for i in range(kk - 1, j)
+            )
+    got = _palettize(ane_driver, tmp_path, w, 4, 0).astype(np.float64)
+    assert float(((got - w) ** 2).sum()) <= best[k, m] * 1.001 + 1e-9
+
+    dense = rng.normal(scale=0.05, size=(64, 256)).astype(np.float16)  # thousands of distinct values
+    got = _palettize(ane_driver, tmp_path, dense, 6, 0).astype(np.float64)
+    assert np.linalg.norm(got - dense) / np.linalg.norm(dense.astype(np.float64)) < 0.04
+
+
 def test_mlpackage_proto_blobs_and_numerical_parity(ane_driver: Path, tmp_path: Path):
     subprocess.run([str(ane_driver), "mini", str(tmp_path)], check=True)
+    _calibrate_mini_a8(ane_driver, tmp_path)
     wbuf = np.fromfile(tmp_path / "weights.bin", dtype=np.float16)
     woff = {ln.split()[0]: int(ln.split()[1]) for ln in (tmp_path / "weights.idx").read_text().splitlines()}
     rng = np.random.default_rng(7)
-    tb, tmb = 8, 64
+    tb = 8
     for tm in (11, 35, 64):
-        v1 = (tm - 1) // 2 + 1
-        v2 = (v1 - 1) // 2 + 1
-        tv = (v2 - 1) // 2 + 1
         mel_valid = rng.standard_normal((tm, 16)).astype(np.float32)
-        mel_pad = np.zeros((1, 1, 16, tmb), dtype=np.float16)
-        mel_pad[0, 0, :, :tm] = mel_valid.T.astype(np.float16)
-        m1 = np.zeros((1, 1, 1, 4 * tb), dtype=np.float16)
-        m1[0, 0, 0, :v1] = 1.0
-        m2 = np.zeros((1, 1, 1, 2 * tb), dtype=np.float16)
-        m2[0, 0, 0, :v2] = 1.0
-        me = np.zeros((1, 1, 1, tb), dtype=np.float16)
-        me[0, 0, 0, :tv] = 1.0
-        ab = np.full((1, 1, 1, tb), -1e4, dtype=np.float16)
-        ab[0, 0, 0, :tv] = 0.0
-        feeds = {"mel": mel_pad, "mask1": m1, "mask2": m2, "mask_enc": me, "att_bias": ab}
+        feeds, tv = _mini_feeds(mel_valid, tb)
         ref_e, ref_x = _ref_pa_metal_encoder(mel_valid, wbuf, woff)
         fp16_e = None
         for kind, spec, tol_rel, tol_cos in (
             ("fp16", 8, 0.005, 0.9999),
             ("int8", 8, 0.03, 0.999),
+            ("a8w8", 8, 0.06, 0.997),
+            ("lut8_c7", 8, 0.02, 0.9995),
+            ("lut8_c8", 9, 0.02, 0.9995),
             ("lut6_c7", 8, 0.08, 0.995),
             ("lut6_c8", 9, 0.06, 0.997),
             ("lut4_c7", 8, 0.25, 0.95),
@@ -789,6 +897,10 @@ def test_build_engine_links_coreml_and_pa_hooks_lifecycle():
     build_sh = (ROOT / "scripts" / "build-engine.sh").read_text(encoding="utf-8")
     assert "-framework CoreML" in build_sh
     assert "-framework CoreVideo" in build_sh
+    scales = (ROOT / "engine" / "asr" / "pa_ane_a8.hpp").read_text(encoding="utf-8")
+    body = scales.split("kA8Scales[24 * 16] = {", 1)[1].split("};", 1)[0]
+    vals = [float(v.strip().rstrip("f")) for v in body.split(",") if v.strip()]
+    assert len(vals) == 24 * 16 and all(6e-5 < v < 6e4 for v in vals)  # positive and normal in FP16
     pa_mm = (ROOT / "engine" / "asr" / "pa.mm").read_text(encoding="utf-8")
     assert '#include "pa_ane.hpp"' in pa_mm
     assert "ane.trim()" in pa_mm

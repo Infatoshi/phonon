@@ -9,6 +9,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 
+#include "pa_ane_a8.hpp"
 #include "pa_ane_mil.hpp"
 
 #include <dispatch/dispatch.h>
@@ -55,8 +56,12 @@ public:
         const bool low_mem = phys_mem < (24ULL << 30);
         weight_mode_ = parse_weight_mode(getenv("PA_ANE_WEIGHTS"), getenv("PA_ANE_FP16"), low_mem);
         lut_group_ = parse_lut_group(getenv("PA_ANE_LUT_GROUP"));
-        const bool is_lut = (weight_mode_ == WeightMode::Lut6 || weight_mode_ == WeightMode::Lut4);
-        use_ios18_ = is_lut && macos_major_ >= 15 && lut_group_ > 0;
+        weight_fp_ = compute_weight_fp(wptr, wsize);
+        if (weight_mode_ == WeightMode::A8W8 && weight_fp_ != kA8WeightFp) {
+            fprintf(stderr, "pa ane: no int8 activation scales for these weights; using int8 weights only\n");
+            weight_mode_ = WeightMode::Int8;
+        }
+        use_ios18_ = is_lut_mode(weight_mode_) && macos_major_ >= 15 && lut_group_ > 0;
         include_encoder_out_ = !serve_mode;
         mode_label_ = weight_mode_name(weight_mode_);
         if (use_ios18_) mode_label_ += "g" + std::to_string(lut_group_);
@@ -87,7 +92,6 @@ public:
         wsize_ = wsize;
         wptr_file_backed_ = wptr_file_backed;
         woff_ = woff;
-        weight_fp_ = compute_weight_fp(wptr, wsize);
         max_resident_ = phys_mem <= (10ULL << 30) ? 1u : 2u;
         if (const char * mr = getenv("PA_ANE_MAX_RESIDENT")) {
             const int v = atoi(mr);
@@ -119,6 +123,9 @@ public:
 
         if (sync_init) {
             prepare_all_buckets(/*load_models=*/true);
+            if (parse_bool_env(getenv("PA_ANE_PLAN"), false))
+                for (const Bucket & b : buckets_)
+                    if (b.compiled && !b.failed) print_compute_plan(b.cache_path);
             return has_any_ready();
         }
         start_background_prepare();
@@ -567,6 +574,7 @@ private:
         return ok;
     }
 
+    // Remove same-mode caches for other weights or OS builds, and every cache from an older graph version.
     static void prune_stale_caches(const std::string & final_path, const std::string & prefix) {
         @autoreleasepool {
             NSFileManager * fm = NSFileManager.defaultManager;
@@ -574,10 +582,15 @@ private:
             NSString * dir = [full stringByDeletingLastPathComponent];
             NSString * keep = [full lastPathComponent];
             NSString * pfx = [NSString stringWithUTF8String:prefix.c_str()];
+            NSString * any = [pfx substringToIndex:[pfx rangeOfString:@".ane." options:NSBackwardsSearch].location + 5];
+            NSString * cur = [NSString stringWithFormat:@".%s", kAneCacheVersion];
             NSArray<NSString *> * entries = [fm contentsOfDirectoryAtPath:dir error:nil];
             for (NSString * name in entries) {
                 if ([name isEqualToString:keep]) continue;
-                if ([name hasPrefix:pfx] && [name hasSuffix:@".mlmodelc"]) {
+                if (![name hasPrefix:any] || ![name hasSuffix:@".mlmodelc"]) continue;
+                const bool current = [name containsString:[cur stringByAppendingString:@"."]] ||
+                                     [name containsString:[cur stringByAppendingString:@"x."]];
+                if ([name hasPrefix:pfx] || !current) {
                     [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
                 }
             }
@@ -598,7 +611,7 @@ private:
             const std::string uniq = std::to_string((long) getpid()) + "." + std::to_string((unsigned) arc4random());
             std::string pkg_dir = cache_dir + "/.pa-ane-pkg." + uniq + ".mlpackage";
             if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, weight_mode_,
-                                          include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_)) {
+                                          include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_, kA8Scales)) {
                 [fm removeItemAtPath:[NSString stringWithUTF8String:pkg_dir.c_str()] error:nil];
                 if (stop_.load(std::memory_order_relaxed)) return false;
                 // Retry in writable temporary cache if the model weights directory is read-only.
@@ -607,7 +620,7 @@ private:
                 if (!mkdir_p(cache_dir)) return false;
                 pkg_dir = cache_dir + "/.pa-ane-pkg." + uniq + ".mlpackage";
                 if (!build_parakeet_mlpackage(pkg_dir, (const uint16_t *) wptr_, woff_, Tb, weight_mode_,
-                                              include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_)) {
+                                              include_encoder_out_, lut_group_, use_ios18_, cfg_, &stop_, kA8Scales)) {
                     [fm removeItemAtPath:[NSString stringWithUTF8String:pkg_dir.c_str()] error:nil];
                     return false;
                 }
@@ -654,14 +667,54 @@ private:
             io_cache_path = dst_path;
             const size_t slash = dst_path.find_last_of('/');
             const std::string fname = slash == std::string::npos ? dst_path : dst_path.substr(slash + 1);
-            const std::string tag = ".ane." + mode_label_ + ".b" + std::to_string(Tb) +
-                                    (include_encoder_out_ ? ".v2x." : ".v2.");
+            const std::string tag = ".ane." + mode_label_ + ".b" + std::to_string(Tb) + "." + kAneCacheVersion +
+                                    (include_encoder_out_ ? "x." : ".");
             const size_t pos = fname.find(tag);
             if (pos != std::string::npos) prune_stale_caches(dst_path, fname.substr(0, pos + tag.size()));
             fprintf(stderr, "pa ane: compiled bucket %u (%s) in %.1f s -> %s\n", Tb,
                     mode_label_.c_str(), steady_now() - t0, dst_path.c_str());
             return true;
         }
+    }
+
+    // PA_ANE_PLAN=1 (CLI only): print the device Core ML picks per op type, exposing any CPU fallback in the graph.
+    static void print_compute_plan(const std::string & path) {
+#if __has_include(<CoreML/MLComputePlan.h>)
+        if (@available(macOS 14.4, *)) {
+            @autoreleasepool {
+                MLModelConfiguration * mc = [[MLModelConfiguration alloc] init];
+                mc.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                __block MLComputePlan * plan = nil;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [MLComputePlan loadContentsOfURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]]
+                                   configuration:mc
+                               completionHandler:^(MLComputePlan * _Nullable p, NSError * _Nullable /*err*/) {
+                    plan = p;
+                    dispatch_semaphore_signal(sem);
+                }];
+                dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                MLModelStructureProgramFunction * fn = plan.modelStructure.program.functions[@"main"];
+                if (!fn) { fprintf(stderr, "pa ane: compute plan unavailable\n"); return; }
+                std::map<std::string, std::pair<int, double>> by_op;  // "device op" -> count, estimated cost share
+                for (MLModelStructureProgramOperation * op in fn.block.operations) {
+                    MLComputePlanDeviceUsage * use = [plan computeDeviceUsageForMLProgramOperation:op];
+                    if (!use) continue;  // constants
+                    id dev = use.preferredComputeDevice;
+                    const char * d = [dev isKindOfClass:MLNeuralEngineComputeDevice.class] ? "ANE"
+                                   : [dev isKindOfClass:MLCPUComputeDevice.class] ? "CPU" : "GPU";
+                    MLComputePlanCost * cost = [plan estimatedCostOfMLProgramOperation:op];
+                    auto & e = by_op[std::string(d) + " " + op.operatorName.UTF8String];
+                    e.first += 1;
+                    e.second += cost ? cost.weight : 0.0;
+                }
+                for (const auto & kv : by_op)
+                    printf("pa ane plan: %-32s x%-4d cost %5.1f%%\n", kv.first.c_str(), kv.second.first, kv.second.second * 100.0);
+            }
+            return;
+        }
+#endif
+        fprintf(stderr, "pa ane: PA_ANE_PLAN needs macOS 14.4 or newer\n");
+        (void) path;
     }
 
     void prepare_all_buckets(bool load_models) {

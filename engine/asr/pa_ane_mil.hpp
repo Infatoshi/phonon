@@ -44,16 +44,36 @@ struct EncoderConfig {
 enum class WeightMode {
     Fp16,
     Int8,
+    Lut8,
     Lut6,
     Lut4,
+    A8W8,
+};
+
+inline bool is_lut_mode(WeightMode m) {
+    return m == WeightMode::Lut8 || m == WeightMode::Lut6 || m == WeightMode::Lut4;
+}
+
+// Bump whenever the emitted graph or weight encoding changes so stale compiled models are never reused.
+constexpr const char * kAneCacheVersion = "v3";
+
+// Static activation scales per encoder layer for WeightMode::A8W8, in graph emission order.
+enum A8Slot : uint32_t {
+    kA8Ff1In, kA8Ff1Mid, kA8Ff1Out,
+    kA8AttIn, kA8Q, kA8K, kA8V, kA8AttOutIn, kA8AttOut,
+    kA8ConvIn, kA8Glu, kA8ConvMid, kA8ConvOut,
+    kA8Ff2In, kA8Ff2Mid, kA8Ff2Out,
+    kA8Slots,
 };
 
 inline const char * weight_mode_name(WeightMode m) {
     switch (m) {
         case WeightMode::Fp16: return "fp16";
         case WeightMode::Int8: return "int8";
+        case WeightMode::Lut8: return "lut8";
         case WeightMode::Lut6: return "lut6";
         case WeightMode::Lut4: return "lut4";
+        case WeightMode::A8W8: return "a8w8";
     }
     return "fp16";
 }
@@ -289,6 +309,10 @@ inline void pack_subbyte_indices(const uint8_t * idx, size_t n, uint32_t nbits, 
         }
         return;
     }
+    if (nbits == 8u) {
+        out.assign(idx, idx + n);
+        return;
+    }
     const uint8_t mask = (uint8_t) ((1u << nbits) - 1u);
     for (size_t i = 0; i < n; ++i) {
         const size_t bit = i * nbits;
@@ -299,12 +323,55 @@ inline void pack_subbyte_indices(const uint8_t * idx, size_t n, uint32_t nbits, 
     }
 }
 
-// Fast exact 1-D weighted Lloyd-Max palettizer over the 65536-entry FP16 value histogram.
-// Fits K = 2^nbits centroids per group of `group_rows` output rows (group_rows == rows => per-tensor).
+// Optimal 1-D k-means: partitions M sorted weighted cells into K contiguous clusters by divide-and-conquer DP.
+struct Kmeans1D {
+    std::vector<double> C, S, Q, prev, cur;  // prefix count / sum / sum of squares, DP rows
+    std::vector<uint16_t> cut;               // cut[k * (M + 1) + j]: start cell of cluster k ending at j
+    size_t M = 0;
+
+    double cost(size_t i, size_t j) const {
+        const double c = C[j] - C[i], s = S[j] - S[i];
+        return std::max(0.0, (Q[j] - Q[i]) - s * s / c);
+    }
+    void solve(size_t k, size_t lo, size_t hi, size_t opt_lo, size_t opt_hi) {
+        if (lo > hi) return;
+        const size_t mid = lo + (hi - lo) / 2;
+        double best = INFINITY;
+        size_t arg = opt_lo;
+        for (size_t i = opt_lo; i <= std::min(opt_hi, mid - 1); ++i) {
+            const double v = prev[i] + cost(i, mid);
+            if (v < best) { best = v; arg = i; }
+        }
+        cur[mid] = best;
+        cut[k * (M + 1) + mid] = (uint16_t) arg;
+        if (mid > lo) solve(k, lo, mid - 1, opt_lo, arg);
+        solve(k, mid + 1, hi, arg, opt_hi);
+    }
+    // Returns K + 1 ascending cell boundaries; requires M > K >= 1 and M <= 65535.
+    std::vector<size_t> run(size_t K) {
+        prev.assign(M + 1, INFINITY);
+        cur.assign(M + 1, INFINITY);
+        cut.assign(K * (M + 1), 0u);
+        for (size_t j = 1; j <= M; ++j) prev[j] = cost(0, j);
+        for (size_t k = 1; k < K; ++k) {
+            std::fill(cur.begin(), cur.end(), INFINITY);
+            solve(k, k + 1, M, k, M - 1);
+            std::swap(prev, cur);
+        }
+        std::vector<size_t> b(K + 1, 0);
+        b[K] = M;
+        for (size_t k = K; k-- > 1;) b[k] = cut[k * (M + 1) + b[k + 1]];
+        return b;
+    }
+};
+
+// Palettize FP16 weights to 2^nbits centroids per group of `group_rows` output rows (>= rows => per tensor).
+// Groups with at most 2^nbits distinct values are lossless; the rest get the minimum-MSE palette.
 inline void palettize_lut_f16(const uint16_t * src_f16, size_t rows, size_t cols, uint32_t nbits,
                               size_t group_rows, std::vector<uint8_t> & out_packed,
                               std::vector<uint16_t> & out_lut, size_t & out_ngroups) {
-    const uint32_t K = 1u << nbits;
+    const size_t K = (size_t) 1 << nbits;
+    constexpr size_t kMaxCells = 1024;
     size_t gr = (group_rows == 0 || group_rows >= rows) ? rows : group_rows;
     while (gr > 1 && (rows % gr) != 0) --gr;
     const size_t ngroups = rows / gr;
@@ -313,95 +380,68 @@ inline void palettize_lut_f16(const uint16_t * src_f16, size_t rows, size_t cols
     std::vector<uint8_t> raw_idx(rows * cols);
 
     auto run_groups = [&](size_t g0, size_t g1) {
-        // Reuse a 65536-entry histogram cleared sparsely via the touched list.
-        std::vector<uint32_t> hist(65536, 0u);
+        struct Bin { float val; uint32_t cnt; uint16_t bits; uint16_t cell; };
+        std::vector<uint32_t> hist(65536, 0u);  // cleared sparsely through `bins`
         std::vector<uint8_t> lut_map(65536, 0u);
         std::vector<uint16_t> touched;
-        touched.reserve(4096);
-
-        struct Bin {
-            float val;
-            uint32_t cnt;
-            uint16_t bits;
-        };
         std::vector<Bin> bins;
-        std::vector<double> csum, wsum;
-        std::vector<double> cent(K);
-        std::vector<float> cent_f(K);
-
+        Kmeans1D km;
         for (size_t g = g0; g < g1; ++g) {
             const uint16_t * gsrc = src_f16 + g * gr * cols;
             const size_t n = gr * cols;
             touched.clear();
-            for (size_t i = 0; i < n; ++i) {
-                const uint16_t h = gsrc[i];
-                if (hist[h]++ == 0) touched.push_back(h);
-            }
+            for (size_t i = 0; i < n; ++i)
+                if (hist[gsrc[i]]++ == 0) touched.push_back(gsrc[i]);
             bins.clear();
-            bins.reserve(touched.size());
             for (uint16_t h : touched) {
-                bins.push_back({ f16_to_f32(h), hist[h], h });
+                bins.push_back({ f16_to_f32(h), hist[h], h, 0u });
                 hist[h] = 0;
             }
             std::sort(bins.begin(), bins.end(), [](const Bin & a, const Bin & b) { return a.val < b.val; });
             const size_t U = bins.size();
             uint16_t * glut = out_lut.data() + g * K;
             if (U <= K) {
-                for (size_t k = 0; k < K; ++k) {
-                    const size_t bi = k < U ? k : (U - 1);
-                    glut[k] = bins[bi].bits;
-                    if (k < U) lut_map[bins[bi].bits] = (uint8_t) k;
-                }
+                for (size_t k = 0; k < K; ++k) glut[k] = bins[std::min(k, U - 1)].bits;
+                for (size_t k = 0; k < U; ++k) lut_map[bins[k].bits] = (uint8_t) k;
             } else {
-                csum.resize(U);
-                wsum.resize(U);
-                double acc_c = 0.0, acc_w = 0.0;
+                // One cell per distinct value, or equal-width cells when a float source has more than kMaxCells.
+                const double lo = bins.front().val, width = ((double) bins.back().val - lo) / (double) kMaxCells;
+                km.C.assign(1, 0.0);
+                km.S.assign(1, 0.0);
+                km.Q.assign(1, 0.0);
+                size_t last_key = SIZE_MAX;
                 for (size_t i = 0; i < U; ++i) {
-                    acc_c += (double) bins[i].cnt;
-                    acc_w += (double) bins[i].cnt * (double) bins[i].val;
-                    csum[i] = acc_c;
-                    wsum[i] = acc_w;
-                }
-                // Quantile init spanning [0.05%, 99.95%] keeps both dense core and outlier tails covered.
-                for (uint32_t k = 0; k < K; ++k) {
-                    const double q = K > 1 ? (0.0005 + 0.999 * (double) k / (double) (K - 1)) : 0.5;
-                    const double target = q * acc_c;
-                    auto it = std::lower_bound(csum.begin(), csum.end(), target);
-                    const size_t idx = (it == csum.end()) ? (U - 1) : (size_t) (it - csum.begin());
-                    cent[k] = (double) bins[idx].val;
-                }
-                for (int iter = 0; iter < 16; ++iter) {
-                    size_t prev = 0;
-                    bool changed = false;
-                    for (uint32_t k = 0; k < K; ++k) {
-                        size_t end = U;
-                        if (k + 1 < K) {
-                            const float mid = (float) (0.5 * (cent[k] + cent[k + 1]));
-                            auto it = std::lower_bound(bins.begin() + (ptrdiff_t) prev, bins.end(), mid,
-                                                       [](const Bin & b, float m) { return b.val < m; });
-                            end = (size_t) (it - bins.begin());
-                        }
-                        if (end > prev) {
-                            const double tc = csum[end - 1] - (prev > 0 ? csum[prev - 1] : 0.0);
-                            const double tw = wsum[end - 1] - (prev > 0 ? wsum[prev - 1] : 0.0);
-                            if (tc > 0.0) {
-                                const double nc = tw / tc;
-                                if (fabs(nc - cent[k]) > 1e-6) changed = true;
-                                cent[k] = nc;
-                            }
-                        }
-                        prev = end;
+                    const double v = bins[i].val, c = bins[i].cnt;
+                    const size_t key = U <= kMaxCells ? i : std::min(kMaxCells - 1, (size_t) ((v - lo) / width));
+                    if (key != last_key) {
+                        km.C.push_back(km.C.back());
+                        km.S.push_back(km.S.back());
+                        km.Q.push_back(km.Q.back());
+                        last_key = key;
                     }
-                    if (!changed) break;
+                    km.C.back() += c;
+                    km.S.back() += c * v;
+                    km.Q.back() += c * v * v;
+                    bins[i].cell = (uint16_t) (km.C.size() - 2);
                 }
-                for (uint32_t k = 0; k < K; ++k) glut[k] = f32_to_f16((float) cent[k]);
-                std::sort(glut, glut + K, [](uint16_t a, uint16_t b) { return f16_to_f32(a) < f16_to_f32(b); });
-                for (uint32_t k = 0; k < K; ++k) cent_f[k] = f16_to_f32(glut[k]);
-                uint32_t cur = 0;
-                for (size_t i = 0; i < U; ++i) {
-                    const float v = bins[i].val;
-                    while (cur + 1 < K && fabsf(cent_f[cur + 1] - v) < fabsf(cent_f[cur] - v)) ++cur;
-                    lut_map[bins[i].bits] = (uint8_t) cur;
+                km.M = km.C.size() - 1;
+                std::vector<size_t> bounds;
+                if (km.M > K) {
+                    bounds = km.run(K);
+                } else {
+                    for (size_t k = 0; k <= km.M; ++k) bounds.push_back(k);
+                }
+                const size_t used = bounds.size() - 1;
+                for (size_t k = 0; k < K; ++k) {
+                    const size_t c = std::min(k, used - 1);
+                    glut[k] = f32_to_f16((float) ((km.S[bounds[c + 1]] - km.S[bounds[c]]) /
+                                                  (km.C[bounds[c + 1]] - km.C[bounds[c]])));
+                }
+                // Index by cluster membership, never by distance scan: equal centroids stay harmless.
+                size_t k = 0;
+                for (const Bin & b : bins) {
+                    while (b.cell >= bounds[k + 1]) ++k;
+                    lut_map[b.bits] = (uint8_t) k;
                 }
             }
             uint8_t * gdst = raw_idx.data() + g * gr * cols;
@@ -649,6 +689,14 @@ public:
         return f16_cache_[h] = nm;
     }
 
+    std::string c_i8(int8_t x) {
+        auto it = i8_cache_.find(x);
+        if (it != i8_cache_.end()) return it->second;
+        const std::string nm = next_name("cz");
+        emit_op("const", {}, { { nm, mil_dt::INT8, {} } }, nm, { { "val", val_i8_scalar(x) } });
+        return i8_cache_[x] = nm;
+    }
+
     std::string c_blob_f16(const uint16_t * data, const std::vector<int64_t> & dims) {
         size_t n = 1;
         for (int64_t d : dims) n *= (size_t) d;
@@ -659,12 +707,12 @@ public:
         return nm;
     }
 
-    // Emit a 4D [rows, cols, 1, 1] 1x1 conv weight in FP16, INT8 affine, or 4/6-bit LUT palettized form.
+    // Emit a 4D [rows, cols, 1, 1] 1x1 conv weight in FP16, INT8 affine, or 4/6/8-bit LUT palettized form.
     std::string c_weight_1x1(const uint16_t * data, int64_t rows, int64_t cols, WeightMode mode,
                              uint32_t lut_group, bool use_ios18) {
         const std::vector<int64_t> wshape = { rows, cols, 1, 1 };
         if (mode == WeightMode::Fp16) return c_blob_f16(data, wshape);
-        if (mode == WeightMode::Int8) {
+        if (mode == WeightMode::Int8 || mode == WeightMode::A8W8) {
             std::vector<int8_t> q;
             std::vector<uint16_t> sc;
             quantize_rows_int8(data, (size_t) rows, (size_t) cols, q, sc);
@@ -679,7 +727,7 @@ public:
                       { "zero_point", val_i8_scalar(0) } });
             return nm;
         }
-        const uint32_t nbits = (mode == WeightMode::Lut4) ? 4u : 6u;
+        const uint32_t nbits = (mode == WeightMode::Lut4) ? 4u : (mode == WeightMode::Lut6) ? 6u : 8u;
         const uint32_t K = 1u << nbits;
         const size_t group_rows = (use_ios18 && lut_group > 0) ? (size_t) lut_group : (size_t) rows;
         std::vector<uint8_t> packed;
@@ -688,8 +736,9 @@ public:
         palettize_lut_f16(data, (size_t) rows, (size_t) cols, nbits, group_rows, packed, lut, ngroups);
         const std::string nm = next_name("wl");
         if (use_ios18) {
-            const uint32_t bdt = (nbits == 4u) ? MilBlobWriter::kBlobUInt4 : MilBlobWriter::kBlobUInt6;
-            const int32_t mdt = (nbits == 4u) ? mil_dt::UINT4 : mil_dt::UINT6;
+            const uint32_t bdt = (nbits == 4u) ? MilBlobWriter::kBlobUInt4
+                               : (nbits == 6u) ? MilBlobWriter::kBlobUInt6 : MilBlobWriter::kBlobUInt8;
+            const int32_t mdt = (nbits == 4u) ? mil_dt::UINT4 : (nbits == 6u) ? mil_dt::UINT6 : mil_dt::UINT8;
             const uint64_t rem = ((uint64_t) rows * (uint64_t) cols * nbits) % 8u;
             const uint64_t pad_bits = rem ? (8u - rem) : 0u;
             const uint64_t ioff = blobs_.write_blob(bdt, packed.data(), packed.size(), pad_bits);
@@ -746,6 +795,17 @@ public:
         return nm;
     }
 
+    // int8 quantize -> dequantize pair with one scalar scale. The ANE compiler fuses dequantize -> conv ->
+    // (activation) -> quantize into its int8 x int8 datapath (M4 / A17 Pro and newer).
+    std::string op_qdq(const std::string & x, float scale, const std::vector<int64_t> & shape) {
+        const std::string sc = c_f16(scale), zp = c_i8(0), q = next_name("q"), dq = next_name("dq");
+        emit_op("quantize", { { "input", x }, { "scale", sc }, { "zero_point", zp }, { "output_dtype", c_str("int8") } },
+                { { q, mil_dt::INT8, shape } }, q);
+        emit_op("dequantize", { { "input", q }, { "scale", sc }, { "zero_point", zp } },
+                { { dq, mil_dt::FLOAT16, shape } }, dq);
+        return dq;
+    }
+
     std::string op_reshape(const std::string & x, const std::vector<int64_t> & shape) {
         std::vector<int32_t> s32;
         s32.reserve(shape.size());
@@ -776,14 +836,6 @@ public:
     std::string op_softmax(const std::string & x, const std::vector<int64_t> & shape) {
         const std::string nm = next_name("sm");
         emit_op("softmax", { { "x", x }, { "axis", c_i32(-1) } }, { { nm, mil_dt::FLOAT16, shape } }, nm);
-        return nm;
-    }
-
-    std::string op_pad(const std::string & x, const std::vector<int32_t> & pad, const std::vector<int64_t> & shape) {
-        const std::string nm = next_name("pad");
-        emit_op("pad",
-                { { "x", x }, { "pad", c_i32v(pad) }, { "mode", c_str("constant") }, { "constant_val", c_f16(0.f) } },
-                { { nm, mil_dt::FLOAT16, shape } }, nm);
         return nm;
     }
 
@@ -874,6 +926,7 @@ private:
     std::map<std::vector<int32_t>, std::string> i32v_cache_;
     std::string bool_cache_[2];
     std::map<uint16_t, std::string> f16_cache_;
+    std::map<int8_t, std::string> i8_cache_;
 };
 
 inline bool mkdir_p(const std::string & dir) {
@@ -910,7 +963,8 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
                                      uint32_t lut_group = 64,
                                      bool allow_ios18 = false,
                                      const EncoderConfig & cfg = EncoderConfig(),
-                                     const std::atomic<bool> * cancel = nullptr) {
+                                     const std::atomic<bool> * cancel = nullptr,
+                                     const float * a8_scales = nullptr) {
     auto cancelled = [&]() { return cancel && cancel->load(std::memory_order_relaxed); };
     if (cancelled()) return false;
     auto W = [&](const std::string & name) -> const uint16_t * {
@@ -923,9 +977,11 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
     const uint32_t Tmb = 8 * Tb, T1 = sub_len(Tmb), T2 = sub_len(T1), T3 = sub_len(T2);
     if (T3 != Tb || D % H != 0 || K % 2 != 1) return false;
     const uint32_t PT = 2 * Tb - 1;
-    const bool is_lut = (mode == WeightMode::Lut6 || mode == WeightMode::Lut4);
-    const bool use_ios18 = is_lut && allow_ios18 && lut_group > 0;
-    const bool per_tensor_lut = is_lut && !use_ios18;
+    const bool a8 = mode == WeightMode::A8W8;
+    if (a8 && !a8_scales) return false;
+    const bool use_ios18 = is_lut_mode(mode) && allow_ios18 && lut_group > 0;
+    // Separate Q / K / V convs when each needs its own palette or activation scale; otherwise one fused conv.
+    const bool split_qkv = a8 || (is_lut_mode(mode) && !use_ios18);
 
     const std::string data_dir = pkg_dir + "/Data/com.apple.CoreML";
     const std::string wt_dir = data_dir + "/weights";
@@ -986,7 +1042,7 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
 
     std::vector<float> lp_f32((size_t) D * D);
     std::vector<float> p_raw((size_t) PT * D);
-    std::vector<uint16_t> p_mat((size_t) H * hd * PT);
+    std::vector<uint16_t> p_mat((size_t) H * hd * 2 * Tb, 0u);
     std::vector<uint16_t> w_half((size_t) D * FF);
     std::vector<uint16_t> w_qkv((size_t) 3 * D * D);
     std::vector<uint16_t> b_qkv((size_t) 3 * D, 0u);
@@ -1019,18 +1075,26 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
             !nff2_w || !nff2_b || !ff2_1 || !ff2_2 || !no_w || !no_b)
             return false;
 
+        // In A8W8 mode every large conv reads and writes int8 activations; other modes pass through unchanged.
+        auto qd = [&](const std::string & t, A8Slot slot, int64_t ch) {
+            return a8 ? mb.op_qdq(t, a8_scales[l * kA8Slots + slot], { 1, ch, 1, Tb }) : t;
+        };
+
         // 1. Feed-forward 1 (0.5x residual folded into linear2 weights)
         std::string xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nff1_w, { D }), mb.c_blob_f16(nff1_b, { D }),
                                           { 1, D, 1, Tb });
+        xn = qd(xn, kA8Ff1In, D);
         std::string h = mb.op_conv1x1(xn, mb.c_weight_1x1(ff1_1, FF, D, mode, lut_group, use_ios18), "",
                                       { 1, FF, 1, Tb });
-        h = mb.op_unary("silu", h, { 1, FF, 1, Tb });
+        h = qd(mb.op_unary("silu", h, { 1, FF, 1, Tb }), kA8Ff1Mid, FF);
         for (size_t i = 0; i < (size_t) D * FF; ++i) w_half[i] = f32_to_f16(0.5f * f16_to_f32(ff1_2[i]));
         h = mb.op_conv1x1(h, mb.c_weight_1x1(w_half.data(), D, FF, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        h = qd(h, kA8Ff1Out, D);
         x = mb.op_binary("add", x, h, { 1, D, 1, Tb });
 
         // 2. RelPos Multi-Head Self-Attention (fused QKV, folded s_half and pos_bias_u, zero transposes)
         xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nsa_w, { D }), mb.c_blob_f16(nsa_b, { D }), { 1, D, 1, Tb });
+        xn = qd(xn, kA8AttIn, D);
         const size_t dd = (size_t) D * D;
         for (size_t i = 0; i < dd; ++i) w_qkv[i] = f32_to_f16(s_half * f16_to_f32(lq[i]));
         for (size_t i = 0; i < dd; ++i) w_qkv[dd + i] = f32_to_f16(s_half * f16_to_f32(lk[i]));
@@ -1040,14 +1104,15 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
             pb_diff[i] = f32_to_f16(s_half * (v - u));
         }
         std::string qu, k, v;
-        if (per_tensor_lut) {
-            // Keep unscaled V in its own per-tensor LUT so V's range does not stretch scaled Q/K.
-            std::string qk = mb.op_conv1x1(xn, mb.c_weight_1x1(w_qkv.data(), 2 * D, D, mode, lut_group, use_ios18),
-                                           mb.c_blob_f16(b_qkv.data(), { 2 * D }), { 1, 2 * D, 1, Tb });
-            auto qk_sp = mb.op_split(qk, 2, 1, { 1, D, 1, Tb });
-            qu = qk_sp[0];
-            k = qk_sp[1];
+        if (split_qkv) {
+            qu = mb.op_conv1x1(xn, mb.c_weight_1x1(w_qkv.data(), D, D, mode, lut_group, use_ios18),
+                               mb.c_blob_f16(b_qkv.data(), { D }), { 1, D, 1, Tb });
+            k = mb.op_conv1x1(xn, mb.c_weight_1x1(w_qkv.data() + dd, D, D, mode, lut_group, use_ios18), "",
+                              { 1, D, 1, Tb });
             v = mb.op_conv1x1(xn, mb.c_weight_1x1(lv, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+            qu = qd(qu, kA8Q, D);
+            k = qd(k, kA8K, D);
+            v = qd(v, kA8V, D);
         } else {
             memcpy(w_qkv.data() + 2 * dd, lv, dd * sizeof(uint16_t));
             std::string qkv = mb.op_conv1x1(xn, mb.c_weight_1x1(w_qkv.data(), 3 * D, D, mode, lut_group, use_ios18),
@@ -1065,7 +1130,8 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
         std::string v_h = mb.op_reshape(v, { 1, H, hd, Tb });
         std::string ac = mb.op_matmul(qu_h, k_h, true, false, { 1, H, Tb, Tb });
 
-        // Pre-project P_l = pos_emb @ linear_pos^T * s_half -> [1, H, hd, PT] (total scale s_half^2 = 1/sqrt(hd)).
+        // Pre-project P_l = pos_emb @ linear_pos^T * s_half -> [1, H, hd, 2 * Tb] (total scale 1/sqrt(hd)).
+        // Column 0 stays zero: it is the relative shift's left padding, so no pad op is needed at runtime.
         for (size_t i = 0; i < dd; ++i) lp_f32[i] = f16_to_f32(lp[i]);
 #ifdef __APPLE__
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) PT, (int) D, (int) D,
@@ -1084,12 +1150,11 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
         for (uint32_t hi = 0; hi < H; ++hi)
             for (uint32_t di = 0; di < hd; ++di)
                 for (uint32_t r = 0; r < PT; ++r)
-                    p_mat[((size_t) hi * hd + di) * PT + r] = f32_to_f16(p_raw[(size_t) r * D + hi * hd + di]);
+                    p_mat[((size_t) hi * hd + di) * 2 * Tb + r + 1] = f32_to_f16(p_raw[(size_t) r * D + hi * hd + di]);
 
-        std::string bd = mb.op_matmul(qv_h, mb.c_blob_f16(p_mat.data(), { 1, H, hd, PT }), true, false,
-                                      { 1, H, Tb, PT });
+        std::string bd = mb.op_matmul(qv_h, mb.c_blob_f16(p_mat.data(), { 1, H, hd, 2 * Tb }), true, false,
+                                      { 1, H, Tb, 2 * Tb });
         // Transformer-XL relative shift: bd[i, j] = bd_raw[i, Tb - 1 - i + j], matching pa.metal:354.
-        bd = mb.op_pad(bd, { 0, 0, 0, 0, 0, 0, 1, 0 }, { 1, H, Tb, 2 * Tb });
         bd = mb.op_reshape(bd, { 1, H, 2 * Tb, Tb });
         bd = mb.op_slice(bd, { 0, 0, 1, 0 }, { 1, (int32_t) H, (int32_t) (2 * Tb), (int32_t) Tb }, { 1, H, PT, Tb });
         bd = mb.op_reshape(bd, { 1, H, Tb, PT });
@@ -1099,17 +1164,29 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
         sc = mb.op_binary("add", sc, "att_bias", { 1, H, Tb, Tb });
         std::string probs = mb.op_softmax(sc, { 1, H, Tb, Tb });
         std::string ao = mb.op_matmul(v_h, probs, false, true, { 1, H, hd, Tb });
-        ao = mb.op_reshape(ao, { 1, D, 1, Tb });
+        ao = qd(mb.op_reshape(ao, { 1, D, 1, Tb }), kA8AttOutIn, D);
         ao = mb.op_conv1x1(ao, mb.c_weight_1x1(lo, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        ao = qd(ao, kA8AttOut, D);
         x = mb.op_binary("add", x, ao, { 1, D, 1, Tb });
 
         // 3. Convolution module (stays natively in [1, D, 1, Tb]: zero transposes, zero separate pad op)
         xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nc_w, { D }), mb.c_blob_f16(nc_b, { D }), { 1, D, 1, Tb });
-        std::string g = mb.op_conv1x1(xn, mb.c_weight_1x1(pw1, 2 * D, D, mode, lut_group, use_ios18), "",
-                                      { 1, 2 * D, 1, Tb });
-        auto gsp = mb.op_split(g, 2, 1, { 1, D, 1, Tb });
-        std::string glu = mb.op_binary("mul", gsp[0], mb.op_unary("sigmoid", gsp[1], { 1, D, 1, Tb }),
-                                       { 1, D, 1, Tb });
+        xn = qd(xn, kA8ConvIn, D);
+        std::string ga, gb;
+        if (a8) {
+            // Separate GLU halves: sigmoid output is always in [0, 1], so it takes a fixed 1/127 scale.
+            ga = mb.op_conv1x1(xn, mb.c_weight_1x1(pw1, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+            ga = qd(ga, kA8Glu, D);
+            gb = mb.op_conv1x1(xn, mb.c_weight_1x1(pw1 + dd, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+            gb = mb.op_qdq(mb.op_unary("sigmoid", gb, { 1, D, 1, Tb }), 1.f / 127.f, { 1, D, 1, Tb });
+        } else {
+            std::string g = mb.op_conv1x1(xn, mb.c_weight_1x1(pw1, 2 * D, D, mode, lut_group, use_ios18), "",
+                                          { 1, 2 * D, 1, Tb });
+            auto gsp = mb.op_split(g, 2, 1, { 1, D, 1, Tb });
+            ga = gsp[0];
+            gb = mb.op_unary("sigmoid", gsp[1], { 1, D, 1, Tb });
+        }
+        std::string glu = mb.op_binary("mul", ga, gb, { 1, D, 1, Tb });
         glu = mb.op_binary("mul", glu, "mask_enc", { 1, D, 1, Tb });
 
         for (uint32_t c = 0; c < D; ++c) {
@@ -1121,16 +1198,19 @@ inline bool build_parakeet_mlpackage(const std::string & pkg_dir, const uint16_t
         std::string cm = mb.op_conv2d(glu, mb.c_blob_f16(dw_folded.data(), { D, 1, 1, K }),
                                       mb.c_blob_f16(dw_bias.data(), { D }), 1, 1, 0, 0, kpad, kpad, (int32_t) D,
                                       { 1, D, 1, Tb });
-        cm = mb.op_unary("silu", cm, { 1, D, 1, Tb });
+        cm = qd(mb.op_unary("silu", cm, { 1, D, 1, Tb }), kA8ConvMid, D);
         cm = mb.op_conv1x1(cm, mb.c_weight_1x1(pw2, D, D, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        cm = qd(cm, kA8ConvOut, D);
         x = mb.op_binary("add", x, cm, { 1, D, 1, Tb });
 
         // 4. Feed-forward 2 (0.5x residual folded into linear2 weights) + final layer_norm
         xn = mb.op_layer_norm(x, 1, mb.c_blob_f16(nff2_w, { D }), mb.c_blob_f16(nff2_b, { D }), { 1, D, 1, Tb });
+        xn = qd(xn, kA8Ff2In, D);
         h = mb.op_conv1x1(xn, mb.c_weight_1x1(ff2_1, FF, D, mode, lut_group, use_ios18), "", { 1, FF, 1, Tb });
-        h = mb.op_unary("silu", h, { 1, FF, 1, Tb });
+        h = qd(mb.op_unary("silu", h, { 1, FF, 1, Tb }), kA8Ff2Mid, FF);
         for (size_t i = 0; i < (size_t) D * FF; ++i) w_half[i] = f32_to_f16(0.5f * f16_to_f32(ff2_2[i]));
         h = mb.op_conv1x1(h, mb.c_weight_1x1(w_half.data(), D, FF, mode, lut_group, use_ios18), "", { 1, D, 1, Tb });
+        h = qd(h, kA8Ff2Out, D);
         x = mb.op_binary("add", x, h, { 1, D, 1, Tb });
         x = mb.op_layer_norm(x, 1, mb.c_blob_f16(no_w, { D }), mb.c_blob_f16(no_b, { D }), { 1, D, 1, Tb });
         // Zero padded frames each layer so k/v stay finite and never produce 0*inf NaNs in attention.
@@ -1396,6 +1476,8 @@ inline WeightMode parse_weight_mode(const char * env_weights, const char * env_f
         }
         if (s == "fp16" || s == "f16") return WeightMode::Fp16;
         if (s == "int8" || s == "i8") return WeightMode::Int8;
+        if (s == "a8w8" || s == "w8a8") return WeightMode::A8W8;
+        if (s == "lut8" || s == "8bit" || s == "pal8") return WeightMode::Lut8;
         if (s == "lut6" || s == "6bit" || s == "pal6") return WeightMode::Lut6;
         if (s == "lut4" || s == "4bit" || s == "pal4") return WeightMode::Lut4;
     }
@@ -1616,11 +1698,11 @@ inline std::string cache_model_name(const std::string & base_path, WeightMode mo
     char fpbuf[24];
     snprintf(fpbuf, sizeof(fpbuf), "%016llx", (unsigned long long) weight_fp);
     std::string mtag = weight_mode_name(mode);
-    if ((mode == WeightMode::Lut6 || mode == WeightMode::Lut4) && use_ios18 && lut_group > 0) {
+    if (is_lut_mode(mode) && use_ios18 && lut_group > 0) {
         mtag += "g" + std::to_string(lut_group);
     }
     return base_path + ".ane." + mtag + ".b" + std::to_string(Tb) +
-           (include_encoder_out ? ".v2x." : ".v2.") + fpbuf + "." + os_ver + ".mlmodelc";
+           "." + kAneCacheVersion + (include_encoder_out ? "x." : ".") + fpbuf + "." + os_ver + ".mlmodelc";
 }
 
 }  // namespace pa_ane
