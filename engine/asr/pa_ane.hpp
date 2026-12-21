@@ -193,10 +193,10 @@ public:
             const double t_pred0 = steady_now();
             NSError * err = nil;
             id<MLFeatureProvider> out = [b.model predictionFromFeatures:b.feat_in options:b.pred_opts error:&err];
-            if (!out && b.pred_opts.outputBackings != nil) {
+            if (!out && b.pred_opts.outputBackings.count > 0) {
                 // Retry once without outputBackings if Core ML rejects surface backings on this OS.
                 err = nil;
-                b.pred_opts.outputBackings = nil;
+                b.pred_opts.outputBackings = @{};
                 out = [b.model predictionFromFeatures:b.feat_in options:b.pred_opts error:&err];
             }
             const double t_pred1 = steady_now();
