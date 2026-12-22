@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -43,21 +44,31 @@ public:
               const std::map<std::string, uint32_t> & woff, uint32_t max_frames,
               bool serve_mode, int explicit_bucket, bool has_metal_only_flags) {
         verbose_ = getenv("PA_VERBOSE") != nullptr && atoi(getenv("PA_VERBOSE")) != 0;
-        enabled_ = parse_ane_enabled(getenv("PA_ANE"), has_metal_only_flags);
-        if (!enabled_ || !wptr || wsize == 0) {
-            enabled_ = false;
-            return false;
-        }
+        const AneMode mode = parse_ane_mode(getenv("PA_ANE"), has_metal_only_flags);
+        char brand[128] = {};
+        size_t brand_len = sizeof(brand) - 1;
+        sysctlbyname("machdep.cpu.brand_string", brand, &brand_len, nullptr, 0);
+        const bool fast_int8 = has_fast_int8_ane(brand);
+        auto_ = mode == AneMode::Auto;
+        enabled_ = mode != AneMode::Off && wptr && wsize > 0 &&
+                   (!auto_ || (fast_int8 && max_frames >= kAutoMinFrames));
+        if (!enabled_) return false;
         const NSOperatingSystemVersion osv = NSProcessInfo.processInfo.operatingSystemVersion;
         macos_major_ = (int) osv.majorVersion;
         os_ver_ = macos_version_string(osv);
         const unsigned long long phys_mem = NSProcessInfo.processInfo.physicalMemory;
-        // Default to FP16 on >= 24 GB Macs (fastest compile and lowest latency) and INT8 on <= 16 GB Macs.
-        const bool low_mem = phys_mem < (24ULL << 30);
-        weight_mode_ = parse_weight_mode(getenv("PA_ANE_WEIGHTS"), getenv("PA_ANE_FP16"), low_mem);
+        // Chips without the int8 path fall back to FP16, or INT8 weights below 24 GB.
+        const WeightMode dflt = fast_int8 ? WeightMode::A8W8
+                              : phys_mem < (24ULL << 30) ? WeightMode::Int8 : WeightMode::Fp16;
+        weight_mode_ = parse_weight_mode(getenv("PA_ANE_WEIGHTS"), getenv("PA_ANE_FP16"), dflt);
         lut_group_ = parse_lut_group(getenv("PA_ANE_LUT_GROUP"));
         weight_fp_ = compute_weight_fp(wptr, wsize);
         if (weight_mode_ == WeightMode::A8W8 && weight_fp_ != kA8WeightFp) {
+            if (auto_) {
+                fprintf(stderr, "pa ane: no int8 activation scales for these weights; staying on Metal\n");
+                enabled_ = false;
+                return false;
+            }
             fprintf(stderr, "pa ane: no int8 activation scales for these weights; using int8 weights only\n");
             weight_mode_ = WeightMode::Int8;
         }
@@ -68,7 +79,7 @@ public:
 
         const bool sync_init = !serve_mode || parse_bool_env(getenv("PA_ANE_SYNC"), false);
 
-        std::vector<uint32_t> bts = parse_ane_buckets(getenv("PA_ANE_BUCKETS"), serve_mode ? max_frames : 1024u);
+        std::vector<uint32_t> bts = parse_ane_buckets(getenv("PA_ANE_BUCKETS"), serve_mode ? max_frames : 1024u, mode);
         if (!serve_mode) {
             // CLI single-shot: compile/load only the single bucket covering this clip.
             uint32_t chosen = 0;
@@ -142,7 +153,7 @@ public:
     // Non-blocking check: returns true only when a bucket covering Tv is already compiled on disk.
     // While first-launch compilation is still in progress, pa.mm stays on Metal with zero stall.
     bool can_run(uint32_t Tv) const {
-        if (!enabled_ || Tv == 0) return false;
+        if (!enabled_ || Tv == 0 || (auto_ && Tv < kAutoMinFrames)) return false;
         std::lock_guard<std::mutex> lk(mu_);
         const int idx = pick_bucket_locked(Tv);
         return idx >= 0 && buckets_[(size_t) idx].compiled && !buckets_[(size_t) idx].failed;
@@ -247,7 +258,7 @@ public:
 
     // Key-down prewarm (opcode 0xFFFFFFFC): reload the smallest cached bucket and run a wake ping asynchronously
     // so ANE wakes past its 5-6 s power-gating cliff while the user speaks without blocking 0xFFFFFFFC.
-    // Returns true if ANE is active for short windows (telling pa.mm not to MADV_WILLNEED Metal encoder weights).
+    // Returns true if ANE serves short windows (telling pa.mm not to MADV_WILLNEED Metal encoder weights).
     bool prewarm_async() {
         if (!enabled_) return false;
         int target_idx = -1;
@@ -266,7 +277,7 @@ public:
             }
         }
         if (target_idx < 0) return false;
-        if (!bg_queue_ || !bg_group_) return true;
+        if (!bg_queue_ || !bg_group_) return !auto_;
         dispatch_group_async(bg_group_, bg_queue_, ^{ @autoreleasepool {
             if (stop_.load(std::memory_order_relaxed)) return;
             bool need_load = false;
@@ -296,7 +307,7 @@ public:
                 (void) [b.model predictionFromFeatures:b.feat_in options:b.pred_opts error:&err];
             }
         } });
-        return true;
+        return !auto_;
     }
 
     // Return true if background Core ML work is still busy past the short grace period (caller may _exit(0)).
@@ -756,9 +767,10 @@ private:
             if (stop_.load(std::memory_order_relaxed) || trimmed_) continue;
             install_loaded_locked(i, loaded);
         }
-        // Release clean file-backed Metal encoder pages once all buckets finished reading wptr_.
+        // Release clean file-backed Metal encoder pages once all buckets finished reading wptr_. Auto keeps them:
+        // Metal still runs every window outside the auto range.
         std::lock_guard<std::mutex> lk(mu_);
-        if (wptr_file_backed_ && !advised_dontneed_ && !stop_.load(std::memory_order_relaxed)) {
+        if (wptr_file_backed_ && !auto_ && !advised_dontneed_ && !stop_.load(std::memory_order_relaxed)) {
             bool any_ok = false;
             for (const Bucket & b : buckets_)
                 if (b.compiled && !b.failed) { any_ok = true; break; }
@@ -777,6 +789,7 @@ private:
 
     EncoderConfig cfg_;
     bool enabled_ = false;
+    bool auto_ = false;
     bool verbose_ = false;
     WeightMode weight_mode_ = WeightMode::Fp16;
     uint32_t lut_group_ = 64;

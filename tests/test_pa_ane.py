@@ -79,31 +79,40 @@ int main(int argc, char ** argv) {
     const std::string mode = argv[1];
     if (mode == "selftest") {
         // Env & bucket helpers
-        assert(parse_ane_enabled(nullptr, false) == true);
-        assert(parse_ane_enabled("", false) == true);
-        assert(parse_ane_enabled("1", false) == true);
-        assert(parse_ane_enabled("0", false) == false);
-        assert(parse_ane_enabled("off", false) == false);
-        assert(parse_ane_enabled("FALSE", false) == false);
-        assert(parse_ane_enabled("no", false) == false);
-        assert(parse_ane_enabled("1", true) == false);
+        assert(parse_ane_mode(nullptr, false) == AneMode::Auto);
+        assert(parse_ane_mode("", false) == AneMode::Auto);
+        assert(parse_ane_mode("1", false) == AneMode::Force);
+        assert(parse_ane_mode("on", false) == AneMode::Force);
+        assert(parse_ane_mode("0", false) == AneMode::Off);
+        assert(parse_ane_mode("off", false) == AneMode::Off);
+        assert(parse_ane_mode("FALSE", false) == AneMode::Off);
+        assert(parse_ane_mode("no", false) == AneMode::Off);
+        assert(parse_ane_mode("1", true) == AneMode::Off);
+        assert(parse_ane_mode(nullptr, true) == AneMode::Off);
 
-        assert(parse_weight_mode(nullptr, nullptr, false) == WeightMode::Fp16);
-        assert(parse_weight_mode(nullptr, nullptr, true) == WeightMode::Int8);
-        assert(parse_weight_mode(nullptr, "1", true) == WeightMode::Fp16);
-        assert(parse_weight_mode(nullptr, "0", false) == WeightMode::Int8);
-        assert(parse_weight_mode("lut6", "1", false) == WeightMode::Lut6);
-        assert(parse_weight_mode("LUT4", nullptr, false) == WeightMode::Lut4);
-        assert(parse_weight_mode("int8", nullptr, false) == WeightMode::Int8);
-        assert(parse_weight_mode("a8w8", nullptr, false) == WeightMode::A8W8);
-        assert(parse_weight_mode("lut8", nullptr, true) == WeightMode::Lut8);
-        assert(parse_weight_mode("fp16", nullptr, true) == WeightMode::Fp16);
+        for (const char * b : { "Apple M4", "Apple M4 Max", "Apple M5 Pro", "Apple M10", "Apple A17 Pro", "Apple A18 Pro" })
+            assert(has_fast_int8_ane(b));
+        for (const char * b : { "Apple M1", "Apple M3 Max", "Apple M1 (Virtual)", "Apple A16", "Apple processor",
+                                "Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz", "" })
+            assert(!has_fast_int8_ane(b));
+        assert(!has_fast_int8_ane(nullptr));
+
+        assert(parse_weight_mode(nullptr, nullptr, WeightMode::A8W8) == WeightMode::A8W8);
+        assert(parse_weight_mode("", "", WeightMode::Int8) == WeightMode::Int8);
+        assert(parse_weight_mode(nullptr, "1", WeightMode::A8W8) == WeightMode::Fp16);
+        assert(parse_weight_mode(nullptr, "0", WeightMode::A8W8) == WeightMode::Int8);
+        assert(parse_weight_mode("lut6", "1", WeightMode::A8W8) == WeightMode::Lut6);
+        assert(parse_weight_mode("LUT4", nullptr, WeightMode::A8W8) == WeightMode::Lut4);
+        assert(parse_weight_mode("int8", nullptr, WeightMode::A8W8) == WeightMode::Int8);
+        assert(parse_weight_mode("a8w8", nullptr, WeightMode::A8W8) == WeightMode::A8W8);
+        assert(parse_weight_mode("lut8", nullptr, WeightMode::A8W8) == WeightMode::Lut8);
+        assert(parse_weight_mode("fp16", nullptr, WeightMode::A8W8) == WeightMode::Fp16);
         assert(parse_lut_group(nullptr) == 64u);
         assert(parse_lut_group("0") == 0u);
         assert(parse_lut_group("16") == 16u);
         assert(parse_lut_group("99999") == 4096u);
 
-        const auto def_b = parse_ane_buckets(nullptr, 1024);
+        const auto def_b = parse_ane_buckets(nullptr, 1024, AneMode::Force);
         assert(def_b.size() == 3 && def_b[0] == 32 && def_b[1] == 64 && def_b[2] == 192);
         assert(select_bucket(def_b, 0) == -1);
         assert(select_bucket(def_b, 15) == 0);
@@ -114,11 +123,14 @@ int main(int argc, char ** argv) {
         assert(select_bucket(def_b, 192) == 2);
         assert(select_bucket(def_b, 193) == -1);
 
-        const auto custom_b = parse_ane_buckets("16, 192, 32, 64, 64, 384, 9999", 512);
+        const auto custom_b = parse_ane_buckets("16, 192, 32, 64, 64, 384, 9999", 512, AneMode::Auto);
         assert(custom_b.size() == 4 && custom_b[0] == 32 && custom_b[1] == 64 && custom_b[2] == 192 && custom_b[3] == 384);
-        const auto small_cap = parse_ane_buckets(nullptr, 32);
+        const auto small_cap = parse_ane_buckets(nullptr, 32, AneMode::Force);
         assert(small_cap.size() == 1 && small_cap[0] == 32);
-        assert(parse_ane_buckets(nullptr, 24).empty());
+        assert(parse_ane_buckets(nullptr, 24, AneMode::Force).empty());
+        const auto auto_b = parse_ane_buckets(nullptr, 1024, AneMode::Auto);
+        assert(auto_b.size() == 1 && auto_b[0] == kAutoBucket && kAutoMinFrames <= kAutoBucket);
+        assert(parse_ane_buckets(nullptr, 128, AneMode::Auto).empty());
 
         assert(cache_model_name("/m/model.safetensors", WeightMode::Fp16, 64, false, false, 64, 0x1234abcdULL, "15.6.0") ==
                "/m/model.safetensors.ane.fp16.b64.v3.000000001234abcd.15.6.0.mlmodelc");

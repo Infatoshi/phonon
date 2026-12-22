@@ -1461,12 +1461,28 @@ inline bool parse_bool_env(const char * val, bool default_val) {
     return default_val;
 }
 
-inline bool parse_ane_enabled(const char * env_ane, bool has_metal_only_flags) {
-    if (has_metal_only_flags) return false;
-    return parse_bool_env(env_ane, true);
+// Auto runs only the windows where the ANE beats Metal; PA_ANE=1 forces it for every window, PA_ANE=0 disables it.
+enum class AneMode { Off, Auto, Force };
+
+// Auto range: a8w8 in a 192-frame bucket breaks even with Metal FP16 near 136 frames (interpolated from 15 and 188).
+constexpr uint32_t kAutoBucket = 192u;
+constexpr uint32_t kAutoMinFrames = 144u;
+
+inline AneMode parse_ane_mode(const char * env_ane, bool has_metal_only_flags) {
+    if (has_metal_only_flags || !parse_bool_env(env_ane, true)) return AneMode::Off;
+    return parse_bool_env(env_ane, false) ? AneMode::Force : AneMode::Auto;
 }
 
-inline WeightMode parse_weight_mode(const char * env_weights, const char * env_fp16, bool low_mem) {
+// The int8 x int8 convolution path exists from M4 and A17 Pro on. `brand` is sysctl machdep.cpu.brand_string.
+inline bool has_fast_int8_ane(const char * brand) {
+    const char * p = brand ? strstr(brand, "Apple ") : nullptr;
+    if (!p) return false;
+    p += 6;
+    if ((*p != 'M' && *p != 'A') || p[1] < '1' || p[1] > '9') return false;
+    return strtoul(p + 1, nullptr, 10) >= (*p == 'M' ? 4ul : 17ul);
+}
+
+inline WeightMode parse_weight_mode(const char * env_weights, const char * env_fp16, WeightMode default_mode) {
     if (env_weights && *env_weights) {
         std::string s;
         for (const char * p = env_weights; *p; ++p) {
@@ -1484,7 +1500,7 @@ inline WeightMode parse_weight_mode(const char * env_weights, const char * env_f
     if (env_fp16 && *env_fp16) {
         return parse_bool_env(env_fp16, false) ? WeightMode::Fp16 : WeightMode::Int8;
     }
-    return low_mem ? WeightMode::Int8 : WeightMode::Fp16;
+    return default_mode;
 }
 
 inline uint32_t parse_lut_group(const char * env_group) {
@@ -1497,7 +1513,7 @@ inline uint32_t parse_lut_group(const char * env_group) {
 }
 
 // Enforce >= 32 encoder frames (64 bytes in FP16 = ANE DMA row alignment) to avoid sub-64B quirks.
-inline std::vector<uint32_t> parse_ane_buckets(const char * env_buckets, uint32_t max_frames) {
+inline std::vector<uint32_t> parse_ane_buckets(const char * env_buckets, uint32_t max_frames, AneMode mode) {
     const uint32_t cap = std::min<uint32_t>(max_frames, 1024u);
     std::vector<uint32_t> out;
     if (cap < 32u) return out;
@@ -1512,6 +1528,8 @@ inline std::vector<uint32_t> parse_ane_buckets(const char * env_buckets, uint32_
             p = end;
             if (v >= 32ul && v <= cap) out.push_back((uint32_t) v);
         }
+    } else if (mode == AneMode::Auto) {
+        if (kAutoBucket <= cap) out.push_back(kAutoBucket);
     } else {
         for (uint32_t b : { 32u, 64u, 192u })
             if (b <= cap) out.push_back(b);
