@@ -167,6 +167,18 @@ def test_speech_up_to_key_up_still_gets_the_release_window():
     assert offset + seconds == len(audio) / RATE
 
 
+def test_an_empty_release_window_keeps_the_last_rounds_words():
+    audio = dictation(14.0)
+    asr = FakeASR(audio)
+    # rounds start at 0; the release window starts mid-recording and hears nothing
+    st = StreamTranscriber(lambda x, off: [] if off > 0 else asr(x, off), **SCHEME)
+    full = len(audio) // CHUNK * CHUNK
+    for off in range(0, full, CHUNK):
+        st.feed(audio[off : off + CHUNK])
+    assert st.finish(audio[full:]) == whole(audio[:full]) and not st.reused
+    assert " ".join(w for w, _ in st.final_words) == whole(audio[:full])
+
+
 def test_a_soft_word_after_the_last_round_blocks_the_reuse():
     # 4.8 s of whole chunks (the last round ends there), then a word ~24 dB under the speech in
     # the part only finish() sees: the VAD hears it even though it is under the fixed level

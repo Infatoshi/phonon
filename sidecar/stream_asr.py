@@ -574,7 +574,7 @@ class StreamTranscriber:
                 # the cut: it under-detects speech when its noise floor is at speech level.
                 rel = self._words(max(0, t_cut - self.rel_before_f), end)
                 pre_sel = select_words(words, pend, t_cut)
-                rel_sel = select_words(rel, t_cut, end)
+                rel_sel = select_words(rel, t_cut, end) or select_words(words, t_cut, end)
                 self.final_words = self._committed_words(k) + pre_sel + rel_sel
                 self.final_alternatives = (
                     self._committed_alternatives(k)
