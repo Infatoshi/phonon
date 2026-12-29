@@ -128,6 +128,8 @@ pub struct Plan {
     prefix: String,
     from_f: usize,
     end_f: usize,
+    /// The last round's words from `from_f` on, kept when the window hears none.
+    fallback: String,
 }
 
 fn select(words: &[Word], start_f: usize, end_f: usize) -> String {
@@ -282,6 +284,7 @@ impl Stream {
                             prefix: String::new(),
                             from_f: 0,
                             end_f: end,
+                            fallback: select(&r.words, 0, end),
                         },
                     );
                 }
@@ -295,6 +298,7 @@ impl Stream {
                         prefix,
                         from_f: t_cut,
                         end_f: end,
+                        fallback: select(&r.words, t_cut, end),
                     },
                 );
             }
@@ -307,16 +311,20 @@ impl Stream {
                 prefix,
                 from_f: self.pend,
                 end_f: end,
+                fallback: String::new(),
             },
         )
     }
 
     /// The final transcript from the release window's words.
     pub fn released(plan: &Plan, words: &[Word]) -> String {
-        join([
-            plan.prefix.as_str(),
-            select(words, plan.from_f, plan.end_f.max(plan.from_f) + 1).as_str(),
-        ])
+        let heard = select(words, plan.from_f, plan.end_f.max(plan.from_f) + 1);
+        let tail = if heard.is_empty() {
+            &plan.fallback
+        } else {
+            &heard
+        };
+        join([plan.prefix.as_str(), tail.as_str()])
     }
 
     /// Everything heard, for the WAV-less fallback and history.
@@ -413,6 +421,27 @@ mod tests {
                 assert_eq!(text, whole(s.seconds()));
             }
             Release::Reuse(_) => panic!("speech after the last round must be transcribed"),
+        }
+    }
+
+    #[test]
+    fn an_empty_release_window_keeps_the_last_rounds_words() {
+        // 6 s: the window is the whole recording; 12 s: it starts mid-recording
+        for chunks in [15, 30] {
+            let mut s = started();
+            let mut last = String::new();
+            for _ in 0..chunks {
+                s.push(&sound(true, 0.4));
+                if let Some(job) = s.next_round() {
+                    last = s.apply_round(&job, fake_words(&job));
+                }
+            }
+            s.push(&sound(true, 0.3));
+            let Release::Window(_, plan) = s.release() else {
+                panic!("speech to the end");
+            };
+            assert!(!last.is_empty());
+            assert_eq!(Stream::released(&plan, &[]), last);
         }
     }
 
