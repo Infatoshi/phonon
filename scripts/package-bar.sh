@@ -51,9 +51,15 @@ for sidecar in asr_server polish_server; do
 	cp "$project_dir/sidecar/$sidecar.py" "$staged_app/Contents/Resources/sidecar/$sidecar.py"
 	cp "$project_dir/sidecar/$sidecar.py.lock" "$staged_app/Contents/Resources/sidecar/$sidecar.py.lock"
 done
-# modules the two sidecars import (streaming refine: SPEC "Streaming refine")
-for module in linereader fast_tdt stream_asr stream_vad stream_decode stream_draft stream_refiner pa_client asr_terms asr_convert asr_uncertainty coherence_guard cache_gc model_pins refiner_prompt remote_asr; do
-	cp "$project_dir/sidecar/$module.py" "$staged_app/Contents/Resources/sidecar/$module.py"
+# every module the two sidecars import from their own directory, by glob rather than by
+# a list: a list once left streaming_asr out of the app, whose startup warmup then
+# failed for the missing module (the installed app logged it and fell back to Parakeet)
+for module_path in "$project_dir"/sidecar/*.py; do
+	module=$(basename "$module_path" .py)
+	case "$module" in
+	asr_server | polish_server) continue ;; # the two servers are staged above, with their locks
+	esac
+	cp "$module_path" "$staged_app/Contents/Resources/sidecar/$module.py"
 done
 cp "$project_dir/sidecar/model_pins.json" "$staged_app/Contents/Resources/sidecar/model_pins.json"
 mkdir -p "$staged_app/Contents/Resources/sidecar/models"
