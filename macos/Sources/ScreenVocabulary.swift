@@ -594,8 +594,9 @@ enum ScreenVocabularyReader {
     /// The policy half of the read: never Phonon itself, never an unidentified or private app.
     static func allows(pid: pid_t, bundleID: String?, denylist: [String], ownPID: pid_t) -> Bool {
         guard pid > 0, pid != ownPID else { return false }
-        guard let bundleID, !bundleID.isEmpty else { return false }
-        return !ContextPolicy.isDenied(bundleID: bundleID, host: nil, denylist: denylist)
+        let normalized = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !normalized.isEmpty else { return false }
+        return !ContextPolicy.isDenied(bundleID: normalized, host: nil, denylist: denylist)
     }
 
     /// Blocking AX; call off the main thread. Nil when refused or nothing was read.

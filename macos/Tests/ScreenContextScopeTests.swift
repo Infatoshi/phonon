@@ -9,11 +9,49 @@ final class ScreenWindowSelectorTests: XCTestCase {
 
     private func window(
         _ id: UInt32, pid: pid_t, bundle: String, _ frame: CGRect, layer: Int = 0,
-        title: String? = nil
+        alpha: Double = 1, title: String? = nil
     ) -> ScreenWindow {
         ScreenWindow(
-            id: id, pid: pid, bundleID: bundle, frame: frame, layer: layer, alpha: 1,
+            id: id, pid: pid, bundleID: bundle, frame: frame, layer: layer, alpha: alpha,
             title: title)
+    }
+
+    /// Exactly `minDisplayShare` of the display's cells: on a 6400 x 3600
+    /// display the grid is 100 x 100 points, so a 300 x 3100 window shows 3
+    /// whole columns by 31 whole rows = 93 of 2304 cells = 0.04036 (>= 0.04);
+    /// one row fewer is 90 cells = 0.03906 (< 0.04).
+    private let shareDisplay = ScreenDisplay(id: 1, frame: CGRect(x: 0, y: 0, width: 6400, height: 3600))
+
+    func testAlphaAtTheThresholdIsExcludedAndAboveItIsPicked() {
+        let dim = window(1, pid: 10, bundle: "a", shareDisplay.frame, alpha: 0.05)
+        let lit = window(2, pid: 20, bundle: "b", shareDisplay.frame, alpha: 0.051)
+        let picked = ScreenWindowSelector.visibleWindows(
+            windows: [dim, lit], displays: [shareDisplay], excluded: { _ in false })
+        XCTAssertEqual(picked[1]?.map(\.id), [2], "alpha <= 0.05 is invisible")
+    }
+
+    func testDisplayShareBoundaryAtExactlyTheThreshold() {
+        XCTAssertEqual(ScreenWindowSelector.minDisplayShare, 0.04)
+        let atThreshold = window(1, pid: 10, bundle: "a", CGRect(x: 0, y: 0, width: 300, height: 3100))
+        // Adjacent, not behind: only its own cell share can exclude it.
+        let belowThreshold = window(2, pid: 20, bundle: "b", CGRect(x: 300, y: 0, width: 300, height: 3000))
+        let picked = ScreenWindowSelector.visibleWindows(
+            windows: [atThreshold, belowThreshold], displays: [shareDisplay],
+            excluded: { _ in false })
+        XCTAssertEqual(picked[1]?.map(\.id), [1], "93/2304 cells >= 0.04 passes")
+    }
+
+    func testMinimumWindowSizeBoundaryIsInclusive() {
+        // On a 320 x 200 display a 160 x 100 window covers 25% of the grid.
+        // The two near-misses sit on their own uncovered quarters, so only
+        // the size gate can exclude them.
+        let display = ScreenDisplay(id: 1, frame: CGRect(x: 0, y: 0, width: 320, height: 200))
+        let exact = window(1, pid: 10, bundle: "a", CGRect(x: 0, y: 0, width: 160, height: 100))
+        let narrow = window(2, pid: 20, bundle: "b", CGRect(x: 160, y: 0, width: 159, height: 100))
+        let short = window(3, pid: 30, bundle: "c", CGRect(x: 0, y: 100, width: 160, height: 99))
+        let picked = ScreenWindowSelector.visibleWindows(
+            windows: [exact, narrow, short], displays: [display], excluded: { _ in false })
+        XCTAssertEqual(picked[1]?.map(\.id), [1], "160 x 100 passes, one point less in either dimension fails")
     }
 
     func testEachDisplayGetsTheWindowsThatOccupyIt() {
@@ -111,6 +149,59 @@ final class ScreenContextCollectionTests: XCTestCase {
         collection.markSeen(["10|1|lapis"])
         XCTAssertFalse(collection.wants("10|1|lapis"))
         XCTAssertEqual(collection.captures, 0)
+    }
+
+    func testAddAfterTheCaptureCapStillMarksKeysSeenButAddsNothing() {
+        var collection = ScreenContextCollection()
+        for index in 0..<ScreenContextCollection.maxCaptures {
+            XCTAssertEqual(collection.add(keys: ["k\(index)"], text: "line \(index)"), 1)
+        }
+        XCTAssertEqual(collection.captures, ScreenContextCollection.maxCaptures)
+        XCTAssertTrue(collection.isFull)
+        XCTAssertEqual(collection.add(keys: ["extra"], text: "extra line"), 0)
+        XCTAssertEqual(collection.captures, ScreenContextCollection.maxCaptures)
+        XCTAssertFalse(collection.text.contains("extra line"))
+        XCTAssertFalse(collection.wants("extra"), "the key is marked seen even when nothing is added")
+    }
+
+    func testAddAtTheExactCharacterCapThenOneLineOverFillsTheCollection() {
+        var collection = ScreenContextCollection()
+        let fullLine = String(repeating: "a", count: 23_999)  // 23_999 + 1 newline = cap
+        XCTAssertEqual(collection.add(keys: ["a"], text: fullLine), 1)
+        XCTAssertTrue(collection.isFull)
+        XCTAssertEqual(collection.add(keys: ["b"], text: "b"), 0, "nothing fits after the cap")
+        XCTAssertFalse(collection.text.contains("b"))
+    }
+
+    func testPromptTailKeepsBottomWordsAndSplitsOneLongLine() {
+        var collection = ScreenContextCollection()
+        collection.add(keys: ["a"], text: "one two three", isFocused: true)
+        collection.add(keys: ["b"], text: "four five", isFocused: true)
+        // Four words: the focused group keeps its last two lines' worth of
+        // words, splitting the older line and keeping its tail.
+        XCTAssertEqual(collection.activePromptText(maxWords: 4), "two three\nfour five")
+        XCTAssertEqual(collection.activePromptText(maxWords: 5), "one two three\nfour five")
+        XCTAssertEqual(collection.activePromptText(maxWords: 3), "three\nfour five")
+        XCTAssertEqual(collection.activePromptText(maxWords: 0), "")
+    }
+
+    func testDuplicateLedgerFinishClampsPendingAndIsCurrentUsesGeneration() {
+        var ledger = ScreenReadLedger()
+        let generation = ledger.generation
+        let token = ledger.begin()
+        XCTAssertEqual(token, generation)
+        XCTAssertTrue(ledger.isCurrent(ledger.generation))
+        XCTAssertEqual(ledger.pending, 1)
+        XCTAssertTrue(ledger.finish(token))
+        XCTAssertEqual(ledger.pending, 0)
+        // Generation-based finish accepts the current generation and clamps
+        // pending at 0 so duplicate completion never goes negative.
+        XCTAssertTrue(ledger.finish(token))
+        XCTAssertEqual(ledger.pending, 0)
+        ledger.reset()
+        XCTAssertFalse(ledger.isCurrent(generation))
+        XCTAssertTrue(ledger.isCurrent(ledger.generation))
+        XCTAssertFalse(ledger.finish(token))
     }
 }
 

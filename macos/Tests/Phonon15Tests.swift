@@ -82,6 +82,20 @@ final class ScreenVocabularyExtractorTests: XCTestCase {
         XCTAssertEqual(extract("the \(long) and FooBar"), ["FooBar"])
     }
 
+    func testTokenLengthLimitIsInclusiveAtThirtyTwo() {
+        let thirtyTwo = "X" + String(repeating: "y", count: 30) + "Z"
+        XCTAssertEqual(thirtyTwo.count, 32)
+        XCTAssertEqual(extract("we saw \(thirtyTwo) today"), [thirtyTwo])
+        let thirtyThree = "X" + String(repeating: "y", count: 31) + "Z"
+        XCTAssertEqual(thirtyThree.count, 33)
+        XCTAssertEqual(extract("we saw \(thirtyThree) today"), [])
+    }
+
+    func testDateAndRangeTokensAreFiltered() {
+        XCTAssertEqual(extract("due 2024-11-21 and 10-20 with OpenCode"), ["OpenCode"])
+        XCTAssertEqual(extract("the 10-20 range beside FooBar"), ["FooBar"])
+    }
+
     func testKnownTermsDroppedCaseInsensitively() {
         XCTAssertEqual(
             extract("FluidAudio and OpenCode and CUDA", known: ["fluidaudio", "CUDA"]),

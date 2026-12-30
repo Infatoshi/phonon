@@ -47,6 +47,33 @@ final class CaptureFramingTests: XCTestCase {
         XCTAssertNil(complete.append(Data("aaaaaaaaa\n".utf8)))
     }
 
+    func testExactLineLengthBoundaryIsAcceptedAndOneByteMoreOverflows() {
+        var exact = LineFramer(maxLineBytes: 8)
+        XCTAssertEqual(
+            exact.append(Data("12345678\n".utf8))?.map { String(decoding: $0, as: UTF8.self) },
+            ["12345678"])
+
+        // A line exactly at the limit may sit buffered before its newline.
+        var buffered = LineFramer(maxLineBytes: 8)
+        XCTAssertEqual(buffered.append(Data("12345678".utf8)), [])
+        XCTAssertNil(buffered.append(Data("9".utf8)), "one buffered byte over the limit overflows")
+
+        var over = LineFramer(maxLineBytes: 8)
+        XCTAssertNil(over.append(Data("123456789\n".utf8)))
+    }
+
+    func testNonFiniteAndOutOfRangeLevelsClampIntoUnitRange() {
+        XCTAssertEqual(CaptureProtocol.level(id: "nan", level: Double.nan)["level"] as? Double, 0)
+        // Any non-finite level (NaN or an infinity) reads as silence, 0.
+        XCTAssertEqual(CaptureProtocol.level(id: "inf", level: Double.infinity)["level"] as? Double, 0)
+        XCTAssertEqual(CaptureProtocol.level(id: "-inf", level: -Double.infinity)["level"] as? Double, 0)
+        XCTAssertEqual(CaptureProtocol.level(id: "over", level: 2)["level"] as? Double, 1)
+        XCTAssertEqual(CaptureProtocol.level(id: "under", level: -1)["level"] as? Double, 0)
+        XCTAssertEqual(
+            CaptureProtocol.level(id: "ok", level: 0.426)["level"] as? Double ?? -1, 0.426,
+            accuracy: 1e-9)
+    }
+
     func testEncodeIsOneCompactLineEvenWithNewlinesInText() throws {
         let data = CaptureProtocol.encode(
             CaptureProtocol.partial(id: "c1", seq: 3, text: "one\ntwo https://a.b/c"))
