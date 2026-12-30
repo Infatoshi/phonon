@@ -112,13 +112,14 @@ meaning. Output only the corrected text, as plain text.",
 }
 
 pub fn request_body(model: &str, system: &str, transcript: &str) -> Value {
+    // Omit `temperature` so serving endpoints apply their model-card sampling
+    // presets instead of forcing degenerate greedy `0`.
     json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": transcript},
         ],
-        "temperature": 0,
         "stream": false,
     })
 }
@@ -371,6 +372,15 @@ mod tests {
             .find(|l| l.starts_with("data-binary"))
             .unwrap();
         assert!(data.ends_with('"'));
+    }
+
+    #[test]
+    fn request_body_omits_temperature_so_endpoint_sampling_preset_applies() {
+        let body = request_body("m", "SYSTEM", "U");
+        assert!(
+            body.get("temperature").is_none(),
+            "must not force temperature: 0 on BYOK requests: {body}"
+        );
     }
 
     #[test]
