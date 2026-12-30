@@ -2222,9 +2222,10 @@ final class MicRecorder {
         return out
     }
 
-    nonisolated private static func writeWavPCM16(path: String, samples: [Float], sampleRate: Int)
-        throws
-    {
+    /// The encoder the bar and the graceful-stop recovery path share. Tests build
+    /// pending recovery audio with it too, so a header change cannot pass its own
+    /// validator while the engine rejects the bytes.
+    nonisolated static func wavPCM16(samples: [Float], sampleRate: Int) -> Data {
         let pcm = pcm16Data(samples)
         let dataSize = UInt32(pcm.count)
         let sampleRateU = UInt32(sampleRate)
@@ -2258,6 +2259,18 @@ final class MicRecorder {
         append("data")
         appendU32(dataSize)
         data.append(pcm)
+        return data
+    }
+
+    nonisolated static func wavData(from captured: CaptureBuffer) -> Data? {
+        guard !captured.isEmpty, captured.seconds >= 0.08 else { return nil }
+        return wavPCM16(samples: captured.mono16k(), sampleRate: 16_000)
+    }
+
+    nonisolated private static func writeWavPCM16(path: String, samples: [Float], sampleRate: Int)
+        throws
+    {
+        let data = wavPCM16(samples: samples, sampleRate: sampleRate)
         try data.write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
@@ -2762,6 +2775,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var engineRestartWork: DispatchWorkItem?
     private var terminating = false
     private var activeWavPath: String?
+    /// The retained `SIGTERM` source (`pkill -TERM -x PhononBar`) and the state of
+    /// the graceful stop it starts. The source is held strongly: a deallocated
+    /// signal source silently stops delivering.
+    private var gracefulStopSignal: DispatchSourceSignal?
+    /// A pending `SIGTERM` recording is being transcribed again after a relaunch.
+    private var recoveryInFlight = false
+    /// Set while a correction is allowed to settle (bounded): its final text goes
+    /// to the clipboard, not into whatever field has focus while the app quits.
+    private var gracefulStopDeadline: DispatchWorkItem?
+    private var gracefulStopFlags = GracefulStopFlags()
     private var insertionTarget: NSRunningApplication?
     /// Where this pass is going (app, browser site), and whether it is on the
     /// private list. Read off the main thread at key-down.
@@ -2957,6 +2980,141 @@ final class AppController: NSObject, NSApplicationDelegate {
         appStore.onShowUpdate = { [weak self] in self?.updates.showAvailable() }
         appStore.onCheckForUpdates = { [weak self] in self?.updates.check(manual: true) }
         updates.start()
+        installGracefulStopSignal()
+    }
+
+    /// `pkill -TERM -x PhononBar` finishes the pass in flight instead of losing it:
+    /// a recording is saved for the next launch, a correction waits (bounded) for
+    /// its text, and only then does the app quit. `SIGTERM`'s default handler is
+    /// ignored before the source resumes, so the process survives to run this.
+    private func installGracefulStopSignal() {
+        guard gracefulStopSignal == nil else { return }
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.handleGracefulStop() }
+        }
+        source.resume()
+        gracefulStopSignal = source
+    }
+
+    private func handleGracefulStop() {
+        if gracefulStopFlags.inFlight {
+            // A repeated SIGTERM is an unambiguous stop: do not wait on the
+            // correction's bounded deadline (or a flush) any longer.
+            gracefulStopDeadline?.cancel()
+            gracefulStopDeadline = nil
+            gracefulStopFlags.finish()
+            NSApp.terminate(nil)
+            return
+        }
+        gracefulStopFlags.begin()
+        switch GracefulStopPolicy.action(
+            enabled: appStore.settings.gracefulStop, isRecording: isRecording,
+            isPolishing: processing)
+        {
+        case .exitImmediately:
+            NSApp.terminate(nil)
+        case .flushRecordingAndExit:
+            flushRecordingForGracefulStop()
+        case let .waitForPolishThenExit(maxWaitSeconds):
+            armGracefulStopDeadline(maxWaitSeconds)
+        }
+    }
+
+    /// The pass in flight is corrected on the next launch, never pasted here: the
+    /// quit is already under way, so the field it would target may be gone.
+    private func flushRecordingForGracefulStop() {
+        let id = activeId ?? "p\(pass)"
+        isRecording = false
+        micSilenceCheck?.cancel()
+        stopLatchAutoStop()
+        stopScreenSwitchWatch()
+        if streamActive {
+            engine.send(["cmd": "stream_stop", "id": id])
+            streamActive = false
+        }
+        engine.send(["cmd": "dictation_end", "id": id])
+        ducker.stop()
+        recorder.endCapture(keepHardwareWarm: false)
+        meetings.dictationEnded()
+        let samples = recorder.takeSamples()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let wavData = MicRecorder.wavData(from: samples)
+            if let wavData {
+                let metadata = GracefulStopRecovery.RecoveryMetadata(
+                    createdAt: Date().timeIntervalSince1970, sampleRate: 16_000,
+                    passMode: "dictation", source: "sigterm")
+                if GracefulStopRecovery.savePendingAudio(
+                    wavData: wavData, metadata: metadata,
+                    in: PhononDataPaths.supportDirectory())
+                {
+                    NSLog("phonon graceful-stop: recording saved for the next launch")
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.state.fadeOut()
+                    self?.hideAfter(BarStages.fadeOutSeconds)
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    /// The correction's final text lands on the clipboard (readable once the app
+    /// is gone) whether the engine answers or the deadline fires first.
+    private func armGracefulStopDeadline(_ maxWaitSeconds: Double) {
+        gracefulStopFlags.armPolishWait()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.finishGracefulStop(final: self?.rawText ?? "")
+            }
+        }
+        gracefulStopDeadline = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + maxWaitSeconds, execute: work)
+    }
+
+    private func finishGracefulStop(final: String) {
+        gracefulStopDeadline?.cancel()
+        gracefulStopDeadline = nil
+        gracefulStopFlags.finish()
+        if !final.isEmpty {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(final, forType: .string)
+        }
+        NSApp.terminate(nil)
+    }
+
+    /// A recording saved by a `SIGTERM` is corrected now and its text goes to the
+    /// clipboard: after a relaunch there is no field to paste into safely, and the
+    /// user asked for the text, not a surprise insertion.
+    private func recoverPendingAudioIfNeeded() {
+        guard enginesReady, appStore.settings.gracefulStop, !gracefulStopFlags.inFlight,
+            !isRecording, !processing, activeId == nil
+        else { return }
+        guard let pending = GracefulStopRecovery.loadPending(
+            in: PhononDataPaths.supportDirectory())
+        else { return }
+        let id = GracefulStopRecovery.recoveryPassID
+        let directory = PhononDataPaths.corpus().appendingPathComponent(
+            "bar_\(GracefulStopRecovery.recoveryPassID)_\(Int(Date().timeIntervalSince1970 * 1000))"
+                + "_\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        let path: String
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+            path = directory.appendingPathComponent("audio.wav").path
+            try pending.wavData.write(to: URL(fileURLWithPath: path))
+        } catch {
+            NSLog("phonon recovery: writing pending audio failed: \(error.localizedDescription)")
+            return
+        }
+        activeId = id
+        processing = true
+        recoveryInFlight = true
+        showWorking()
+        engine.send(["cmd": "transcribe", "path": path, "id": id, "source": "bar"])
     }
 
     /// The dictation-start scan defers its prompt; show it once the pipeline is
@@ -3370,6 +3528,14 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func recoverFromEngineExit() {
         guard !terminating else { return }
         enginesReady = false
+        if recoveryInFlight {
+            // The recovery pass died with the engine: leave the pending pair on
+            // disk for the next engine ready instead of deleting it.
+            NSLog("phonon recovery: engine exit; pending audio kept for the next engine ready")
+            processing = false
+            activeId = nil
+            recoveryInFlight = false
+        }
         meetingTranscriber.setEngineReady(false)
         meetingCleaner.setEngineReady(false)
         appStore.engineReady = false
@@ -3438,6 +3604,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             }
             // Flush first-pass work that arrived early, earlier dictations first.
             run(earlier.engineReady())
+            recoverPendingAudioIfNeeded()
             if let pending = pendingTranscribe {
                 pendingTranscribe = nil
                 sendTranscribe(path: pending.path, id: pending.id)
@@ -3493,6 +3660,12 @@ final class AppController: NSObject, NSApplicationDelegate {
                 if text.isEmpty {
                     // Empty ASR — don't hang the loader forever.
                     NSLog("phonon: empty ASR for \(pid)")
+                    if id == GracefulStopRecovery.recoveryPassID {
+                        // The saved recording heard nothing: drop it, nothing to copy.
+                        recoveryInFlight = false
+                        activeId = nil
+                        GracefulStopRecovery.clearPending(in: PhononDataPaths.supportDirectory())
+                    }
                     clearScreenTerms()
                     processing = false
                     finishRecordingRetention()
@@ -3528,6 +3701,30 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let final = MacroBook.expand(
                     PreviewRevisionPolicy.safeFinalText(source: rawText, candidate: text),
                     macros: appStore.macros)
+                if gracefulStopFlags.polishPending {
+                    processing = false
+                    finishGracefulStop(final: final)
+                    return
+                }
+                if id == GracefulStopRecovery.recoveryPassID {
+                    // The relaunched pass: clipboard, not paste — the field that was
+                    // focused when the quit happened no longer exists.
+                    processing = false
+                    activeId = nil
+                    recoveryInFlight = false
+                    if !final.isEmpty {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(final, forType: .string)
+                    }
+                    engine.send(["cmd": "dictation_end", "id": id])
+                    // Settled: the pass is copied to the clipboard, so the pending
+                    // pair goes only now, after the recovery pass completed.
+                    GracefulStopRecovery.clearPending(in: PhononDataPaths.supportDirectory())
+                    finishRecordingRetention()
+                    state.fadeOut()
+                    hideAfter(BarStages.fadeOutSeconds)
+                    return
+                }
                 processing = false
                 if delivered != nil {
                     // Delivered, never inserted: no paste, no clipboard, no card, no
@@ -3691,6 +3888,17 @@ final class AppController: NSObject, NSApplicationDelegate {
             if isRecording { return }
             // Don't kill a queued first pass on boot-stream noise.
             if pendingTranscribe != nil { return }
+            if recoveryInFlight {
+                // The recovery pass failed: keep the pending pair on disk for the
+                // next engine ready instead of deleting it mid-recovery.
+                NSLog("phonon recovery: engine error; pending audio kept for the next engine ready")
+                processing = false
+                activeId = nil
+                recoveryInFlight = false
+                state.fadeOut()
+                hideAfter(BarStages.fadeOutSeconds)
+                return
+            }
             processing = false
             failDelivered(code: "engine")
             finishRecordingRetention()

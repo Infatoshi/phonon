@@ -71,6 +71,11 @@ struct NativeSettings: Codable, Equatable {
     var writingStyle: WritingStyle
     /// Streaming refine; nil leaves it to the engine (on with 16 GB or more).
     var streamRefine: Bool?
+    /// On a `SIGTERM` (a quit from `pkill -TERM -x PhononBar`), finish the pass in
+    /// flight: a recording is flushed to `pending-recovery.wav` and corrected on the
+    /// next launch; a correction waits (bounded) for its text. Off: `SIGTERM` quits
+    /// at once and the pass is lost.
+    var gracefulStop: Bool
     /// What the clipboard holds after a paste: the dictation (default, so ⌘V pastes it
     /// again) or what was copied before. Asked at first run with the privacy choices.
     var clipboardAfterPaste: ClipboardAfterPaste
@@ -120,6 +125,7 @@ struct NativeSettings: Codable, Equatable {
         case liveTextStyle = "live_text_style"
         case writingStyle = "writing_style"
         case streamRefine = "stream_refine"
+        case gracefulStop = "graceful_stop"
         case clipboardAfterPaste = "clipboard_after_paste"
         case showInDock = "show_in_dock"
         case showIdleCapsule = "show_idle_capsule"
@@ -158,6 +164,7 @@ struct NativeSettings: Codable, Equatable {
         liveTextStyle: LiveTextStyle = .fade,
         writingStyle: WritingStyle = .app,
         streamRefine: Bool? = nil,
+        gracefulStop: Bool = true,
         clipboardAfterPaste: ClipboardAfterPaste = .dictation,
         showInDock: Bool = true,
         showIdleCapsule: Bool = true,
@@ -194,6 +201,7 @@ struct NativeSettings: Codable, Equatable {
         self.liveTextStyle = liveTextStyle
         self.writingStyle = writingStyle
         self.streamRefine = streamRefine
+        self.gracefulStop = gracefulStop
         self.clipboardAfterPaste = clipboardAfterPaste
         self.showInDock = showInDock
         self.showIdleCapsule = showIdleCapsule
@@ -289,6 +297,8 @@ struct NativeSettings: Codable, Equatable {
             (try? values.decodeIfPresent(String.self, forKey: .writingStyle))
             .flatMap { $0 }.flatMap(WritingStyle.init(rawValue:)) ?? .app
         streamRefine = try? values.decodeIfPresent(Bool.self, forKey: .streamRefine)
+        // Absent means on: the behavior every install had before the setting existed.
+        gracefulStop = (try? values.decodeIfPresent(Bool.self, forKey: .gracefulStop)) ?? true
         clipboardAfterPaste =
             (try? values.decodeIfPresent(String.self, forKey: .clipboardAfterPaste))
             .flatMap { $0 }.flatMap(ClipboardAfterPaste.init(rawValue:)) ?? .dictation
