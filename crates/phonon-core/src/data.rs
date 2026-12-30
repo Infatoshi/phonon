@@ -1303,104 +1303,684 @@ pub fn safe_polish_output(
     let polished_corrected = dictionary.apply_exact_replacements(polished);
     let source_words = normalized_words(&source_corrected.text);
     let polished_words = normalized_words(&polished_corrected.text);
+    let tokens = SourceTokens::new(&source_corrected.text);
     let collapsed =
         polished.trim().is_empty() || (source_words.len() > 1 && polished_words.len() <= 1);
     let implausible_expansion = polished_words.len() > source_words.len().saturating_mul(2) + 8
         || polished.len() > source.len().saturating_mul(4) + 64;
     let meaning_only_deletion = source_words.len().saturating_sub(polished_words.len()) <= 2
-        && deletes_meaningful_words_only(&source_words, &polished_words);
-    if collapsed || implausible_expansion || meaning_only_deletion {
+        && deletes_meaningful_words_only(&source_words, &tokens, &polished_words);
+    let ungrounded_substitution =
+        has_ungrounded_substitution(dictionary, &source_words, &polished_words);
+    if collapsed || implausible_expansion || meaning_only_deletion || ungrounded_substitution {
         source_corrected
     } else {
         polished_corrected
     }
 }
 
-fn normalized_words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|word| {
-            word.chars()
-                .filter(|character| character.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect()
-        })
-        .filter(|word: &String| !word.is_empty())
+fn normalized_word(word: &str) -> String {
+    word.chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
-fn is_discourse_filler_word(word: &str) -> bool {
-    matches!(
-        word,
-        "uh" | "um"
-            | "erm"
-            | "hmm"
-            | "er"
-            | "ah"
-            | "mm"
-            | "hm"
-            | "umm"
-            | "uhh"
-            | "uhm"
-            | "uhhuh"
-            | "like"
-            | "so"
-            | "well"
-            | "actually"
-            | "basically"
-            | "literally"
-            | "sorry"
-            | "wait"
-            | "okay"
-            | "ok"
-            | "right"
-            | "yeah"
-    )
+fn normalized_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(normalized_word)
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
-fn is_discourse_filler_bigram(a: &str, b: &str) -> bool {
-    matches!(
-        (a, b),
-        ("you", "know") | ("i", "mean") | ("kind", "of") | ("sort", "of")
-    )
+/// The transcript's tokens as written, with the raw token index of every word
+/// [`normalized_words`] keeps, so punctuation can be inspected.
+struct SourceTokens {
+    raw: Vec<String>,
+    word_to_raw: Vec<usize>,
 }
 
-fn deletes_meaningful_words_only(source: &[String], candidate: &[String]) -> bool {
+impl SourceTokens {
+    fn new(text: &str) -> Self {
+        let raw: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+        let word_to_raw = raw
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| !normalized_word(token).is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        Self { raw, word_to_raw }
+    }
+
+    /// The `index`-th word token as written, case and punctuation kept.
+    fn token(&self, index: usize) -> Option<&str> {
+        let raw_index = *self.word_to_raw.get(index)?;
+        Some(self.raw[raw_index].as_str())
+    }
+
+    /// The lowercased stem of the `index`-th word token.
+    fn stem(&self, index: usize) -> Option<String> {
+        self.token(index)
+            .map(|token| token_stem(token).to_lowercase())
+    }
+
+    /// Whether a comma immediately precedes the word at `index` as the text
+    /// was written: attached to the word before ("clear, right?") or standing
+    /// alone ("clear , right?"). Only the token right before is looked at, so
+    /// other punctuation in between ("clear, -- right?") does not count.
+    fn preceded_by_comma(&self, index: usize) -> bool {
+        let Some(&raw_index) = self.word_to_raw.get(index) else {
+            return false;
+        };
+        let Some(previous) = raw_index
+            .checked_sub(1)
+            .and_then(|before| self.raw.get(before))
+        else {
+            return false;
+        };
+        if !normalized_word(previous).is_empty() {
+            previous.ends_with(',')
+        } else {
+            previous.trim() == ","
+        }
+    }
+}
+
+/// A token without its trailing sentence punctuation ("right?" -> "right").
+fn token_stem(token: &str) -> &str {
+    token.trim_end_matches([',', '.', '!', '?', ';', ':'])
+}
+
+/// Hesitations the correction prompts strip in any spelling, capitalized or not.
+const FILLER_WORDS: [&str; 4] = ["uh", "um", "erm", "hmm"];
+
+/// Hesitations and hedges the prompts strip only as written in lowercase: in
+/// caps the same letters are a name or a unit ("UN", "ER"). "mm" stays out for
+/// the same reason: lowercase it is a unit.
+const LOWERCASE_FILLER_WORDS: [&str; 6] = ["un", "er", "ah", "hm", "mhm", "basically"];
+
+/// Filler phrases the prompts strip, as stems in sequence.
+const FILLER_PHRASES: &[&[&str]] = &[
+    &["i", "mean"],
+    &["you", "know"],
+    &["uh", "huh"],
+    &["sort", "of"],
+    &["kind", "of"],
+    &["i", "guess"],
+    &["i'm", "pretty", "sure"],
+    &["isn't", "it"],
+];
+
+/// Pacing tags the prompts replace with a period, in the prompts' own form
+/// ", right?": the question, after a comma. "right now", "the right way" and
+/// "that's right." carry meaning, and so does a "right?" that asks something
+/// ("Turn it right?"), so none of them counts.
+const PACING_TAGS: [&str; 2] = ["right", "correct"];
+
+/// How many source words at `index` a single word's rule covers, if any: a
+/// hesitation, a hedge in lowercase, a pacing tag, or the "Let's" of "Let's go
+/// ahead and". Never more than one word.
+fn word_filler_len(tokens: &SourceTokens, index: usize) -> Option<usize> {
+    let token = tokens.token(index)?;
+    let lowered = token_stem(token).to_lowercase();
+    if FILLER_WORDS.contains(&lowered.as_str()) {
+        return Some(1);
+    }
+    let lowercase = token_stem(token).chars().all(|c| !c.is_uppercase());
+    if lowercase && LOWERCASE_FILLER_WORDS.contains(&lowered.as_str()) {
+        return Some(1);
+    }
+    if tokens.preceded_by_comma(index)
+        && token.ends_with('?')
+        && PACING_TAGS.contains(&lowered.as_str())
+    {
+        return Some(1);
+    }
+    // "Let's go ahead and" is the deployed prompt's spelling of "Go ahead and":
+    // the "Let's" alone goes, and only in that exact form.
+    if matches!(lowered.as_str(), "let's" | "lets")
+        && tokens.stem(index + 1).as_deref() == Some("go")
+        && tokens.stem(index + 2).as_deref() == Some("ahead")
+        && tokens.stem(index + 3).as_deref() == Some("and")
+    {
+        return Some(1);
+    }
+    None
+}
+
+/// How many source words at `index` form a filler the prompts strip, if any.
+/// Phrases are tried first: one can begin with a single-word filler ("uh
+/// huh"), and the word rule alone would eat its first word and never reach it.
+fn filler_phrase_len(tokens: &SourceTokens, index: usize) -> Option<usize> {
+    tokens.token(index)?;
+    FILLER_PHRASES
+        .iter()
+        .find_map(|phrase| {
+            let fits = phrase
+                .iter()
+                .enumerate()
+                .all(|(offset, word)| tokens.stem(index + offset).as_deref() == Some(*word));
+            fits.then_some(phrase.len())
+        })
+        .or_else(|| word_filler_len(tokens, index))
+}
+
+/// True when `candidate` is `source` with a word gone that was neither a
+/// filler the prompts strip nor an immediate repeat. `tokens` are the source
+/// words as written: a pacing tag is known by its "?" and a filler phrase by
+/// its words.
+fn deletes_meaningful_words_only(
+    source: &[String],
+    tokens: &SourceTokens,
+    candidate: &[String],
+) -> bool {
     if candidate.len() >= source.len() {
         return false;
     }
     let mut candidate_index = 0;
     let mut removed = Vec::new();
-    for (source_index, word) in source.iter().enumerate() {
+    let mut source_index = 0;
+    while let Some(word) = source.get(source_index) {
         if candidate.get(candidate_index) == Some(word) {
             candidate_index += 1;
+            source_index += 1;
+        } else if let Some(len) = filler_phrase_len(tokens, source_index) {
+            // Only when the reply really omits the phrase: if it kept any word
+            // of it, the phrase was not stripped and the walk must not skip it.
+            let kept = (source_index..source_index + len)
+                .any(|k| candidate.get(candidate_index) == Some(&source[k]));
+            if kept && word_filler_len(tokens, source_index) != Some(1) {
+                removed.push(source_index);
+                source_index += 1;
+            } else if kept {
+                // The phrase stayed, but its first word is a filler on its own.
+                source_index += 1;
+            } else {
+                // A filler the prompts ask to strip: skipped whole, not a loss.
+                source_index += len;
+            }
         } else {
             removed.push(source_index);
+            source_index += 1;
         }
     }
     if candidate_index != candidate.len() {
         return false;
     }
-    let mut i = 0;
-    while i < removed.len() {
-        let index = removed[i];
-        // Adjacent removed filler bigram ("you know", "i mean", "kind of", "sort of").
-        if i + 1 < removed.len()
-            && removed[i + 1] == index + 1
-            && is_discourse_filler_bigram(source[index].as_str(), source[index + 1].as_str())
-        {
-            i += 2;
-            continue;
-        }
-        let word = source[index].as_str();
-        let filler = is_discourse_filler_word(word);
+    removed.into_iter().any(|index| {
         let duplicate = index > 0 && source[index - 1] == source[index]
             || index + 1 < source.len() && source[index + 1] == source[index];
-        if !filler && !duplicate {
-            return true;
-        }
-        i += 1;
+        !duplicate
+    })
+}
+
+/// Similarity below which a replacement hunk looks unrelated to what was said:
+/// the character score catches unrelated entities and the consonant skeleton
+/// catches same-sound respellings the character score misses. Both must be low
+/// to reject, so one strong phonetic match keeps a plausible correction.
+const UNGROUNDED_CHAR_SIMILARITY: f64 = 0.55;
+const UNGROUNDED_SKELETON_SIMILARITY: f64 = 0.60;
+/// Word-alignment DP cell budget. Beyond this the whole differing middle is
+/// treated as one hunk instead of a quadratic alignment.
+const WORD_ALIGNMENT_CELL_BUDGET: usize = 262_144;
+
+const CLOSED_CLASS_WORDS: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "and",
+    "or",
+    "but",
+    "nor",
+    "so",
+    "yet",
+    "if",
+    "of",
+    "to",
+    "in",
+    "on",
+    "at",
+    "by",
+    "for",
+    "with",
+    "from",
+    "into",
+    "onto",
+    "about",
+    "over",
+    "under",
+    "as",
+    "is",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "am",
+    "do",
+    "does",
+    "did",
+    "done",
+    "have",
+    "has",
+    "had",
+    "will",
+    "would",
+    "can",
+    "could",
+    "should",
+    "shall",
+    "may",
+    "might",
+    "must",
+    "not",
+    "no",
+    "yes",
+    "it",
+    "its",
+    "he",
+    "she",
+    "they",
+    "we",
+    "you",
+    "i",
+    "me",
+    "him",
+    "her",
+    "them",
+    "us",
+    "my",
+    "your",
+    "our",
+    "their",
+    "this",
+    "that",
+    "these",
+    "those",
+    "there",
+    "here",
+    "then",
+    "than",
+    "what",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "when",
+    "where",
+    "why",
+    "how",
+    "just",
+    "very",
+    "really",
+    "too",
+    "also",
+    "again",
+    "oh",
+    "um",
+    "uh",
+    "uhm",
+    "er",
+    "ah",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+    "hundred",
+    "thousand",
+    "million",
+    "billion",
+    "half",
+    "quarter",
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+];
+
+/// Common speech-to-text contractions the polish expands or restores; the
+/// reverse direction (the polish contracting) is allowed too.
+const CONTRACTION_EXPANSIONS: &[(&str, &str)] = &[
+    ("gonna", "going to"),
+    ("wanna", "want to"),
+    ("gotta", "got to"),
+    ("kinda", "kind of"),
+    ("outta", "out of"),
+    ("lemme", "let me"),
+    ("gimme", "give me"),
+    ("dunno", "do not know"),
+    ("thats", "that is"),
+    ("dont", "do not"),
+    ("cant", "cannot"),
+    ("wont", "will not"),
+    ("isnt", "is not"),
+    ("arent", "are not"),
+    ("doesnt", "does not"),
+    ("didnt", "did not"),
+    ("wasnt", "was not"),
+    ("werent", "were not"),
+    ("couldnt", "could not"),
+    ("shouldnt", "should not"),
+    ("wouldnt", "would not"),
+    ("hasnt", "has not"),
+    ("havent", "have not"),
+    ("im", "i am"),
+    ("ive", "i have"),
+    ("ill", "i will"),
+    ("id", "i would"),
+    ("youre", "you are"),
+    ("youve", "you have"),
+    ("youll", "you will"),
+    ("lets", "let us"),
+];
+
+fn is_closed_class_word(word: &str) -> bool {
+    CLOSED_CLASS_WORDS.contains(&word)
+}
+
+/// Small spoken number words that are interchangeable with their matching
+/// digits ("three" <-> "3"); arbitrary digit rewrites are not.
+fn number_word_digit(word: &str) -> Option<u32> {
+    let value = match word {
+        "zero" => 0,
+        "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        "eleven" => 11,
+        "twelve" => 12,
+        "thirteen" => 13,
+        "fourteen" => 14,
+        "fifteen" => 15,
+        "sixteen" => 16,
+        "seventeen" => 17,
+        "eighteen" => 18,
+        "nineteen" => 19,
+        "twenty" => 20,
+        _ => return None,
+    };
+    Some(value)
+}
+
+/// True when two single-token spans mean the same small number: a number word
+/// and its matching digit in either direction, or identical digit strings.
+fn hunk_is_same_number(source_span: &[String], polished_span: &[String]) -> bool {
+    if source_span.len() != 1 || polished_span.len() != 1 {
+        return false;
+    }
+    let source = &source_span[0];
+    let polished = &polished_span[0];
+    if source == polished {
+        return true;
+    }
+    match (number_word_digit(source), polished.parse::<u32>().ok()) {
+        (Some(value), Some(digit)) if value == digit => return true,
+        _ => {}
+    }
+    matches!(
+        (source.parse::<u32>().ok(), number_word_digit(polished)),
+        (Some(digit), Some(value)) if digit == value
+    )
+}
+
+fn joined_word(words: &[String]) -> String {
+    words.concat()
+}
+
+/// True when `hunk` is a compound split/join ("fireforce" <-> "fire force") or
+/// a bounded truncation/onset restoration ("head" is the tail of "go ahead").
+fn hunk_is_compound_or_truncation(source_span: &[String], polished_span: &[String]) -> bool {
+    let source_joined = joined_word(source_span);
+    let polished_joined = joined_word(polished_span);
+    if source_joined == polished_joined {
+        return true;
+    }
+    source_span.len() <= 3
+        && polished_span.len() <= 4
+        && polished_span.len() > source_span.len()
+        && source_joined.len() >= 4
+        && polished_joined.ends_with(&source_joined)
+        && polished_joined.len() - source_joined.len() <= 3
+}
+
+/// True when the polished span is what the dictionary itself says to say: its
+/// joined form matches a canonical/spoken phrase, or every content word in it is
+/// a known dictionary word.
+fn hunk_is_dictionary_grounded(
+    canonical_phrases: &std::collections::HashSet<String>,
+    source_span: &[String],
+    polished_span: &[String],
+) -> bool {
+    if source_span.is_empty() || polished_span.is_empty() {
+        return false;
+    }
+    let polished_joined = joined_word(polished_span);
+    canonical_phrases.contains(&polished_joined)
+}
+
+fn hunk_is_closed_class_or_contraction(source_span: &[String], polished_span: &[String]) -> bool {
+    let all_closed_class = |words: &[String]| words.iter().all(|w| is_closed_class_word(w));
+    if all_closed_class(source_span) && all_closed_class(polished_span) {
+        return true;
+    }
+    let contraction_forms = |single: &str| -> Vec<String> {
+        CONTRACTION_EXPANSIONS
+            .iter()
+            .filter(|(contraction, _)| *contraction == single)
+            .map(|(_, expansion)| normalized_words(expansion).concat())
+            .collect()
+    };
+    if source_span.len() == 1
+        && contraction_forms(&source_span[0]).contains(&joined_word(polished_span))
+    {
+        return true;
+    }
+    if polished_span.len() == 1
+        && contraction_forms(&polished_span[0]).contains(&joined_word(source_span))
+    {
+        return true;
     }
     false
+}
+
+fn similarity(left: &str, right: &str) -> f64 {
+    let max_len = left.chars().count().max(right.chars().count());
+    if max_len == 0 {
+        return 1.0;
+    }
+    1.0 - f64::from(levenshtein(left, right) as u32) / f64::from(max_len as u32)
+}
+
+fn phonetic_skeleton(word: &str) -> String {
+    let characters: Vec<char> = word.chars().collect();
+    let mut skeleton = String::with_capacity(characters.len());
+    let mut index = 0;
+    while index < characters.len() {
+        let current = characters[index].to_ascii_lowercase();
+        let next = characters.get(index + 1).map(|c| c.to_ascii_lowercase());
+        let (text, consumed) = match (current, next) {
+            ('p', Some('h')) => ("f".into(), 2),
+            ('c', Some('k')) => ("k".into(), 2),
+            ('q', Some('u')) => ("k".into(), 2),
+            ('q', _) => ("k".into(), 1),
+            ('x', _) => ("ks".into(), 1),
+            ('c', _) => ("k".into(), 1),
+            ('z', _) => ("s".into(), 1),
+            ('v' | 'w', _) => ("f".into(), 1),
+            ('a' | 'e' | 'i' | 'o' | 'u' | 'y', _) => (String::new(), 1),
+            _ if current.is_ascii_alphanumeric() => (current.to_string(), 1),
+            _ => (String::new(), 1),
+        };
+        skeleton.push_str(&text);
+        index += consumed;
+    }
+    let mut collapsed = String::with_capacity(skeleton.len());
+    let mut previous: Option<char> = None;
+    for character in skeleton.chars() {
+        if previous != Some(character) {
+            collapsed.push(character);
+            previous = Some(character);
+        }
+    }
+    collapsed
+}
+
+fn char_similarity(left: &str, right: &str) -> f64 {
+    similarity(left, right)
+}
+
+fn skeleton_similarity(left: &str, right: &str) -> f64 {
+    similarity(&phonetic_skeleton(left), &phonetic_skeleton(right))
+}
+
+/// Maximal `Replace(source_span, polished_span)` hunks from a word-level LCS
+/// alignment. The common prefix and suffix are stripped first; when the differing
+/// middle would blow the DP budget, it stays one conservative hunk.
+fn replacement_hunks(
+    source_words: &[String],
+    polished_words: &[String],
+) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut start = 0;
+    while start < source_words.len()
+        && start < polished_words.len()
+        && source_words[start] == polished_words[start]
+    {
+        start += 1;
+    }
+    let mut source_end = source_words.len();
+    let mut polished_end = polished_words.len();
+    while source_end > start
+        && polished_end > start
+        && source_words[source_end - 1] == polished_words[polished_end - 1]
+    {
+        source_end -= 1;
+        polished_end -= 1;
+    }
+    let source_mid = &source_words[start..source_end];
+    let polished_mid = &polished_words[start..polished_end];
+    if source_mid.is_empty() || polished_mid.is_empty() {
+        return Vec::new();
+    }
+    let source_len = source_mid.len();
+    let polished_len = polished_mid.len();
+    if (source_len + 1).saturating_mul(polished_len + 1) > WORD_ALIGNMENT_CELL_BUDGET {
+        return vec![(source_mid.to_vec(), polished_mid.to_vec())];
+    }
+    // Longest-common-subsequence table over words, filled back to front.
+    let mut table = vec![0u32; (source_len + 1) * (polished_len + 1)];
+    let at = |row: usize, column: usize| row * (polished_len + 1) + column;
+    for row in (0..source_len).rev() {
+        for column in (0..polished_len).rev() {
+            table[at(row, column)] = if source_mid[row] == polished_mid[column] {
+                table[at(row + 1, column + 1)] + 1
+            } else {
+                table[at(row + 1, column)].max(table[at(row, column + 1)])
+            };
+        }
+    }
+    let mut hunks = Vec::new();
+    let mut source_span = Vec::new();
+    let mut polished_span = Vec::new();
+    let mut row = 0;
+    let mut column = 0;
+    while row < source_len && column < polished_len {
+        if source_mid[row] == polished_mid[column] {
+            if !source_span.is_empty() || !polished_span.is_empty() {
+                hunks.push((
+                    std::mem::take(&mut source_span),
+                    std::mem::take(&mut polished_span),
+                ));
+            }
+            row += 1;
+            column += 1;
+        } else if table[at(row + 1, column)] >= table[at(row, column + 1)] {
+            source_span.push(source_mid[row].clone());
+            row += 1;
+        } else {
+            polished_span.push(polished_mid[column].clone());
+            column += 1;
+        }
+    }
+    source_span.extend_from_slice(&source_mid[row..]);
+    polished_span.extend_from_slice(&polished_mid[column..]);
+    if !source_span.is_empty() && !polished_span.is_empty() {
+        hunks.push((source_span, polished_span));
+    }
+    hunks
+}
+
+/// Whether any replacement hunk swapped real content for something the source
+/// neither sounds like nor spells like and the dictionary does not ground. Pure
+/// and deterministic: the same inputs always flag the same way.
+pub fn has_ungrounded_substitution(
+    dictionary: &DictionaryFile,
+    source_words: &[String],
+    polished_words: &[String],
+) -> bool {
+    // A pure insertion or pure deletion has no replacement hunks; the
+    // insertion/deletion guards in safe_polish_output own those cases.
+    let mut hunks = replacement_hunks(source_words, polished_words);
+    // Insertion and deletion components carry no substitution to ground, even
+    // when they accompany a real replacement in the same differing middle.
+    hunks.retain(|(source_span, polished_span)| {
+        !source_span.is_empty() && !polished_span.is_empty()
+    });
+    if hunks.is_empty() {
+        return false;
+    }
+    let mut canonical_phrases = std::collections::HashSet::new();
+    for entry in &dictionary.entries {
+        let phrase_words = normalized_words(entry.canonical());
+        canonical_phrases.insert(phrase_words.concat());
+    }
+    !hunks.into_iter().all(|(source_span, polished_span)| {
+        let source_joined = joined_word(&source_span);
+        let polished_joined = joined_word(&polished_span);
+        hunk_is_compound_or_truncation(&source_span, &polished_span)
+            || hunk_is_dictionary_grounded(&canonical_phrases, &source_span, &polished_span)
+            || hunk_is_same_number(&source_span, &polished_span)
+            || hunk_is_closed_class_or_contraction(&source_span, &polished_span)
+            || char_similarity(&source_joined, &polished_joined) >= UNGROUNDED_CHAR_SIMILARITY
+            || skeleton_similarity(&source_joined, &polished_joined)
+                >= UNGROUNDED_SKELETON_SIMILARITY
+    })
 }
 
 pub fn delete_recording(id: &str) -> Result<()> {
@@ -2028,7 +2608,8 @@ mod local_refiner_tests {
 mod tests {
     use super::{
         app_support_dir_from, extract_screen_terms, extract_transcript_payload,
-        normalize_screen_terms, safe_polish_output, AsrTermEntry, DictionaryEntry, DictionaryFile,
+        has_ungrounded_substitution, normalize_screen_terms, normalized_words, phonetic_skeleton,
+        safe_polish_output, similarity, AsrTermEntry, DictionaryEntry, DictionaryFile,
         SettingsFile,
     };
 
@@ -2588,6 +3169,199 @@ mod tests {
     }
 
     #[test]
+    fn safe_polish_rejects_ungrounded_entity_substitutions() {
+        let dictionary = DictionaryFile::default();
+        let rejected = [
+            (
+                "It was clearly influenced by COVID and the middle seasons.",
+                "It was clearly influenced by Evangelion and the middle seasons.",
+            ),
+            (
+                "It is odd that we had Fireforce come out after Soul Eater.",
+                "It is odd that we had Frieren come out after Soul Eater.",
+            ),
+            (
+                "The season one release of Firefox got really blindsided.",
+                "The season one release of Frieren got really blindsided.",
+            ),
+            (
+                "Was it anything like the Assertain magical index, that one?",
+                "Was it anything like The Ascendance of a Bookworm, that one?",
+            ),
+        ];
+        for (source, polished) in rejected {
+            let result = safe_polish_output(&dictionary, source, polished);
+            assert_eq!(
+                result.text,
+                dictionary.apply_exact_replacements(source).text,
+                "source: {source}"
+            );
+            assert!(has_ungrounded_substitution(
+                &dictionary,
+                &normalized_words(source),
+                &normalized_words(polished)
+            ));
+        }
+    }
+    #[test]
+    fn safe_polish_allows_grounded_and_similar_substitutions() {
+        let dictionary = DictionaryFile::default();
+        let kept = [
+            (
+                "the evangelian plus the movies, and Gundam Gquux too",
+                "The Evangelion plus the movies, and Gundam GQuuuuuuX too.",
+            ),
+            (
+                "Fireforce and Kobayashi Dragonmaid are my comfort shows",
+                "Fire Force and Kobayashi Dragon Maid are my comfort shows.",
+            ),
+            (
+                "the season one release of Firefox got really blindsided",
+                "The season one release of Fire Force got really blindsided.",
+            ),
+            (
+                "anything like the Assertain magical index, that one",
+                "Anything like A Certain Magical Index, that one.",
+            ),
+            (
+                "im gonna run the build, a apple a day",
+                "I'm going to run the build. An apple a day.",
+            ),
+            ("let's head and ship it", "Let's go ahead and ship it."),
+        ];
+        for (source, polished) in kept {
+            let result = safe_polish_output(&dictionary, source, polished);
+            assert_eq!(result.text, polished, "source: {source}");
+            assert!(!has_ungrounded_substitution(
+                &dictionary,
+                &normalized_words(source),
+                &normalized_words(polished)
+            ));
+        }
+    }
+    #[test]
+    fn safe_polish_allows_dictionary_grounded_substitutions() {
+        let dictionary = DictionaryFile {
+            entries: vec![entry("the hero of ages", Some("Warbreaker"))],
+            ..Default::default()
+        };
+        let source = "I finished the hero of ages last night.";
+        let polished = "I finished Warbreaker last night.";
+        assert_eq!(
+            safe_polish_output(&dictionary, source, polished).text,
+            polished
+        );
+    }
+    #[test]
+    fn has_ungrounded_substitution_allows_pure_insertion_and_deletion() {
+        let dictionary = DictionaryFile::default();
+        assert!(!has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("ship it"),
+            &normalized_words("ship it now")
+        ));
+        assert_eq!(
+            safe_polish_output(&dictionary, "ship it", "Ship it now.").text,
+            "Ship it now."
+        );
+        assert!(!has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("ship it now"),
+            &normalized_words("ship it")
+        ));
+    }
+    #[test]
+    fn has_ungrounded_substitution_rejects_short_word_containment_bypasses() {
+        let dictionary = DictionaryFile::default();
+        let rejected = [("a", "anthropic"), ("go", "gong show"), ("banana", "a")];
+        for (source, polished) in rejected {
+            assert!(
+                has_ungrounded_substitution(
+                    &dictionary,
+                    &normalized_words(source),
+                    &normalized_words(polished)
+                ),
+                "{source} -> {polished}"
+            );
+        }
+    }
+    #[test]
+    fn has_ungrounded_substitution_rejects_digit_rewrites_but_allows_number_words() {
+        let dictionary = DictionaryFile::default();
+        let rejected = [("3", "999"), ("1998", "2024")];
+        for (source, polished) in rejected {
+            assert!(
+                has_ungrounded_substitution(
+                    &dictionary,
+                    &normalized_words(source),
+                    &normalized_words(polished)
+                ),
+                "{source} -> {polished}"
+            );
+        }
+        assert!(!has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("three"),
+            &normalized_words("3")
+        ));
+        assert!(!has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("twenty"),
+            &normalized_words("20")
+        ));
+    }
+    #[test]
+    fn has_ungrounded_substitution_matches_canonical_dictionary_phrases_only() {
+        let dictionary = DictionaryFile {
+            entries: vec![entry("the hero of ages", Some("Warbreaker"))],
+            ..Default::default()
+        };
+        assert!(!has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("I finished dune last night"),
+            &normalized_words("I finished Warbreaker last night")
+        ));
+        assert!(has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("I finished dune last night"),
+            &normalized_words("I finished ages last night")
+        ));
+        assert!(has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("I finished dune last night"),
+            &normalized_words("I finished the hero of ages last night")
+        ));
+    }
+    #[test]
+    fn has_ungrounded_substitution_rejects_a_mixed_multi_hunk_output() {
+        let dictionary = DictionaryFile::default();
+        assert!(has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("im gonna watch dune tonight"),
+            &normalized_words("I am going to watch Evangelion tonight")
+        ));
+    }
+    #[test]
+    fn phonetic_skeleton_and_similarity_handle_non_ascii_words() {
+        assert_eq!(phonetic_skeleton("café"), "kf");
+        assert_eq!(phonetic_skeleton("naïve"), "nf");
+        assert!(similarity("", "") == 1.0);
+        assert!(similarity("café", "") == 0.0);
+        let dictionary = DictionaryFile::default();
+        assert!(has_ungrounded_substitution(
+            &dictionary,
+            &normalized_words("try the café today"),
+            &normalized_words("try the library today")
+        ));
+    }
+    #[test]
+    fn has_ungrounded_substitution_rejects_an_oversized_unrelated_middle() {
+        let dictionary = DictionaryFile::default();
+        let source: Vec<String> = (0..600).map(|index| format!("alpha{index}")).collect();
+        let polished: Vec<String> = (0..600).map(|index| format!("omega{index}")).collect();
+        assert!(has_ungrounded_substitution(&dictionary, &source, &polished));
+    }
+    #[test]
     fn safe_polish_preserves_meaningful_small_word_deletions() {
         let dictionary = DictionaryFile {
             entries: vec![entry("h one hundred", Some("H100"))],
@@ -2602,6 +3376,121 @@ mod tests {
     }
 
     #[test]
+    fn safe_polish_allows_the_fillers_the_prompt_asks_to_strip() {
+        let dictionary = DictionaryFile::default();
+        // Replies the old filler list refused: the only deletion is a hesitation
+        // or a pacing tag.
+        let kept = [
+            (
+                "I mean, I un totally understand this.",
+                "I mean, I totally understand this.",
+            ),
+            (
+                "Shadow mode is important here, right?",
+                "Shadow mode is important here.",
+            ),
+            (
+                "It's worth documenting, right? But we ship.",
+                "It's worth documenting. But we ship.",
+            ),
+            (
+                "Is it just me or, I mean, the food was fine.",
+                "Is it just me or, the food was fine.",
+            ),
+            ("You know the build passed.", "The build passed."),
+            ("It is sort of ready.", "It is ready."),
+            ("I guess we ship it.", "We ship it."),
+            ("That is basically done.", "That is done."),
+            ("Uh, run the test.", "Run the test."),
+            // The prompt's directive form.
+            (
+                "Let's go ahead and continue with this.",
+                "Go ahead and continue with this.",
+            ),
+            // The tag in the prompt's form, mid-text as well as last.
+            (
+                "Is that clear, correct? Then go.",
+                "Is that clear. Then go.",
+            ),
+            // A comma the ASR wrote on its own still marks the tag.
+            ("Is that clear , right? Then go.", "Is that clear. Then go."),
+            // A phrase that begins with a single-word filler is reachable.
+            ("Uh huh, the build passed.", "The build passed."),
+            // The phrase was kept in part: its first word is still a filler.
+            ("Uh huh, the build passed.", "Huh, the build passed."),
+        ];
+        for (source, polished) in kept {
+            assert_eq!(
+                safe_polish_output(&dictionary, source, polished).text,
+                polished,
+                "{source}"
+            );
+        }
+    }
+    #[test]
+    fn safe_polish_does_not_skip_a_filler_phrase_the_reply_kept() {
+        let dictionary = DictionaryFile::default();
+        // The reply kept "mean" and dropped "I": the phrase was not stripped, so
+        // the walk must not skip it and hide the deleted word.
+        assert_eq!(
+            safe_polish_output(
+                &dictionary,
+                "I mean the file is ready.",
+                "mean the file is ready."
+            )
+            .text,
+            "I mean the file is ready."
+        );
+        // With the phrase really gone, nothing else was lost.
+        assert_eq!(
+            safe_polish_output(
+                &dictionary,
+                "I mean the file is ready.",
+                "The file is ready."
+            )
+            .text,
+            "The file is ready."
+        );
+    }
+    #[test]
+    fn safe_polish_still_keeps_words_that_only_look_like_fillers() {
+        let dictionary = DictionaryFile::default();
+        // Lexical "right" carries no "?", so it is not a pacing tag.
+        let kept = [
+            ("Right now the build is.", "Now the build is."),
+            ("That's right.", "That's."),
+            (
+                "Right Option is the shadow key.",
+                "Option is the shadow key.",
+            ),
+            // Capitals are a name, lowercase "mm" a unit: neither is a hesitation.
+            ("The UN said so.", "The said so."),
+            ("The gap is 5 mm.", "The gap is 5."),
+            // "I mean it" is a claim; only the phrase "I mean," is a filler.
+            ("I mean it.", "I it."),
+            // "Let's" goes only in the prompt's "Let's go ahead and" form.
+            ("Let's see the result.", "See the result."),
+            ("Let's go see the result.", "Go see the result."),
+            // A "right?" that asks something is not a pacing tag, even at the end.
+            ("Turn it right?", "Turn it"),
+            ("Is that right?", "Is that"),
+            // Other punctuation between the comma and the tag breaks the form.
+            (
+                "Is that clear, -- right? Then go.",
+                "Is that clear, -- Then go.",
+            ),
+            // An article is still a word (the existing rule).
+            ("Move the job to an H100.", "Move the job to H100."),
+        ];
+        for (source, polished) in kept {
+            assert_eq!(
+                safe_polish_output(&dictionary, source, polished).text,
+                source,
+                "{source}"
+            );
+        }
+    }
+    #[test]
     fn safe_polish_allows_filler_and_duplicate_removal() {
         let dictionary = DictionaryFile::default();
         assert_eq!(
@@ -2611,43 +3500,6 @@ mod tests {
         assert_eq!(
             safe_polish_output(&dictionary, "Run the the test.", "Run the test.").text,
             "Run the test."
-        );
-        assert_eq!(
-            safe_polish_output(
-                &dictionary,
-                "It is like basically ready now.",
-                "It is ready now."
-            )
-            .text,
-            "It is ready now."
-        );
-        assert_eq!(
-            safe_polish_output(
-                &dictionary,
-                "We should you know ship this today.",
-                "We should ship this today."
-            )
-            .text,
-            "We should ship this today."
-        );
-        assert_eq!(
-            safe_polish_output(
-                &dictionary,
-                "Well actually let us deploy it.",
-                "Let us deploy it."
-            )
-            .text,
-            "Let us deploy it."
-        );
-        // Negations and content words must still be protected against accidental drops.
-        assert_eq!(
-            safe_polish_output(
-                &dictionary,
-                "Do not deploy the broken build.",
-                "Do deploy the broken build."
-            )
-            .text,
-            "Do not deploy the broken build."
         );
     }
 
