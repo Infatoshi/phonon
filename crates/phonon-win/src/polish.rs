@@ -698,7 +698,13 @@ fn gpu_server(
     if budget.is_zero() {
         return Err("no time left in the GPU budget".into());
     }
-    let listing = device_listing(server, &target.env, workdir, budget).unwrap_or_default();
+    // A failed listing is not an empty one: the runtime not answering
+    // `--list-devices` is reported as such, before the selection is resolved
+    // against it, so the user is not told their card is missing when the
+    // Vulkan runtime could not enumerate devices at all.
+    let listing = device_listing(server, &target.env, workdir, budget).ok_or_else(|| {
+        format!("could not list {kind} devices (the runtime did not answer --list-devices)")
+    })?;
     if let Some(name) = target.pinned {
         if !crate::backends::listing_matches(&listing, name) {
             return Err(format!("does not list the chosen {name} alone"));
@@ -1824,6 +1830,42 @@ mod tests {
         ] {
             std::fs::write(root.join(NUMBER_PASS_FILE), text).unwrap();
             assert_eq!(number_pass_on_in(&root), on, "{text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A runtime that does not answer `--list-devices` fails the GPU try with
+    /// the listing error, not an empty listing that hides the chosen card.
+    #[cfg(unix)]
+    #[test]
+    fn failed_listing_is_an_error_not_an_empty_one() {
+        let root = std::env::temp_dir().join(format!("phonon-win-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // A server that cannot be started is the runtime not answering
+        // `--list-devices`, so `device_listing` yields None.
+        let server = root.join("missing-server");
+        for kind in ["Vulkan", "CUDA"] {
+            let target = Target {
+                kind,
+                env: Vec::new(),
+                pinned: None,
+            };
+            let Err(error) = gpu_server(
+                &server,
+                &target,
+                Path::new("model"),
+                1,
+                &root,
+                Instant::now() + GPU_STEP,
+                None,
+            ) else {
+                panic!("a failed listing started a GPU server");
+            };
+            assert!(
+                error.contains(&format!("could not list {kind} devices")),
+                "{error}"
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }
