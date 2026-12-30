@@ -1060,11 +1060,13 @@ impl SettingsFile {
         let path = settings_path()?;
         if path.is_file() {
             let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            let mut settings: Self = serde_json::from_slice(&bytes)
+            let settings: Self = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {}", path.display()))?;
-            // Older files gain the native app's current schema; a newer file
-            // written by a future app is preserved, never clamped down.
-            settings.schema_version = settings.schema_version.max(SETTINGS_SCHEMA_VERSION);
+            // The stored version stays as written: the native app migrates
+            // pre-v4 textbox and pre-v3 meeting settings from it, and stamping 4
+            // over a legacy file would skip those upgrades permanently. A newer
+            // version written by a future app is likewise preserved, never
+            // clamped down.
             write_json_atomic(&path, &settings)?;
             return Ok(settings);
         }
@@ -1178,6 +1180,21 @@ pub fn register_recording(audio_path: &Path, source: &str) -> Result<RecordingMe
     Ok(metadata)
 }
 
+fn validate_recording_id(id: &str) -> Result<()> {
+    let single_normal_component = matches!(
+        Path::new(id).components().collect::<Vec<_>>()[..],
+        [std::path::Component::Normal(_)]
+    );
+    if id.trim().is_empty()
+        || !single_normal_component
+        || id.contains(['/', '\\', '\0', ':'])
+        || id.ends_with(['.', ' '])
+    {
+        bail!("invalid recording id: {id:?}");
+    }
+    Ok(())
+}
+
 pub fn import_recording(
     audio_path: &Path,
     id: &str,
@@ -1185,9 +1202,7 @@ pub fn import_recording(
     final_transcript: &str,
     recorded_at: Option<String>,
 ) -> Result<(RecordingMetadata, bool)> {
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id == "." || id == ".." {
-        bail!("invalid recording id: {id:?}");
-    }
+    validate_recording_id(id)?;
     if !audio_path.is_file() {
         bail!("audio file not found: {}", audio_path.display());
     }
@@ -1214,6 +1229,7 @@ pub fn load_recording(path: &Path) -> Result<RecordingMetadata> {
 }
 
 pub fn save_recording(metadata: &RecordingMetadata) -> Result<()> {
+    validate_recording_id(&metadata.id)?;
     let path = corpus_dir()?.join(&metadata.id).join("metadata.json");
     write_json_atomic(&path, metadata)
 }
@@ -1242,9 +1258,7 @@ pub fn list_recordings() -> Result<Vec<RecordingMetadata>> {
 }
 
 pub fn load_recording_by_id(id: &str) -> Result<RecordingMetadata> {
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id == "." || id == ".." {
-        bail!("invalid recording id: {id:?}");
-    }
+    validate_recording_id(id)?;
     let path = corpus_dir()?.join(id).join("metadata.json");
     if !path.is_file() {
         bail!("recording not found: {id}");
@@ -1407,9 +1421,7 @@ fn deletes_meaningful_words_only(source: &[String], candidate: &[String]) -> boo
 }
 
 pub fn delete_recording(id: &str) -> Result<()> {
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id == "." || id == ".." {
-        bail!("invalid recording id: {id:?}");
-    }
+    validate_recording_id(id)?;
     let directory = corpus_dir()?.join(id);
     let metadata = directory.join("metadata.json");
     if !metadata.is_file() {
@@ -2031,8 +2043,8 @@ mod local_refiner_tests {
 mod tests {
     use super::{
         app_support_dir_from, extract_screen_terms, extract_transcript_payload,
-        load_recording_by_id, normalize_screen_terms, safe_polish_output, AsrTermEntry,
-        DictionaryEntry, DictionaryFile, SettingsFile, SETTINGS_SCHEMA_VERSION,
+        load_recording_by_id, normalize_screen_terms, safe_polish_output, validate_recording_id,
+        AsrTermEntry, DictionaryEntry, DictionaryFile, SettingsFile, SETTINGS_SCHEMA_VERSION,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2816,19 +2828,30 @@ mod tests {
     }
 
     #[test]
-    fn load_or_create_upgrades_old_settings_schemas_and_preserves_newer_ones() {
-        for schema in [1u32, 2] {
-            with_isolated_data_dir(&format!("settings-up-{schema}"), |dir| {
+    fn load_or_create_preserves_stored_settings_schema_for_native_migrations() {
+        for (schema, legacy_keys) in [
+            (0u32, r#""textbox_context":false,"meeting_capture":false"#),
+            (1, r#""textbox_context":false,"meeting_capture":false"#),
+            (2, r#""textbox_context":false"#),
+            (3, r#""textbox_context":false"#),
+        ] {
+            with_isolated_data_dir(&format!("settings-legacy-{schema}"), |dir| {
                 fs::write(
                     dir.join("settings.json"),
-                    format!(r#"{{"schema_version":{schema}}}"#),
+                    format!(r#"{{"schema_version":{schema},{legacy_keys}}}"#),
                 )
                 .unwrap();
                 let settings = SettingsFile::load_or_create().unwrap();
-                assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
+                // The native app migrates from the stored version; stamping a
+                // newer one here would turn legacy defaults into opt-outs.
+                assert_eq!(settings.schema_version, schema);
                 let written: serde_json::Value =
                     serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
-                assert_eq!(written["schema_version"], SETTINGS_SCHEMA_VERSION);
+                assert_eq!(written["schema_version"], schema);
+                assert_eq!(written["textbox_context"], false);
+                if written.get("meeting_capture").is_some() {
+                    assert_eq!(written["meeting_capture"], false);
+                }
             });
         }
         with_isolated_data_dir("settings-newer", |dir| {
@@ -2839,13 +2862,51 @@ mod tests {
                 serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
             assert_eq!(written["schema_version"], 9);
         });
+        with_isolated_data_dir("settings-fresh", |dir| {
+            let settings = SettingsFile::load_or_create().unwrap();
+            assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
+            let written: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(written["schema_version"], SETTINGS_SCHEMA_VERSION);
+        });
     }
 
     #[test]
     fn load_recording_by_id_rejects_invalid_and_path_traversal_ids() {
-        for id in ["", ".", "..", "a/b", "a\\b", "../escape", "sub/../escape"] {
+        for id in [
+            "",
+            " ",
+            ".",
+            "..",
+            ".. ",
+            "...",
+            "a/b",
+            "a\\b",
+            "../escape",
+            "sub/../escape",
+            "D:other",
+            "C:foo",
+            "\\\\server\\share",
+            "bad\0id",
+            "foo.",
+            "foo ",
+        ] {
+            assert!(validate_recording_id(id).is_err(), "{id:?} accepted");
             let error = load_recording_by_id(id).unwrap_err().to_string();
             assert!(error.contains("invalid recording id"), "{id}: {error}");
+            let error = super::delete_recording(id).unwrap_err().to_string();
+            assert!(error.contains("invalid recording id"), "{id}: {error}");
+            let error = super::import_recording(Path::new("unused.wav"), id, "test", "", None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("invalid recording id"), "{id}: {error}");
+            let metadata =
+                super::RecordingMetadata::new(id.to_string(), "test", "audio.wav".into());
+            let error = super::save_recording(&metadata).unwrap_err().to_string();
+            assert!(error.contains("invalid recording id"), "{id}: {error}");
+        }
+        for id in ["recording-123", "bar_1735573490123_4242", "legacy_clip1"] {
+            assert!(validate_recording_id(id).is_ok(), "{id:?} rejected");
         }
     }
 
