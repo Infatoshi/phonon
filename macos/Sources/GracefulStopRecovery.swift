@@ -17,6 +17,36 @@ enum GracefulStopPolicy {
         if isPolishing { return .waitForPolishThenExit(maxWaitSeconds: polishMaxWaitSeconds) }
         return .exitImmediately
     }
+
+    /// A `SIGTERM` while a stop is already in flight is an unambiguous demand
+    /// to stop now: abandon the bounded wait instead of ignoring the signal.
+    static func repeatedSignalAction() -> Action {
+        .exitImmediately
+    }
+}
+
+/// The in-flight state of a graceful stop, as pure value state so tests can pin
+/// flag clearing and repeated-`SIGTERM` handling without launching the app.
+struct GracefulStopFlags: Equatable {
+    var inFlight = false
+    /// A correction is being given its bounded wait; its final text goes to the
+    /// clipboard when it lands.
+    var polishPending = false
+
+    mutating func begin() {
+        inFlight = true
+    }
+
+    mutating func armPolishWait() {
+        inFlight = true
+        polishPending = true
+    }
+
+    /// The stop completed (or was cut short): nothing stays in flight, so a
+    /// later pass is never misrouted to the clipboard and recovery is allowed.
+    mutating func finish() {
+        self = GracefulStopFlags()
+    }
 }
 
 /// The audio a `SIGTERM` interrupted, written under Application Support and

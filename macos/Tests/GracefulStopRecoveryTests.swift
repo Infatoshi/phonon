@@ -57,6 +57,36 @@ final class GracefulStopRecoveryTests: XCTestCase {
             .waitForPolishThenExit(maxWaitSeconds: 8.0))
     }
 
+    func testRepeatedSignalExitsImmediately() {
+        XCTAssertEqual(GracefulStopPolicy.repeatedSignalAction(), .exitImmediately)
+    }
+
+    // MARK: In-flight flags
+
+    func testFlagsBeginInFlight() {
+        var flags = GracefulStopFlags()
+        XCTAssertFalse(flags.inFlight)
+        flags.begin()
+        XCTAssertTrue(flags.inFlight)
+        XCTAssertFalse(flags.polishPending)
+    }
+
+    func testFlagsArmPolishWait() {
+        var flags = GracefulStopFlags()
+        flags.armPolishWait()
+        XCTAssertTrue(flags.inFlight)
+        XCTAssertTrue(flags.polishPending)
+    }
+
+    func testFlagsClearOnFinish() {
+        var flags = GracefulStopFlags()
+        flags.armPolishWait()
+        flags.finish()
+        XCTAssertEqual(flags, GracefulStopFlags())
+        XCTAssertFalse(flags.inFlight)
+        XCTAssertFalse(flags.polishPending)
+    }
+
     // MARK: Persistence
 
     func testRoundTripReturnsExactWavAndMetadata() throws {

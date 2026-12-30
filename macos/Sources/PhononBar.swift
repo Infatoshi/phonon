@@ -2779,13 +2779,12 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// the graceful stop it starts. The source is held strongly: a deallocated
     /// signal source silently stops delivering.
     private var gracefulStopSignal: DispatchSourceSignal?
-    private var gracefulStopInFlight = false
     /// A pending `SIGTERM` recording is being transcribed again after a relaunch.
     private var recoveryInFlight = false
     /// Set while a correction is allowed to settle (bounded): its final text goes
     /// to the clipboard, not into whatever field has focus while the app quits.
-    private var gracefulStopPolishPending = false
     private var gracefulStopDeadline: DispatchWorkItem?
+    private var gracefulStopFlags = GracefulStopFlags()
     private var insertionTarget: NSRunningApplication?
     /// Where this pass is going (app, browser site), and whether it is on the
     /// private list. Read off the main thread at key-down.
@@ -3000,8 +2999,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func handleGracefulStop() {
-        guard !gracefulStopInFlight else { return }
-        gracefulStopInFlight = true
+        if gracefulStopFlags.inFlight {
+            // A repeated SIGTERM is an unambiguous stop: do not wait on the
+            // correction's bounded deadline (or a flush) any longer.
+            gracefulStopDeadline?.cancel()
+            gracefulStopDeadline = nil
+            gracefulStopFlags.finish()
+            NSApp.terminate(nil)
+            return
+        }
+        gracefulStopFlags.begin()
         switch GracefulStopPolicy.action(
             enabled: appStore.settings.gracefulStop, isRecording: isRecording,
             isPolishing: processing)
@@ -3058,7 +3065,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// The correction's final text lands on the clipboard (readable once the app
     /// is gone) whether the engine answers or the deadline fires first.
     private func armGracefulStopDeadline(_ maxWaitSeconds: Double) {
-        gracefulStopPolishPending = true
+        gracefulStopFlags.armPolishWait()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 self?.finishGracefulStop(final: self?.rawText ?? "")
@@ -3071,6 +3078,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func finishGracefulStop(final: String) {
         gracefulStopDeadline?.cancel()
         gracefulStopDeadline = nil
+        gracefulStopFlags.finish()
         if !final.isEmpty {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(final, forType: .string)
@@ -3082,7 +3090,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// clipboard: after a relaunch there is no field to paste into safely, and the
     /// user asked for the text, not a surprise insertion.
     private func recoverPendingAudioIfNeeded() {
-        guard enginesReady, appStore.settings.gracefulStop, !gracefulStopInFlight,
+        guard enginesReady, appStore.settings.gracefulStop, !gracefulStopFlags.inFlight,
             !isRecording, !processing, activeId == nil
         else { return }
         guard let pending = GracefulStopRecovery.loadPending(
@@ -3693,7 +3701,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let final = MacroBook.expand(
                     PreviewRevisionPolicy.safeFinalText(source: rawText, candidate: text),
                     macros: appStore.macros)
-                if gracefulStopPolishPending {
+                if gracefulStopFlags.polishPending {
                     processing = false
                     finishGracefulStop(final: final)
                     return
