@@ -2275,6 +2275,40 @@ final class MicRecorder {
     }
 }
 
+// MARK: - Paste focus policy
+
+/// Pure decisions for the paste-focus guards, so the self-paste and focus-steal
+/// rules can be unit tested without posting keyboard events or a live app switch.
+enum PasteFocusPolicy {
+    /// Phonon is frontmost: never synthesize Cmd+V into itself (e.g. after a
+    /// relaunch or a missing target left it frontmost).
+    static func refusesSelfPaste(frontmostPID: Int32?, ownPID: Int32) -> Bool {
+        frontmostPID == ownPID
+    }
+
+    /// While Phonon is frontmost, activating the real target hands the paste to
+    /// that app instead of staying here.
+    static func activatesTarget(
+        frontmostPID: Int32?, ownPID: Int32, targetPID: Int32?, targetTerminated: Bool
+    ) -> Bool {
+        guard
+            frontmostPID == ownPID,
+            let targetPID,
+            targetPID != ownPID,
+            !targetTerminated
+        else { return false }
+        return true
+    }
+
+    /// A headless/background switch to accessory yields focus instead of
+    /// stealing it; a visible-window switch keeps its own re-activation path.
+    static func deactivatesOnAccessorySwitch(
+        policy: NSApplication.ActivationPolicy, windowWasVisible: Bool, isActive: Bool
+    ) -> Bool {
+        policy == .accessory && !windowWasVisible && isActive
+    }
+}
+
 // MARK: - Typer
 
 enum Typer {
@@ -2321,11 +2355,30 @@ enum Typer {
             } : []
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID,
-            let target, !target.isTerminated
+        if PasteFocusPolicy.activatesTarget(
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            ownPID: ownPID,
+            targetPID: target?.processIdentifier,
+            targetTerminated: target?.isTerminated ?? true)
         {
-            target.activate()
+            target?.activate()
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        if PasteFocusPolicy.refusesSelfPaste(
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            ownPID: ownPID)
+        {
+            // Never synthesize Cmd+V into Phonon itself (e.g. if a relaunch or
+            // missing target left us frontmost): keep the text on the clipboard
+            // and fail loudly so the caller treats it as not pasted.
+            pasteboard.clearContents()
+            pasteboard.writeObjects([dictationItem(text, temporary: false)])
+            throw NSError(
+                domain: "PhononBar", code: 5,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Refused to paste into Phonon itself; text kept on clipboard."
+                ])
         }
 
         let chunks: [String]
@@ -3922,12 +3975,17 @@ final class AppController: NSObject, NSApplicationDelegate {
         let windowWasVisible = mainWindow?.isVisible == true
         NSApp.setActivationPolicy(policy)
         // Becoming an accessory app deactivates it, which drops the open window
-        // behind the frontmost app. Keep it in front when the switch came from it.
+        // behind the frontmost app. Keep it in front when the switch came from it;
+        // otherwise yield focus so a headless/background launch never steals it.
         if windowWasVisible {
             DispatchQueue.main.async { [weak self] in
                 NSApp.activate(ignoringOtherApps: true)
                 self?.mainWindow?.makeKeyAndOrderFront(nil)
             }
+        } else if PasteFocusPolicy.deactivatesOnAccessorySwitch(
+            policy: policy, windowWasVisible: windowWasVisible, isActive: NSApp.isActive)
+        {
+            NSApp.deactivate()
         }
     }
 
