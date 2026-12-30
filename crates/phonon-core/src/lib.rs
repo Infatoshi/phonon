@@ -720,14 +720,25 @@ impl Engine {
                             // The user's own endpoint, when set and in time; the guard in
                             // finish_correction still applies to its text.
                             let text = match take_byok_result(&mut self.byok_jobs, id.as_deref()) {
-                                Some(remote)
+                                Some(remote) => {
+                                    // The opener the endpoint dropped ("Okay, ...") goes back
+                                    // before the guard, as the local path does in
+                                    // finish_correction: the guard would otherwise read the
+                                    // dropped opener as a lost word.
+                                    let remote = phonon_llm::opener::restore(
+                                        &request.source_text,
+                                        &remote,
+                                        request.mode.as_deref().unwrap_or(""),
+                                    );
                                     if byok_text_passes(
                                         &self.dictionary,
                                         &request.source_text,
                                         &remote,
-                                    ) =>
-                                {
-                                    remote
+                                    ) {
+                                        remote
+                                    } else {
+                                        text
+                                    }
                                 }
                                 _ => text,
                             };
@@ -2509,6 +2520,35 @@ mod tests {
             byok_text_passes(&dictionary, "ship it", "ship it"),
             "unchanged is fine"
         );
+    }
+
+    #[test]
+    fn byok_guard_reads_the_restored_opener() {
+        use super::byok_text_passes;
+        let dictionary = DictionaryFile::default();
+        // Without the restore the guard reads the dropped "Okay," as a lost word
+        // and would send the raw transcript; the restore runs before the guard.
+        let restored =
+            phonon_llm::opener::restore("Okay, the build failed.", "The build failed.", "minimal");
+        assert_eq!(restored, "Okay, the build failed.");
+        assert!(byok_text_passes(
+            &dictionary,
+            "Okay, the build failed.",
+            &restored
+        ));
+        // The bare reply is still refused by the guard itself.
+        assert!(!byok_text_passes(
+            &dictionary,
+            "Okay, the build failed.",
+            "The build failed."
+        ));
+        // The guard is unchanged: a one-word collapse is refused even restored.
+        let collapsed = phonon_llm::opener::restore("Okay, the build failed.", "Okay.", "minimal");
+        assert!(!byok_text_passes(
+            &dictionary,
+            "Okay, the build failed.",
+            &collapsed
+        ));
     }
 
     #[test]
