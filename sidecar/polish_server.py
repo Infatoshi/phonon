@@ -115,7 +115,9 @@ ENGINE_CONTEXT_TOKENS = 2 * STREAM_CONTEXT_TOKENS
 SPLIT_MIN_WORDS = 16
 TRANSCRIPT_PATTERN = re.compile(r"<transcript>(.*?)</transcript>", re.DOTALL)
 THOUGHT_BLOCK_PATTERN = re.compile(
-    r"<\|channel>thought\b.*?<channel\|>|<think>.*?</think>", re.DOTALL
+    r"<\|channel>thought\b.*?<channel\|>|<think>.*?</think>"
+    r"|<\|channel>thought\b.*\Z|<think>.*\Z",
+    re.DOTALL,
 )
 LEAKED_MARKER_PATTERN = re.compile(r"<\|?/?(?:channel|turn|think)\|?>?|<unk>")
 

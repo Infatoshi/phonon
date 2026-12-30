@@ -128,6 +128,19 @@ def test_think_prefill_is_never_fabricated_and_output_drops_thought_blocks():
     assert clean_output("<think>internal check</think>SQLite schema") == "SQLite schema"
     assert clean_output("plain transcript text") == "plain transcript text"
 
+    # Truncation at the output ceiling can leave an unclosed thought block;
+    # stripping must extend to the end of the string instead of leaking prose.
+    assert (
+        clean_output("<|channel>thought\nchecking homophones")
+        == ""
+    )
+    assert (
+        clean_output("final answer<|channel>thought\nchecking homophones")
+        == "final answer"
+    )
+    assert clean_output("<think>internal check") == ""
+    assert clean_output("final answer<think>internal check") == "final answer"
+
 
 ENVELOPE = (
     "<phonon_dictionary>\ncanonical_terms: cuBLAS, Triton\nlikely_terms: cuBLAS, vLLM, Triton\n"
