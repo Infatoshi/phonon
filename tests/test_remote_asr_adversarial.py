@@ -311,6 +311,14 @@ class TestRemoteAsrAdversarial(unittest.TestCase):
             self.assertNotIn(junk, req["vocab"], f"Common English word polluted vocab with {junk}")
         self.assertEqual(len(req["vocab"]), 64)
 
+    def test_16_post_json_rejects_malformed_ports_without_fallback(self):
+        """Out-of-range and non-numeric ports fail loudly instead of reaching HTTP setup."""
+        for bad_url in ("http://127.0.0.1:99999/v1", "http://127.0.0.1:notaport/v1"):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaisesRegex(ValueError, f"invalid remote ASR endpoint URL {bad_url!r}") as ctx:
+                    self.mod._post_json(bad_url, {}, timeout_s=1.0)
+                self.assertIn("port", str(ctx.exception).lower())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
