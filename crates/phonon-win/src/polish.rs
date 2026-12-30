@@ -703,7 +703,7 @@ fn gpu_server(
     // against it, so the user is not told their card is missing when the
     // Vulkan runtime could not enumerate devices at all.
     let listing = device_listing(server, &target.env, workdir, budget).ok_or_else(|| {
-        "could not list Vulkan devices (the runtime did not answer --list-devices)".to_string()
+        format!("could not list {kind} devices (the runtime did not answer --list-devices)")
     })?;
     if let Some(name) = target.pinned {
         if !crate::backends::listing_matches(&listing, name) {
@@ -1838,30 +1838,35 @@ mod tests {
     /// the listing error, not an empty listing that hides the chosen card.
     #[cfg(unix)]
     #[test]
-    fn failed_vulkan_listing_is_an_error_not_an_empty_one() {
+    fn failed_listing_is_an_error_not_an_empty_one() {
         let root = std::env::temp_dir().join(format!("phonon-win-listing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // A server that cannot be started is the runtime not answering
         // `--list-devices`, so `device_listing` yields None.
         let server = root.join("missing-server");
-        let target = Target {
-            kind: "Vulkan",
-            env: Vec::new(),
-            pinned: None,
-        };
-        let Err(error) = gpu_server(
-            &server,
-            &target,
-            Path::new("model"),
-            1,
-            &root,
-            Instant::now() + GPU_STEP,
-            None,
-        ) else {
-            panic!("a failed listing started a GPU server");
-        };
-        assert!(error.contains("could not list Vulkan devices"), "{error}");
+        for kind in ["Vulkan", "CUDA"] {
+            let target = Target {
+                kind,
+                env: Vec::new(),
+                pinned: None,
+            };
+            let Err(error) = gpu_server(
+                &server,
+                &target,
+                Path::new("model"),
+                1,
+                &root,
+                Instant::now() + GPU_STEP,
+                None,
+            ) else {
+                panic!("a failed listing started a GPU server");
+            };
+            assert!(
+                error.contains(&format!("could not list {kind} devices")),
+                "{error}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
