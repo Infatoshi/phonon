@@ -261,6 +261,21 @@ class LightModel:
         return getattr(self._full(), name)
 
 
+def _as_float32_array(chunk) -> np.ndarray:
+    """Convert audio chunks (including MLX bfloat16 arrays) to float32 ndarray.
+
+    MLX bfloat16 arrays do not expose a PEP 3118 buffer format string, so
+    np.asarray(chunk, dtype=np.float32) raises ValueError unless cast first.
+    """
+    if not isinstance(chunk, np.ndarray) and hasattr(chunk, "astype"):
+        dtype_name = str(getattr(chunk, "dtype", ""))
+        if "bfloat16" in dtype_name:
+            mx = sys.modules.get("mlx.core")
+            target_dtype = mx.float32 if mx is not None else np.float32
+            chunk = chunk.astype(target_dtype)
+    return np.asarray(chunk, dtype=np.float32)
+
+
 class _MetalPreviewStream:
     """Drop-in context manager for model.transcribe_stream() backed by MetalParakeet.
 
@@ -287,7 +302,7 @@ class _MetalPreviewStream:
         return False
 
     def add_audio(self, chunk) -> None:
-        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        arr = _as_float32_array(chunk).reshape(-1)
         if arr.size == 0:
             return
         self._chunks.append(arr)
@@ -961,11 +976,11 @@ class MetalParakeet:
 
     def transcribe_samples(self, samples):
         m = self.model
+        samples = _as_float32_array(samples).reshape(-1)
         if len(samples) < 1600:  # as asr_server.transcribe_samples
             samples = np.concatenate(
                 [samples, np.zeros(1600 - len(samples), dtype=np.float32)]
             )
-        samples = np.asarray(samples, dtype=np.float32)
         frames = (len(samples) + 272) // 160  # get_logmel's frame count
         if frames > self.max_mel and not self.dead:
             return self._transcribe_long_metal(samples)

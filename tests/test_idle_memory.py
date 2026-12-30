@@ -902,6 +902,46 @@ def test_asr_server_cached_converted_model_uses_converted_models_dir(tmp_path: P
     assert asr_server._cached_converted_dir(repo, rev, entry) == str(folder)
 
 
+def test_metal_preview_stream_handles_bfloat16_chunk_without_pep3118_error():
+    """Regression test: MLX bfloat16 chunks lack a PEP 3118 buffer format string."""
+    from typing import cast
+
+    import pytest
+
+    class FakeBfloat16Array:
+        dtype = "mlx.core.bfloat16"
+
+        def __init__(self, data: np.ndarray):
+            self._data = data
+
+        def __array__(self, dtype=None):
+            raise ValueError("'bfloat16' is not a valid PEP 3118 buffer format string")
+
+        def astype(self, target_dtype):
+            return self._data.astype(np.float32)
+
+    seen: list[np.ndarray] = []
+
+    class FakeMetal:
+        max_mel = 8192
+        model = type("M", (), {"preprocessor_config": type("P", (), {"sample_rate": 16000})()})()
+
+        def transcribe_samples(self, window):
+            seen.append(window)
+            return pa_client.AlignedResult(text="ok", sentences=[])
+
+    raw = FakeBfloat16Array(np.ones(3200, dtype=np.float32))
+    # Negative control: direct np.asarray fails with the exact PEP 3118 error.
+    with pytest.raises(ValueError, match="PEP 3118"):
+        np.asarray(raw, dtype=np.float32)
+
+    stream = pa_client._MetalPreviewStream(cast(pa_client.MetalParakeet, FakeMetal()))
+    with stream:
+        stream.add_audio(raw)
+        assert stream.result.text == "ok"
+    assert len(seen) == 1 and seen[0].dtype == np.float32 and seen[0].shape == (3200,)
+
+
 def test_asr_server_stream_abandon_unblocks_trim(monkeypatch):
     import os
     import sys
