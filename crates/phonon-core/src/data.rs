@@ -1062,9 +1062,9 @@ impl SettingsFile {
             let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
             let mut settings: Self = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parse {}", path.display()))?;
-            // The native app writes schema 2, where an absent privacy key
-            // means "off"; stamping 1 over it would turn absent keys back on.
-            settings.schema_version = settings.schema_version.max(DATA_SCHEMA_VERSION);
+            // Older files gain the native app's current schema; a newer file
+            // written by a future app is preserved, never clamped down.
+            settings.schema_version = settings.schema_version.max(SETTINGS_SCHEMA_VERSION);
             write_json_atomic(&path, &settings)?;
             return Ok(settings);
         }
@@ -1242,6 +1242,9 @@ pub fn list_recordings() -> Result<Vec<RecordingMetadata>> {
 }
 
 pub fn load_recording_by_id(id: &str) -> Result<RecordingMetadata> {
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id == "." || id == ".." {
+        bail!("invalid recording id: {id:?}");
+    }
     let path = corpus_dir()?.join(id).join("metadata.json");
     if !path.is_file() {
         bail!("recording not found: {id}");
@@ -2028,9 +2031,11 @@ mod local_refiner_tests {
 mod tests {
     use super::{
         app_support_dir_from, extract_screen_terms, extract_transcript_payload,
-        normalize_screen_terms, safe_polish_output, AsrTermEntry, DictionaryEntry, DictionaryFile,
-        SettingsFile,
+        load_recording_by_id, normalize_screen_terms, safe_polish_output, AsrTermEntry,
+        DictionaryEntry, DictionaryFile, SettingsFile, SETTINGS_SCHEMA_VERSION,
     };
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn phonon_data_dir_overrides_the_application_support_folder() {
@@ -2769,6 +2774,94 @@ mod tests {
         assert_eq!(
             entries.iter().map(|e| e.term.as_str()).collect::<Vec<_>>(),
             vec!["ZetaTerm", "Tetra", "AlphaTerm"]
+        );
+    }
+
+    /// `load_or_create` writes through `PHONON_DATA_DIR`, so schema tests
+    /// serialize on one lock and restore the environment afterwards, even
+    /// when the closure panics.
+    static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Drops after the closure (or its panic unwind): restores
+    /// `PHONON_DATA_DIR` first, then removes the temp dir.
+    struct DataDirGuard {
+        previous: Option<std::ffi::OsString>,
+        dir: PathBuf,
+    }
+
+    impl Drop for DataDirGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("PHONON_DATA_DIR", value),
+                None => std::env::remove_var("PHONON_DATA_DIR"),
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn with_isolated_data_dir<T>(suffix: &str, run: impl FnOnce(&Path) -> T) -> T {
+        let _lock = DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("PHONON_DATA_DIR");
+        let dir = std::env::temp_dir().join(format!(
+            "phonon-data-test-{}-{}",
+            std::process::id(),
+            suffix
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("PHONON_DATA_DIR", &dir);
+        let guard = DataDirGuard { previous, dir };
+        run(&guard.dir)
+    }
+
+    #[test]
+    fn load_or_create_upgrades_old_settings_schemas_and_preserves_newer_ones() {
+        for schema in [1u32, 2] {
+            with_isolated_data_dir(&format!("settings-up-{schema}"), |dir| {
+                fs::write(
+                    dir.join("settings.json"),
+                    format!(r#"{{"schema_version":{schema}}}"#),
+                )
+                .unwrap();
+                let settings = SettingsFile::load_or_create().unwrap();
+                assert_eq!(settings.schema_version, SETTINGS_SCHEMA_VERSION);
+                let written: serde_json::Value =
+                    serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+                assert_eq!(written["schema_version"], SETTINGS_SCHEMA_VERSION);
+            });
+        }
+        with_isolated_data_dir("settings-newer", |dir| {
+            fs::write(dir.join("settings.json"), r#"{"schema_version":9}"#).unwrap();
+            let settings = SettingsFile::load_or_create().unwrap();
+            assert_eq!(settings.schema_version, 9);
+            let written: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(written["schema_version"], 9);
+        });
+    }
+
+    #[test]
+    fn load_recording_by_id_rejects_invalid_and_path_traversal_ids() {
+        for id in ["", ".", "..", "a/b", "a\\b", "../escape", "sub/../escape"] {
+            let error = load_recording_by_id(id).unwrap_err().to_string();
+            assert!(error.contains("invalid recording id"), "{id}: {error}");
+        }
+    }
+
+    #[test]
+    fn extract_transcript_payload_treats_an_unclosed_tag_as_open_to_the_end() {
+        assert_eq!(
+            extract_transcript_payload("<transcript>hello there"),
+            "hello there"
+        );
+        assert_eq!(
+            extract_transcript_payload("<transcript>   padded  "),
+            "padded"
+        );
+        assert_eq!(
+            extract_transcript_payload("lead-in <transcript>kept text"),
+            "kept text"
         );
     }
 }
