@@ -34,7 +34,11 @@ export MACOSX_DEPLOYMENT_TARGET=$min_macos
 # newest installed SDK that links Foundation.
 if [[ -z ${SDKROOT:-} ]] &&
 	! printf 'int main(void){return 0;}' | clang -x c - -o /dev/null -framework Foundation 2>/dev/null; then
-	for sdk in $(ls -d "$(xcode-select -p)"/SDKs/MacOSX[0-9]*.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX[0-9]*.sdk 2>/dev/null | sort -rV); do
+	sdks=()
+	for sdk in "$(xcode-select -p)"/SDKs/MacOSX[0-9]*.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX[0-9]*.sdk; do
+		[[ -d $sdk ]] && sdks+=("$sdk")
+	done
+	for sdk in $(printf '%s\n' ${sdks[@]+"${sdks[@]}"} | sort -rV); do
 		if printf 'int main(void){return 0;}' | SDKROOT=$sdk clang -x c - -o /dev/null -framework Foundation 2>/dev/null; then
 			export SDKROOT=$sdk
 			printf 'default SDK does not link; using %s\n' "$sdk"
