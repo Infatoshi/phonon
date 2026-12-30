@@ -2281,9 +2281,13 @@ final class MicRecorder {
 /// rules can be unit tested without posting keyboard events or a live app switch.
 enum PasteFocusPolicy {
     /// Phonon is frontmost: never synthesize Cmd+V into itself (e.g. after a
-    /// relaunch or a missing target left it frontmost).
-    static func refusesSelfPaste(frontmostPID: Int32?, ownPID: Int32) -> Bool {
-        frontmostPID == ownPID
+    /// relaunch or a missing target left it frontmost). An accepted activation
+    /// request to a real external target overrides the stale frontmost read,
+    /// because AppKit updates frontmostApplication asynchronously.
+    static func refusesSelfPaste(
+        frontmostPID: Int32?, ownPID: Int32, activationAccepted: Bool = false
+    ) -> Bool {
+        frontmostPID == ownPID && !activationAccepted
     }
 
     /// While Phonon is frontmost, activating the real target hands the paste to
@@ -2306,6 +2310,13 @@ enum PasteFocusPolicy {
         policy: NSApplication.ActivationPolicy, windowWasVisible: Bool, isActive: Bool
     ) -> Bool {
         policy == .accessory && !windowWasVisible && isActive
+    }
+
+    /// Insertion failures that must surface the dictated text to the user,
+    /// including a refused self-paste whose text is kept on the clipboard.
+    static func surfacesNotPasted(error: Error, accessibilityTrusted: Bool) -> Bool {
+        let nsError = error as NSError
+        return !accessibilityTrusted || (nsError.domain == "PhononBar" && nsError.code == 5)
     }
 }
 
@@ -2361,16 +2372,28 @@ enum Typer {
             targetPID: target?.processIdentifier,
             targetTerminated: target?.isTerminated ?? true)
         {
-            target?.activate()
+            let activationAccepted = target?.activate() ?? false
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-        }
-        if PasteFocusPolicy.refusesSelfPaste(
+            let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            if PasteFocusPolicy.refusesSelfPaste(
+                frontmostPID: frontmostPID, ownPID: ownPID, activationAccepted: activationAccepted)
+            {
+                // Never synthesize Cmd+V into Phonon itself (e.g. if a relaunch or
+                // missing target left us frontmost): keep the text on the clipboard
+                // and fail loudly so the caller treats it as not pasted.
+                pasteboard.clearContents()
+                pasteboard.writeObjects([dictationItem(text, temporary: false)])
+                throw NSError(
+                    domain: "PhononBar", code: 5,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Refused to paste into Phonon itself; text kept on clipboard."
+                    ])
+            }
+        } else if PasteFocusPolicy.refusesSelfPaste(
             frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
             ownPID: ownPID)
         {
-            // Never synthesize Cmd+V into Phonon itself (e.g. if a relaunch or
-            // missing target left us frontmost): keep the text on the clipboard
-            // and fail loudly so the caller treats it as not pasted.
             pasteboard.clearContents()
             pasteboard.writeObjects([dictationItem(text, temporary: false)])
             throw NSError(
@@ -3662,7 +3685,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                             insertionSucceeded = true
                         } catch {
                             NSLog("phonon insertion failed: \(error.localizedDescription)")
-                            if !AXIsProcessTrusted() {
+                            if PasteFocusPolicy.surfacesNotPasted(
+                                error: error, accessibilityTrusted: AXIsProcessTrusted())
+                            {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(final, forType: .string)
                                 hideLiveText()

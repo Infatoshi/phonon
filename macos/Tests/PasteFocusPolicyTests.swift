@@ -46,6 +46,43 @@ final class PasteFocusPolicyTests: XCTestCase {
             frontmostPID: nil, ownPID: ownPID, targetPID: nil, targetTerminated: true))
     }
 
+    // Negative control: an accepted activation of a real external target must
+    // not trip the self-paste guard even if frontmostApplication is still
+    // stale (AppKit updates it asynchronously after the 50 ms spin).
+    func testAcceptedExternalActivationOverridesStaleSelfFrontmost() {
+        let ownPID: Int32 = 4242
+        XCTAssertFalse(PasteFocusPolicy.refusesSelfPaste(
+            frontmostPID: ownPID, ownPID: ownPID, activationAccepted: true))
+    }
+
+    // Failed activation requests do not override the self-paste guard.
+    func testFailedActivationKeepsSelfPasteRefusal() {
+        let ownPID: Int32 = 4242
+        XCTAssertTrue(PasteFocusPolicy.refusesSelfPaste(
+            frontmostPID: ownPID, ownPID: ownPID, activationAccepted: false))
+    }
+
+    // MARK: Insertion failure surfacing (notPasted card)
+
+    func testRefusedSelfPasteErrorSurfacesDictatedText() {
+        let error = NSError(domain: "PhononBar", code: 5)
+        XCTAssertTrue(PasteFocusPolicy.surfacesNotPasted(
+            error: error, accessibilityTrusted: true))
+    }
+
+    func testAccessibilityErrorSurfacesDictatedText() {
+        let error = NSError(domain: "PhononBar", code: 1)
+        XCTAssertTrue(PasteFocusPolicy.surfacesNotPasted(
+            error: error, accessibilityTrusted: false))
+    }
+
+    func testOtherErrorsDoNotSurfaceNotPastedCard() {
+        XCTAssertFalse(PasteFocusPolicy.surfacesNotPasted(
+            error: NSError(domain: "PhononBar", code: 2), accessibilityTrusted: true))
+        XCTAssertFalse(PasteFocusPolicy.surfacesNotPasted(
+            error: NSError(domain: "Other", code: 5), accessibilityTrusted: true))
+    }
+
     // MARK: Accessory policy switch (applyDockVisibility)
 
     func testHeadlessAccessorySwitchDeactivatesToYieldFocus() {
