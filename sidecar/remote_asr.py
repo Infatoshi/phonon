@@ -500,10 +500,14 @@ _HTTP_TLS = threading.local()
 def _post_json(url: str, payload: dict, timeout_s: float) -> dict:
     """POST JSON reusing a per-thread HTTP/1.1 keep-alive connection (avoids per-request TCP handshake)."""
     body = json.dumps(payload).encode("utf-8")
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid remote ASR endpoint URL {url!r}: {exc}") from exc
     scheme = parsed.scheme or "http"
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or (443 if scheme == "https" else 80)
+    port = port or (443 if scheme == "https" else 80)
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
