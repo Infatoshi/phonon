@@ -946,6 +946,12 @@ pub struct SettingsFile {
     /// Watch the field after insertion and propose terms the user corrected.
     #[serde(default = "default_true")]
     pub edit_learning: bool,
+    /// On a `SIGTERM` (a quit from `pkill -TERM -x PhononBar`), finish the pass in
+    /// flight: a recording is flushed to `pending-recovery.wav` and corrected on the
+    /// next launch; a correction waits (bounded) for its text. Off: `SIGTERM` quits
+    /// at once and the pass is lost.
+    #[serde(default = "default_true")]
+    pub graceful_stop: bool,
     /// Refine while the speaker talks (SPEC "Streaming refine"). Absent: on for
     /// Macs with 16 GB of memory or more, off below (it keeps the GPU busy about
     /// 28% of dictation time on an M4 Max and is unmeasured on 8 GB machines).
@@ -992,6 +998,7 @@ impl Default for SettingsFile {
             competitor_quit_muted: Vec::new(),
             profile_prefix: default_profile_prefix(),
             edit_learning: true,
+            graceful_stop: true,
             stream_refine: None,
             live_text: default_live_text(),
             live_text_style: default_live_text_style(),
@@ -2490,6 +2497,19 @@ mod tests {
         assert_eq!(settings.competitor_quit_muted, ["com.electron.wispr-flow"]);
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains(r#""competitor_quit_muted":["com.electron.wispr-flow"]"#));
+    }
+
+    #[test]
+    fn graceful_stop_defaults_on_and_round_trips() {
+        assert!(SettingsFile::default().graceful_stop);
+        let absent: SettingsFile = serde_json::from_str(r#"{"schema_version":4}"#).unwrap();
+        assert!(absent.graceful_stop);
+        let off: SettingsFile =
+            serde_json::from_str(r#"{"schema_version":4,"graceful_stop":false}"#).unwrap();
+        assert!(!off.graceful_stop);
+        let back: SettingsFile =
+            serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap();
+        assert!(!back.graceful_stop);
     }
 
     #[test]
