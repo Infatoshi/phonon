@@ -97,11 +97,6 @@ else:  # run as sidecar/polish_server.py (sidecar dir on sys.path)
         user_turn,
     )
 
-# Gemma 4 opens a thought channel by default even when the template omits
-# `<|think|>`. Prefilling a closed thought channel puts the model straight into
-# the answer channel, which is what a formatter needs: short, literal output.
-NO_THINK_PREFILL = "<|channel>thought\nNo thinking needed.\n<channel|>"
-
 # Hard ceiling on generated tokens, so a runaway expansion cannot decode until
 # the model's own limit and feel frozen. The per-request budget below already
 # scales with the spoken text; the ceiling is only a backstop. It was 256 until
@@ -119,6 +114,11 @@ ENGINE_CONTEXT_TOKENS = 2 * STREAM_CONTEXT_TOKENS
 # below which the part's spoken text is used instead.
 SPLIT_MIN_WORDS = 16
 TRANSCRIPT_PATTERN = re.compile(r"<transcript>(.*?)</transcript>", re.DOTALL)
+THOUGHT_BLOCK_PATTERN = re.compile(
+    r"<\|channel>thought\b.*?<channel\|>|<think>.*?</think>"
+    r"|<\|channel>thought\b.*\Z|<think>.*\Z",
+    re.DOTALL,
+)
 LEAKED_MARKER_PATTERN = re.compile(r"<\|?/?(?:channel|turn|think)\|?>?|<unk>")
 
 # The speaker profile (SPEC, "User vocabulary onboarding", step 5). Both files
@@ -270,7 +270,8 @@ def with_transcript(text: str, words: list[str]) -> str:
 
 
 def clean_output(text: str) -> str:
-    return LEAKED_MARKER_PATTERN.sub("", text).strip()
+    without_thoughts = THOUGHT_BLOCK_PATTERN.sub("", text)
+    return LEAKED_MARKER_PATTERN.sub("", without_thoughts).strip()
 
 
 def refiner_vocabulary(text: str) -> list[str]:
@@ -1249,11 +1250,11 @@ def download_with_progress(
 
 
 def think_prefill_for(tokenizer) -> str:
-    # The prefill closes Gemma 4's thought channel. Any model whose chat
-    # template has no channel mechanism would receive it as literal prompt
-    # text, so only prefill when the template actually speaks that protocol.
-    template = getattr(tokenizer, "chat_template", None) or ""
-    return NO_THINK_PREFILL if "channel" in template else ""
+    # Never inject fabricated thought-channel prose into assistant prefills;
+    # thinking control must come from the model's template or sampler/logit
+    # controls, not synthetic assistant text.
+    _ = tokenizer
+    return ""
 
 
 def render_chat(tokenizer, system: str, user: str) -> str:
