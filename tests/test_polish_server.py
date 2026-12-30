@@ -11,6 +11,7 @@ from sidecar.polish_server import (
     REFINER_SYSTEM_PROMPT,
     RefinerEngine,
     build_profile_block,
+    clean_output,
     describe_profile,
     draft_fields,
     draft_request,
@@ -28,6 +29,7 @@ from sidecar.polish_server import (
     restore_terms,
     snapshot_is_complete,
     split_rendered_prompt,
+    think_prefill_for,
     with_transcript,
     writing_mode,
 )
@@ -108,6 +110,23 @@ def test_split_rendered_prompt_returns_stable_prefix_and_suffix():
     assert prefix == "<bos><|turn>system\nFix the text.<turn|>\n<|turn>user\n"
     assert suffix == "<turn|>\n<|turn>model\n"
     assert prefix + "hello" + suffix == render("Fix the text.", "hello")
+
+
+def test_think_prefill_is_never_fabricated_and_output_drops_thought_blocks():
+    # Negative control: even a channel-style chat template must never receive
+    # fabricated assistant thought prose.
+    class ChannelTokenizer:
+        chat_template = "{% if channel %}<|channel>thought<channel|>{% endif %}"
+
+    assert think_prefill_for(ChannelTokenizer()) == ""
+
+    # Output cleaning drops full thought blocks rather than leaking reasoning prose.
+    assert (
+        clean_output("<|channel>thought\nchecking homophones\n<channel|>sudo permissions")
+        == "sudo permissions"
+    )
+    assert clean_output("<think>internal check</think>SQLite schema") == "SQLite schema"
+    assert clean_output("plain transcript text") == "plain transcript text"
 
 
 ENVELOPE = (
