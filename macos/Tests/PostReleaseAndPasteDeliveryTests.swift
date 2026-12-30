@@ -104,4 +104,65 @@ final class PostReleaseAndPasteDeliveryTests: XCTestCase {
             "hello world ", before: "", after: "")
         XCTAssertEqual(unprotectedEnd, "hello world ")
     }
+
+    func testCodexChunkingCapsAtOneThousandCharactersWithoutLoss() {
+        // Exactly the cap stays whole.
+        let exact = String(repeating: "a", count: 1000)
+        XCTAssertEqual(PasteDeliveryPolicy.chunks(for: exact, cli: .codex), [exact])
+
+        // One character over splits, and joining restores the original text.
+        let over = String(repeating: "b", count: 1001)
+        let chunks = PasteDeliveryPolicy.chunks(for: over, cli: .codex)
+        XCTAssertEqual(chunks, [String(repeating: "b", count: 1000), "b"])
+        XCTAssertEqual(chunks.joined(), over, "chunking must be 100% lossless")
+        XCTAssertTrue(chunks.allSatisfy { $0.count <= 1000 })
+    }
+
+    func testUnbrokenTextHardSplitsWithoutLoss() {
+        let unbroken = String(repeating: "x", count: 2500)
+        let chunks = PasteDeliveryPolicy.chunks(for: unbroken, cli: .codex)
+        XCTAssertEqual(chunks.map(\.count), [1000, 1000, 500], "no soft split point: hard cut")
+        XCTAssertEqual(chunks.joined(), unbroken)
+    }
+
+    func testClaudeNewlineCapSplitsAtTwoNewlines() {
+        // Three newline characters in a short prompt already force a split.
+        let text = "one\ntwo\nthree\nfour"
+        let chunks = PasteDeliveryPolicy.chunks(for: text, cli: .claude)
+        XCTAssertEqual(chunks, ["one\ntwo\n", "three\nfour"])
+        XCTAssertEqual(chunks.joined(), text, "chunking must be 100% lossless")
+        for chunk in chunks {
+            let newlines = chunk.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
+            XCTAssertLessThanOrEqual(newlines, 2)
+        }
+    }
+
+    func testCRLFCountsAsOneNewlineAndStaysLossless() {
+        let text = "a\r\nb\r\nc\r\nd"  // each "\r\n" is one Character, one newline
+        let chunks = PasteDeliveryPolicy.chunks(for: text, cli: .claude)
+        XCTAssertEqual(chunks.count, 2, "CRLF pairs count once, so three of them cap out")
+        XCTAssertEqual(chunks.joined(), text, "chunking must be 100% lossless")
+        for chunk in chunks {
+            let newlines = chunk.reduce(0) { $0 + ($1 == "\r\n" ? 1 : 0) }
+            XCTAssertLessThanOrEqual(newlines, 2)
+        }
+    }
+
+    func testBoundarySpaceProtectionCoversLeadingAndTrailingSpaces() {
+        let nbsp = "\u{00A0}"
+        XCTAssertEqual(
+            PasteDeliveryPolicy.protectBoundarySpaces(" hello", before: "word", after: ""),
+            nbsp + "hello")
+        XCTAssertEqual(
+            PasteDeliveryPolicy.protectBoundarySpaces("hello ", before: "", after: "next"),
+            "hello" + nbsp)
+        XCTAssertEqual(
+            PasteDeliveryPolicy.protectBoundarySpaces(" hello ", before: "a", after: "b"),
+            nbsp + "hello" + nbsp)
+        // Whitespace-only neighbours are no neighbours: the space stays plain.
+        XCTAssertEqual(
+            PasteDeliveryPolicy.protectBoundarySpaces(" hello ", before: "  ", after: "\n"),
+            " hello ")
+        XCTAssertEqual(PasteDeliveryPolicy.protectBoundarySpaces("", before: "a", after: "b"), "")
+    }
 }
